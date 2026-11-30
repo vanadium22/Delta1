@@ -293,8 +293,8 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
     from .charts import write_strategy_chart
 
     chart = outputs / CHART_NAME
-    chart_rows = [{"day": row["day"], "daily_pnl": row["daily"]["actual_futures"],
-                   "ytd_pnl": row["annual"]["actual_futures"], "ytd_total": row["annual"]["replacement"]}
+    chart_rows = [{"day": row["day"], "daily_total": row["daily"]["replacement"],
+                   "ytd_total": row["annual"]["replacement"], "ytd_difference": row["annual"]["difference"]}
                   for row in timeline if row["day"][:4] == report_day[:4]]
     write_strategy_chart(chart, chart_rows, latest=current)
     print(f"策略台对账：{workbook}", flush=True)

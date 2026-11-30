@@ -17,7 +17,7 @@
   "account_series": {"file": "account_daily_pnl.json", "schema_version": 1},
   "strategy_contract_series": {"entry": "python -m account_daily_pnl.strategy_pnl", "file": "strategy_contract_pnl_YYYY-MM-DD.json", "schema_version": 2},
   "strategy_reconciliation_outputs": ["策略台PnL对账.xlsx", "策略台PnL对账.png"],
-  "strategy_reconciliation_chart": "5526 annual PnL line and daily PnL bars above the annual replacement total: stocks, all ETFs and actual 5526 PnL",
+  "strategy_reconciliation_chart": "actual total daily bars and year-to-date line above the year-to-date 5526-minus-Excel futures difference",
   "strategy_reconciliation_chart_metrics": ["5526 账户收益", "实际总收益（替换后合计）", "差额（5526 − Excel 股指期货）"],
   "strategy_reconciliation_history": ["历史累计", "ETF跨年核对"],
   "account_date_policy": "latest-valued-day-with-continuous-flows-on-automatic-runs",

@@ -107,7 +107,7 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
         render.assert_called_once()
         self.assertEqual(render.call_args.args, (self.outputs / CHART_NAME, [
-            {"day": "2025-12-30", "daily_pnl": 0, "ytd_pnl": 0, "ytd_total": 99},
+            {"day": "2025-12-30", "daily_total": 99, "ytd_total": 99, "ytd_difference": 25},
         ]))
         latest = render.call_args.kwargs["latest"]
         self.assertEqual(latest["day"], "2025-12-30")

@@ -107,7 +107,7 @@ def write_strategy_chart(path, timeline, *, latest):
     muted, grid, zero = "#50637C", "#E0E7EF", "#899BB0"
     days = [row["day"] for row in timeline]
     series = {key: [float(row[key]) / 10000 if row[key] is not None else None for row in timeline]
-              for key in ("daily_pnl", "ytd_pnl", "ytd_total")}
+              for key in ("daily_total", "ytd_total", "ytd_difference")}
     spacing = (right - left) / max(1, len(days) - 1)
     plot_positions = [(left + right) / 2] if len(days) == 1 else [left + i * spacing for i in range(len(days))]
     bar_width = min(15, spacing * .68)
@@ -180,12 +180,12 @@ def write_strategy_chart(path, timeline, *, latest):
                 text(x, y, "—" if value is None else f"{value / 10000:,.2f}", size=21, bold=True, align="right")
 
     try:
-        text(48, 67, "5526 账户收益与策略台总收益", size=39, bold=True)
+        text(48, 67, "策略台总收益与对账差额", size=39, bold=True)
         text(49, 105, f"{days[0]} 至 {days[-1]}  ·  {len(days)} 个交易日", size=19, color=muted)
         painter.fillRect(QRectF(46, 130, chart_right - 46, 422), QColor("#FFFFFF"))
         painter.fillRect(QRectF(46, 574, chart_right - 46, 326), QColor("#FFFFFF"))
 
-        text(76, 174, "5526 账户直算", size=27, bold=True)
+        text(76, 174, "实际总收益（替换后合计）", size=27, bold=True)
         stroke(622, 167, 652, 167, navy, 3)
         text(663, 173, "年内累计净盈亏", size=18, color=muted)
         for x, color, label in ((838, positive, "每日盈利"), (993, negative, "每日亏损")):
@@ -194,26 +194,27 @@ def write_strategy_chart(path, timeline, *, latest):
         text(76, 212, "年内累计（万元）", size=17, color=navy)
         text(chart_right - 33, 212, "每日盈亏（万元）", size=17, color=muted, align="right")
         guides(242, 520)
-        cumulative_y = amount_axis(series["ytd_pnl"], 242, 520, side="left", color=navy)
-        daily_y = amount_axis(series["daily_pnl"], 242, 520, side="right", color=muted)
+        cumulative_y = amount_axis(series["ytd_total"], 242, 520, side="left", color=navy)
+        daily_y = amount_axis(series["daily_total"], 242, 520, side="right", color=muted)
         daily_zero = daily_y(0)
         stroke(left - 9, daily_zero, right + 9, daily_zero, zero, 1.2)
-        for x, value in zip(plot_positions, series["daily_pnl"]):
+        for x, value in zip(plot_positions, series["daily_total"]):
             if value is None:
                 continue
             y = daily_y(value)
             painter.fillRect(QRectF(x - bar_width / 2, min(y, daily_zero), bar_width,
                                     max(1.5, abs(y - daily_zero))), QColor(positive if value >= 0 else negative))
-        curve(series["ytd_pnl"], cumulative_y)
+        curve(series["ytd_total"], cumulative_y)
+        if all(value is None for key in ("daily_total", "ytd_total") for value in series[key]):
+            text((left + right) / 2, 369, "该期间缺少可用实际总收益", size=21, color=muted, align="center")
 
-        text(76, 617, "总收益 · 年内累计（万元）", size=25, bold=True)
-        text(chart_right - 33, 617, "替换后合计  ·  个股＋全部 ETF＋5526 实盘净盈亏",
-             size=18, color=muted, align="right")
+        text(76, 617, "差额 · 年内累计（万元）", size=25, bold=True)
+        text(chart_right - 33, 617, "5526 实盘净盈亏 − Excel 股指期货", size=18, color=muted, align="right")
         guides(657, 852, dates=True)
-        total_y = amount_axis(series["ytd_total"], 657, 852, side="left", color=muted, highlight_zero=True)
-        curve(series["ytd_total"], total_y)
-        if all(value is None for value in series["ytd_total"]):
-            text((left + right) / 2, 744, "该期间缺少可用总收益", size=21, color=muted, align="center")
+        difference_y = amount_axis(series["ytd_difference"], 657, 852, side="left", color=muted, highlight_zero=True)
+        curve(series["ytd_difference"], difference_y)
+        if all(value is None for value in series["ytd_difference"]):
+            text((left + right) / 2, 744, "该期间缺少可用累计差额", size=21, color=muted, align="center")
         summary_panel()
         text(49, 937, "缺项时折线断开，指标显示「—」。数据来源和计算口径见对账 Excel。",
              size=17, color=muted)
