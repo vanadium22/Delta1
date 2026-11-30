@@ -262,11 +262,11 @@ def run_cycle(local_root, **kwargs):
         return _run_cycle(local_root, **kwargs)
 
 
-def _run_overview_cycle(local_root,config,*,budget,stop_file,direct_factory,lifetime,vpn_mode,include_completed_today,now,force=False):
+def _run_overview_cycle(local_root,config,*,budget,stop_file,direct_factory,lifetime,vpn_mode,include_completed_today,now,force=False,overview_target=None):
     """App-only daily cache work; shared research scans/ledgers stay untouched."""
     from datetime import time as wall_time
     from .overview_daily import directory,requests,seed_local,fill
-    from .overview_sessions import latest_completed_session
+    from .overview_sessions import completed_target,latest_completed_session
     from .overview_percentiles import requirements
     from .overview_basis import annual_min_days
     from .repository import MarketDataRepository
@@ -287,9 +287,14 @@ def _run_overview_cycle(local_root,config,*,budget,stop_file,direct_factory,life
         try:
             if stopped():raise Stopped()
             clock=pd.Timestamp(now or pd.Timestamp.now(tz='Asia/Shanghai')).tz_convert('Asia/Shanghai')
-            target=latest_completed_session(clock.to_pydatetime(),ready_at=wall_time(15,10) if include_completed_today else wall_time.max)
+            latest=latest_completed_session(clock.to_pydatetime(),ready_at=wall_time(15,10) if include_completed_today else wall_time.max)
+            target=latest
+            if overview_target is not None:
+                state['requested_target']=overview_target
+                try:target=completed_target(overview_target,latest)
+                except ValueError:return report('waiting_calendar','指定日期需为已结束的交易日')
             state['target']=target
-            session=latest_completed_session(clock.to_pydatetime(),ready_at=wall_time.min)
+            session=target if overview_target is not None else latest_completed_session(clock.to_pydatetime(),ready_at=wall_time.min)
             reference_file=config.get('reference_file')
             reference = state['contract_reference'] = dict(target=target, quote_session=session)
             metadata = {}
@@ -327,8 +332,10 @@ def _run_overview_cycle(local_root,config,*,budget,stop_file,direct_factory,life
             jobs=requests(config,local_root,target,metadata)
             if stopped():raise Stopped()
             from .overview_http_closes import collect as collect_previous_closes
-            report('http_previous_close','先核验HTTP最新昨收的交易日和实际合约；仅补最新一天，历史缺口稍后复核')
-            http=collect_previous_closes(config,local_root,target,metadata,jobs=jobs,now=clock,stop=stopped)
+            if target==latest:
+                report('http_previous_close','先核验HTTP最新昨收的交易日和实际合约；仅补最新一天，历史缺口稍后复核')
+                http=collect_previous_closes(config,local_root,target,metadata,jobs=jobs,now=clock,stop=stopped)
+            else:http=dict(target=target,status='historical_target',inserted=0,network_requested=False,updated_at=now_iso())
             state['http_previous_close']=http
             # Re-plan after HTTP publication, before credentials, VPN or DDB SDK.
             jobs=requests(config,local_root,target,metadata)
@@ -404,7 +411,7 @@ def _run_overview_cycle(local_root,config,*,budget,stop_file,direct_factory,life
                 except Exception:pass
 
 
-def _run_cycle(local_root, *, force=False, budget=120, limit=80, stop_file=None, direct_factory=open_direct, fetcher=fetch_job, today=None, preserve_existing=False, incremental=False, lifetime=None,reference_file=None,vpn_mode='manual',include_completed_today=False,overview_daily=False,now=None,overview_only=False,indicator_request=None):
+def _run_cycle(local_root, *, force=False, budget=120, limit=80, stop_file=None, direct_factory=open_direct, fetcher=fetch_job, today=None, preserve_existing=False, incremental=False, lifetime=None,reference_file=None,vpn_mode='manual',include_completed_today=False,overview_daily=False,now=None,overview_only=False,indicator_request=None,overview_target=None):
     local_root=Path(local_root);config=read_json(local_root/'native.json')
     from dashboard.app_config import rebase_local_profiles
     config=rebase_local_profiles(config,local_root)
@@ -413,7 +420,7 @@ def _run_cycle(local_root, *, force=False, budget=120, limit=80, stop_file=None,
         config['_indicator_analysis_request']=selection(**indicator_request)
     if reference_file:config['reference_file']=str(reference_file)
     if overview_only:return _run_overview_cycle(local_root,config,budget=budget,stop_file=stop_file,direct_factory=direct_factory,
-        lifetime=lifetime,vpn_mode=vpn_mode,include_completed_today=include_completed_today,now=now,force=force)
+        lifetime=lifetime,vpn_mode=vpn_mode,include_completed_today=include_completed_today,now=now,force=force,overview_target=overview_target)
     roots=config.get('history_roots',[]);root=maintenance_root(roots);root.mkdir(parents=True,exist_ok=True)
     controls=local_root/'history_control.json'
     def stopped():return bool(stop_file and Path(stop_file).exists()) or bool(lifetime and lifetime.stopped.is_set()) or read_json(controls).get('paused',False)
@@ -650,6 +657,7 @@ def main():
     parser.add_argument('--include-completed-today',action='store_true',help='App may include today only after 15:10, never an unfinished session')
     parser.add_argument('--overview-daily',action='store_true',help='Fill separate ETF/constituent completed-close cache')
     parser.add_argument('--overview-only',action='store_true',help='App-only completed-close cache; no research minute downloads or shared audit rewrite')
+    parser.add_argument('--overview-target',help='Explicit completed overview trading session in YYYY-MM-DD')
     parser.add_argument('--indicator-root',choices=('IF','IH','IC','IM'))
     parser.add_argument('--indicator-slot',type=int,default=0)
     parser.add_argument('--indicator-window',type=int,default=90)
@@ -663,7 +671,7 @@ def main():
         with LauncherLifetime(args.owner_pid,stop_file=args.stop_file) as lifetime:
             result=run_cycle(args.local_root,force=args.force,stop_file=args.stop_file,preserve_existing=args.preserve_existing,
                              incremental=args.incremental,lifetime=lifetime,reference_file=args.reference_file,vpn_mode=args.vpn_mode,
-                             include_completed_today=args.include_completed_today,overview_daily=args.overview_daily,overview_only=args.overview_only,
+                             include_completed_today=args.include_completed_today,overview_daily=args.overview_daily,overview_only=args.overview_only,overview_target=args.overview_target,
                              indicator_request=dict(root=args.indicator_root,slot=args.indicator_slot,window=args.indicator_window,stats=args.indicator_stats) if args.indicator_root else None)
         print(json.dumps({k:result.get(k) for k in ('state','target','pending_symbol_days','inserted')},ensure_ascii=False))
         return 0 if result.get('state') in ('complete','date_checked') else 2

@@ -46,6 +46,33 @@ class AppHistoryTests(unittest.TestCase):
         self.assertEqual(result['state'],'complete');self.assertEqual(result['inserted'],1)
         daily.assert_called_once();fetch.assert_not_called();self.assertGreater(c.client.close.call_count,0)
 
+    def test_selected_completed_session_can_recheck_old_etf_and_oi_without_current_http(self):
+        c=self.fixture()
+        self.overview_reference(c,('2611','2612','2701','2703','2706'))
+        http=Mock(side_effect=AssertionError('Current HTTP must not be used for the historical target'))
+        day='2026-11-27'
+        with patch('dashboard.marketdata.overview_http_closes.collect',http),\
+             patch('dashboard.marketdata.overview_daily.seed_local',return_value=0),\
+             patch('dashboard.marketdata.overview_daily.requests',return_value=[dict(day=day,asset='future',symbols=['IF2612.CFE'])]),\
+             patch('dashboard.marketdata.overview_daily.fill',return_value=dict(inserted=1,pending_rows=0)) as fill:
+            value=hm.run_cycle(c.local,overview_only=True,overview_target=day,
+                direct_factory=lambda _:c.client,now='2026-12-01T10:00:00+08:00')
+        self.assertEqual(value['target'],day)
+        self.assertEqual(value['requested_target'],day)
+        self.assertEqual(value['http_previous_close']['status'],'historical_target')
+        self.assertEqual(fill.call_args.args[3],day)
+        http.assert_not_called()
+
+    def test_selected_session_rejects_weekend_and_unfinished_day_before_ddb(self):
+        c=self.fixture()
+        factory=Mock(side_effect=AssertionError('Invalid dates must not open DDB'))
+        for day in ('2026-11-28','2026-11-30','2026-13-01'):
+            with self.subTest(day=day):
+                value=hm.run_cycle(c.local,overview_only=True,overview_target=day,
+                    direct_factory=factory,now='2026-11-30T10:00:00+08:00',include_completed_today=True)
+                self.assertEqual(value['state'],'waiting_calendar')
+        factory.assert_not_called()
+
     def test_preopen_rollover_recovers_reference_in_the_ddb_cycle_and_replans_closes(self):
         from functools import partial
         import pandas as pd

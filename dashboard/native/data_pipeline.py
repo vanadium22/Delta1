@@ -10,7 +10,7 @@ import time
 import uuid
 
 from PySide6.QtCore import QObject,QThreadPool,QTimer,Signal
-from PySide6.QtWidgets import QWidget,QVBoxLayout,QLabel,QPushButton,QPlainTextEdit,QScrollArea,QGridLayout,QLayout
+from PySide6.QtWidgets import QWidget,QVBoxLayout,QLabel,QPushButton,QPlainTextEdit,QScrollArea,QGridLayout,QLayout,QInputDialog
 
 from dashboard.refresh_evidence import utc_now
 from dashboard.marketdata.bars import _atomic_bytes,_json_bytes
@@ -27,7 +27,7 @@ class DataPipeline(QObject):
         self.enabled=enabled;self.closing=False;self.action=None;self.deep=False;self.once=False;self.force=False;self.pending_reference=None;self.force_reference=False
         self.shutdown_started=None;self.shutdown_finished=None
         self.next_retry=0;self.history_retry=0;self.history_not_before=0;self.quick_due=0;self.last_day=None
-        self.latest_snapshot={};self.reference_started=False;self.completed_target=None
+        self.latest_snapshot={};self.reference_started=False;self.completed_target=None;self.history_target=None
         from dashboard.marketdata.overview_sessions import latest_completed_session
         try:self.completed_target=latest_completed_session()
         except ValueError:pass
@@ -97,11 +97,12 @@ class DataPipeline(QObject):
             elif not self.enabled:self.set_state('cache','只读缓存；自动更新已关闭')
         self.submit(work,done)
 
-    def request_history(self,deep=False,*,force=True):
+    def request_history(self,deep=False,*,force=True,target=None):
         if self.closing or not self.instance_ready():return
         self.model.portable_history_day=None
         self.dismiss_realtime_prompt();self.awaiting_realtime=False;self.prompted_key=None
         self.enabled=True;self.action='history';self.deep=deep;self.force=force;self.history_retry=time.monotonic()+300
+        self.history_target=target
         self.collection.stop();self.model.realtime_verified=False
         self.set_state('draining_realtime','等待本轮实时请求与落库安全结束，再开始'+('后台深核' if deep else '日期增量维护'))
 
@@ -303,7 +304,8 @@ class DataPipeline(QObject):
         elif self.action=='history':
             if not self.collection.running() and not self.task and self.history.process is None and time.monotonic()>=self.history_not_before:
                 self.history.authorized=True
-                if self.history.start(deep=self.deep,force=self.force):
+                options={'target':self.history_target} if self.history_target else {}
+                if self.history.start(deep=self.deep,force=self.force,**options):
                     self.action=None;self.set_state('history','正在后台'+('完整深核' if self.deep else '增量维护'))
                 else:
                     self.action=None;self.set_state('history_wait',self.history.state().get('message','历史配置待处理'))
@@ -325,7 +327,7 @@ class DataPipeline(QObject):
             self.next_retry=time.monotonic()+1
             state=self.history.state()
             progress=state.get('inserted',0)+state.get('overview_daily',{}).get('inserted',0)
-            if self.enabled and state.get('state')=='partial' and progress>0 and (state.get('next_retry') or 0)<=time.time()+30:
+            if self.enabled and not state.get('requested_target') and state.get('state')=='partial' and progress>0 and (state.get('next_retry') or 0)<=time.time()+30:
                 self.request_history(force=False)
                 self.history_not_before=time.monotonic()+max(1,(state.get('next_retry') or time.time())-time.time())
         elif self.collection.running():
@@ -377,7 +379,7 @@ class DataPipeline(QObject):
         h=self.history.state()
         history={k:h.get(k) for k in ('state','message','target','scan_id','scan_groups','scan_total','unknown_groups',
             'pending_symbol_days','missing_bars','scan_complete','verification_scope','scan_metrics','error_type','exit_code','ddb_vpn','overview_daily','overview_continuous',
-            'scope','research_downloads_enabled','http_previous_close','ddb_connection','updated_at','error_code','contract_reference')}
+            'scope','research_downloads_enabled','http_previous_close','ddb_connection','updated_at','error_code','contract_reference','requested_target')}
         vpn=h.get('ddb_vpn') or {}
         instance=getattr(self.window,'instance_lease',None)
         overview=(getattr(self.window,'state',None) or {}).get('market_overview') or {}
@@ -475,7 +477,7 @@ class PipelinePage(QWidget):
         body.setContentsMargins(18,18,18,18);body.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self.scroll_area.setWidget(content);self.actions=QGridLayout();self.actions.setSpacing(10);body.addLayout(self.actions)
         self.buttons=[];self.action_columns=None
-        for title,fn in [('一键补齐收盘',pipeline.one_click),('下载公盘分红 Excel',pipeline.refresh_dividends),('概览日线核验',lambda:pipeline.request_history(True)),
+        for title,fn in [('一键补齐收盘',pipeline.one_click),('下载公盘分红 Excel',pipeline.refresh_dividends),('概览日线核验',lambda:pipeline.request_history(True)),('按交易日补数',self.choose_history_day),
                          ('验证并开始实时',pipeline.request_realtime),('取消 / 只读缓存',pipeline.readonly),('导出诊断',self.export)]:
             button=QPushButton(title);button.clicked.connect(lambda checked=False,f=fn:f());self.buttons.append(button)
         self.arrange_actions()
@@ -499,6 +501,23 @@ class PipelinePage(QWidget):
     def resizeEvent(self,event):
         super().resizeEvent(event);self.arrange_actions()
 
+    def choose_history_day(self):
+        from dashboard.marketdata.overview_sessions import completed_target,latest_completed_session
+        try:latest=latest_completed_session()
+        except ValueError:
+            self.head.setText('交易日历待核验')
+            return
+        day,accepted=QInputDialog.getText(self,'按交易日补数','输入已结束的交易日（YYYY-MM-DD）',text=latest)
+        if not accepted:return
+        try:target=completed_target(day.strip(),latest)
+        except ValueError:
+            self.head.setText('请输入已结束的交易日（YYYY-MM-DD）')
+            return
+        if self.pipeline.history.running():
+            self.head.setText('当前历史补数仍在运行，结束后可选择交易日')
+            return
+        self.pipeline.request_history(target=target)
+
     def export(self):
         try:path=self.pipeline.export();self.head.setText('诊断已保存：'+str(path))
         except OSError as exc:self.head.setText('导出失败：'+type(exc).__name__)
@@ -511,6 +530,12 @@ class PipelinePage(QWidget):
         summary='DDB生效地址 '+str(endpoint.get('host') or '待核验')+':'+str(endpoint.get('port') or '—')
         running=p.history.running()
         if failure:summary+=(' · 本轮DDB阶段 ' if running else ' · 上次DDB阶段 ')+str(failure)
+        daily=history.get('overview_daily') or {}
+        query=daily.get('ddb_query')
+        if query:
+            summary+=(f"\nDDB {daily['target']} · 查询 {query['attempted_batches']}/{query['planned_batches']} 批"
+                f" · 返回 {query['returned_rows']} 行 · 校验通过 {query['validated_rows']} 行 · 写入 {query['inserted_rows']} 行")
+            if query['exit_reason']=='time_budget':summary+=' · 其余批次等待下轮'
         snapshot=(report.get('overview_runtime') or {}).get('latest_snapshot') or {}
         dividend_job=(report.get('overview_runtime') or {}).get('dividend_scheduler') or {}
         dividend_result=dividend_job.get('last_result') or {}

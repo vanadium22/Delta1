@@ -173,8 +173,8 @@ class DatedDataTests(unittest.TestCase):
     def test_ddb_batch_uses_verified_daily_route_and_keeps_raw_native_units(self):
         for asset,symbol,multiple in [('etf','510300.SH',100),('stock','600001.SH',100),('index','000300.SH',1),('future','IF2611.CFE',1)]:
             with self.subTest(asset=asset),tempfile.TemporaryDirectory() as tmp:
-                session=Mock();session.run.side_effect=[1,pd.DataFrame([dict(symbol=symbol,trade_date=pd.Timestamp('2026-10-23'),
-                    open=100.,high=102.,low=99.,close=101.,volume=10.,amount=2.,oi=10.)])]
+                session=Mock();session.run.return_value=pd.DataFrame([dict(symbol=symbol,trade_date=pd.Timestamp('2026-10-23'),
+                    open=100.,high=102.,low=99.,close=101.,volume=10.,amount=2.,oi=10.)])
                 client=SimpleNamespace(session=session,bind=Mock())
                 rows=daily.fetch_batch(client,dict(asset=asset,symbols=[symbol],day='2026-10-23'),tmp)
                 self.assertEqual(rows[symbol]['volume'],10*multiple)
@@ -182,12 +182,14 @@ class DatedDataTests(unittest.TestCase):
                 raw=pd.read_parquet(next(Path(tmp).glob('*.parquet')))
                 self.assertEqual(raw.iloc[0].volume,10)
                 self.assertIn('overviewCodes',session.upload.call_args.args[0])
+                self.assertTrue(session.run.call_args.args[0].startswith('select top 2 '))
                 self.assertNotIn(symbol,str(session.run.call_args.args[0]))
+                session.run.assert_called_once()
 
     def test_bad_dates_duplicates_and_partial_rows_cannot_be_published_as_complete(self):
-        for values,count in [([close_row('510300.SH','2026-10-22')],1),([close_row('510300.SH','2026-10-23')]*2,2)]:
+        for values in ([close_row('510300.SH','2026-10-22')],[close_row('510300.SH','2026-10-23')]*2):
             client=SimpleNamespace(bind=Mock(),session=Mock())
-            client.session.run.side_effect=[count,pd.DataFrame(values)]
+            client.session.run.return_value=pd.DataFrame(values)
             with tempfile.TemporaryDirectory() as tmp,self.assertRaises(ValueError):
                 daily.fetch_batch(client,dict(asset='etf',symbols=['510300.SH'],day='2026-10-23'),tmp)
                 self.assertEqual(list(Path(tmp).glob('*')),[])

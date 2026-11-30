@@ -15,3 +15,11 @@ def latest_completed_session(now=None,*,ready_at=time(15,10)):
             return day.isoformat()
         day-=timedelta(days=1)
     raise ValueError('未找到已核验完成交易日')
+
+def completed_target(value,latest):
+    from .trading_calendar import HOLIDAYS,load_year
+    day=date.fromisoformat(value)
+    if (day.isoformat()!=value or value>latest or day.weekday()>=5 or day.year not in HOLIDAYS
+            or value in load_year(day.year,'.')):
+        raise ValueError('请选择已结束的交易日')
+    return value

@@ -39,10 +39,11 @@ def read_day(config,local_root,day):
     except (OSError,ValueError,TypeError):return {}
 
 
-def publish_day(config,local_root,day,rows,*,missing_only=False):
+def publish_day(config,local_root,day,rows,*,missing_only=False,prepare=None):
     root=directory(config,local_root);path=root/'days'/(day+'.json')
     with _writer_lock(root/'publication'):
         prior=read_day(config,local_root,day)
+        if prepare is not None:rows=prepare(rows,prior.get('rows',{}))
         if missing_only:rows={s:r for s,r in rows.items() if s not in prior.get('rows',{})}
         if not rows:return prior
         value=dict(schema='overview-daily-v1',trade_date=day,source='audited daily closes; individual row sources retained',
@@ -169,83 +170,189 @@ def seed_local(repo,frozen,config,local_root,target,metadata,*,stop=lambda:False
     return count
 
 
-def fetch_batch(client,job,raw_root):
+def fetch_batch(client,job,raw_root,*,evidence=None):
     import numpy as np
     from index_strategy.history.catalog import route,identify,field_map
     from index_strategy.history.transforms import normalize_units,units
-    symbols=job['symbols'];day=job['day']
-    if job['asset'] in ('stock','etf'):
-        info=identify(symbols[0],job['asset'])
-        source=next(s for s in side_sources() if s['kind']==job['asset'])
-    else:info,source=route(symbols[0],'1d',job['asset'])
-    if any(identify(s,job['asset'])['asset']!=info['asset'] for s in symbols):raise ValueError('日线批次类型不一致')
-    client.bind(source,symbols[0])
-    client.session.upload(dict(overviewCodes=symbols,overviewDate=np.datetime64(day,'D')))
-    mapping,missing=field_map(source,asset=job['asset'],depth=0,oi=job['asset']=='future')
-    if any(k not in mapping for k in ('open','high','low','close')):raise ValueError('日线源缺必要OHLC字段')
+    audit={} if evidence is None else evidence
+    symbols=job['symbols'];day=job['day'];asset=job['asset']
+    audit['stage']='source_mapping'
+    if asset in ('stock','etf'):
+        info=identify(symbols[0],asset)
+        source=next(s for s in side_sources() if s['kind']==asset)
+    else:info,source=route(symbols[0],'1d',asset)
+    if any(identify(s,asset)['asset']!=info['asset'] for s in symbols):raise ValueError('日线批次类型不一致')
+    audit['source_table']=source['table']
+    mapping,_=field_map(source,asset=asset,depth=0,oi=asset=='future')
+    if 'close' not in mapping:raise ValueError('日线源缺收盘字段')
+    audit['oi_column']=mapping.get('oi')
     columns={c['name'] for c in source['columns']}
     for column,key in (('S_DQ_PRECLOSE','source_prev_close'),('S_DQ_ADJFACTOR','adjustment_factor')):
         if column in columns:mapping[key]=column
     fields=['S_INFO_WINDCODE as symbol','TRADE_DT as trade_date']+[v+' as '+k for k,v in mapping.items()]
-    where='TRADE_DT=overviewDate, S_INFO_WINDCODE in overviewCodes'
-    count=int(client.session.run('exec count(*) from downloadSource where '+where))
-    if count>len(symbols):raise ValueError('DDB日线同标的同日不唯一，未自动选版本')
-    frame=client.session.run('select '+','.join(fields)+' from downloadSource where '+where+' order by symbol')
-    if len(frame)!=count:raise ValueError('DDB查询期间数据发生变化')
-    if frame.empty:return {}
-    if not set(frame.symbol).issubset(symbols) or frame.symbol.duplicated().any():raise ValueError('DDB日线身份不一致')
-    if not pd.to_datetime(frame.trade_date).dt.date.eq(date.fromisoformat(day)).all():raise ValueError('DDB日线日期不匹配')
+    audit['stage']='bind_source'
+    client.bind(source,symbols[0])
+    audit['stage']='upload_filters'
+    client.session.upload(dict(overviewCodes=symbols,overviewDate=np.datetime64(day,'D')))
+    audit['stage']='select'
+    # A single bounded SELECT avoids a second scan and a separate SDK scalar
+    # conversion. The extra row detects multiplicity without choosing a version.
+    frame=client.session.run(f'select top {len(symbols)+1} '+','.join(fields)+
+        ' from downloadSource where TRADE_DT=overviewDate, S_INFO_WINDCODE in overviewCodes')
+    audit['stage']='validate_result_type'
+    if not isinstance(frame,pd.DataFrame):raise TypeError('DDB日线回包并非数据表')
+    audit['returned_rows']=len(frame)
+    if frame.empty:
+        audit.update(returned_symbols=[],validated_rows=0,validated_close_rows=0,validated_oi_rows=0)
+        return {}
+    audit['stage']='validate_symbols'
+    if len(frame)>len(symbols) or not set(frame.symbol).issubset(symbols) or frame.symbol.duplicated().any():
+        raise ValueError('DDB日线标的或唯一性不匹配')
+    audit['stage']='validate_trade_date'
+    if not pd.to_datetime(frame.trade_date).dt.date.eq(date.fromisoformat(day)).all():
+        raise ValueError('DDB日线日期不匹配')
+    audit['returned_symbols']=sorted(frame.symbol.tolist())
+    audit['stage']='validate_fields'
+    normal,factors=normalize_units(frame,info,'1d');result={}
+    valid_close=[];valid_oi=[];invalid_ohl=[]
+    for row in normal.to_dict('records'):
+        symbol=str(row['symbol'])
+        values={k:float(row[k]) if finite(row.get(k)) else None for k in
+            ('open','high','low','close','volume','amount','oi','source_prev_close','adjustment_factor')}
+        if values['close'] is not None and values['close']>0:valid_close.append(symbol)
+        else:values['close']=None
+        if asset=='future' and values['oi'] is not None and values['oi']>=0:valid_oi.append(symbol)
+        else:values['oi']=None
+        # An invalid open/high/low must not discard a verified close or a
+        # valid closing position. Drop the inconsistent price fields together.
+        o,h,l,c=(values[k] for k in ('open','high','low','close'))
+        if all(v is not None for v in (o,h,l,c)) and not l<=min(o,c)<=max(o,c)<=h:
+            values.update(open=None,high=None,low=None)
+            invalid_ohl.append(symbol)
+        if values['close'] is None and values['oi'] is None:continue
+        result[symbol]=dict(symbol=symbol,trade_date=day,source_at=day+'T15:00:00+08:00',
+            source='DDB '+source['table'],units=units(info),unit_factors=factors,is_final=True,**values)
+    audit.update(validated_rows=len(result),validated_close_rows=len(valid_close),validated_oi_rows=len(valid_oi),
+        invalid_close_symbols=sorted(set(audit['returned_symbols'])-set(valid_close)),
+        invalid_oi_symbols=sorted(set(audit['returned_symbols'])-set(valid_oi)) if asset=='future' else [],
+        inconsistent_ohl_symbols=sorted(invalid_ohl))
+    audit['stage']='archive_raw'
     raw_root=Path(raw_root);raw_root.mkdir(parents=True,exist_ok=True)
     raw_file=raw_root/(uuid.uuid4().hex+'.parquet');frame.to_parquet(raw_file,index=False)
     _atomic_bytes(raw_file.with_suffix('.json'),_json_bytes(dict(source=source['table'],trade_date=day,
         sha256=hashlib.sha256(raw_file.read_bytes()).hexdigest(),rows=len(frame),field_mapping=mapping,
         raw_units='source native units; see audited catalog',fetched_at=datetime.now(timezone.utc).isoformat())))
-    normal,factors=normalize_units(frame,info,'1d');result={}
-    for row in normal.to_dict('records'):
-        prices=[row.get(k) for k in ('open','high','low','close')]
-        if any(not finite(v) or v<=0 for v in prices):continue
-        if not row['low']<=min(row['open'],row['close'])<=max(row['open'],row['close'])<=row['high']:continue
-        values={k:float(row[k]) if finite(row.get(k)) else None for k in
-                ('open','high','low','close','volume','amount','oi','source_prev_close','adjustment_factor')}
-        # Valid OHLC remains useful to percentiles even if OI is unavailable.
-        # requests() independently retains the position gap for the size pie.
-        if values['oi'] is not None and values['oi']<0:values['oi']=None
-        result[str(row['symbol'])]=dict(symbol=str(row['symbol']),trade_date=day,source_at=day+'T15:00:00+08:00',
-            source='DDB '+source['table'],units=units(info),unit_factors=factors,is_final=True,**values)
     return result
 
 
-def fill(client,config,local_root,target,metadata,*,stop=lambda:False,budget=45,fetcher=fetch_batch):
-    root=directory(config,local_root);deadline=time.monotonic()+budget;inserted=0;errors=[];failed=[]
-    jobs=requests(config,local_root,target,metadata)
+def valid_oi(row):
+    return finite(row.get('oi')) and row['oi']>=0
+
+
+def gap_batches(config,local_root,jobs):
+    batches=[]
     for job in jobs:
-        if stop() or time.monotonic()>=deadline:break
-        try:
-            rows=fetcher(client,job,root/'downloads')
-            saved=read_day(config,local_root,job['day']).get('rows',{})
-            # Repeating an unchanged price-only row is not OI progress and must
-            # not create endless five-second retries or duplicate revisions.
-            keys=('symbol','trade_date','source_at','source','is_final','open','high','low','close','volume','amount','oi','source_prev_close','adjustment_factor','units','unit_factors')
-            rows={s:r for s,r in rows.items() if any(r.get(k)!=saved.get(s,{}).get(k) for k in keys)}
-            if rows:publish_day(config,local_root,job['day'],rows);inserted+=len(rows)
-        except Exception as exc:
-            errors.append(type(exc).__name__)
-            failed.append(dict(day=job['day'],asset=job['asset'],symbols=job['symbols'],error_type=type(exc).__name__))
-            # A rejected dated batch must not block unrelated valid closes.
-            # Transport/SDK failures still stop this bounded connection cycle.
-            if not isinstance(exc,(ValueError,KeyError,TypeError)):break
-    remaining=requests(config,local_root,target,metadata)
-    close_gaps=oi_gaps=0
-    for job in remaining:
         saved=read_day(config,local_root,job['day']).get('rows',{})
-        close_gaps+=sum(s not in saved for s in job['symbols'])
-        oi_gaps+=sum(not finite(saved.get(s,{}).get('oi')) or saved[s]['oi']<0 for s in job['symbols']) if job.get('requires_oi') else 0
-    value=dict(schema='overview-daily-status-v1',target=target,inserted=inserted,
-        pending_batches=len(remaining),pending_rows=sum(len(r['symbols']) for r in remaining),
-        status='complete' if not remaining else 'partial',error_types=errors,failed_batches=failed,
-        pending_close_rows=close_gaps,pending_oi_rows=oi_gaps,
+        closes=[s for s in job['symbols'] if s not in saved]
+        positions=[s for s in job['symbols'] if not valid_oi(saved.get(s,{}))] if job.get('requires_oi') else []
+        batches.append(dict(day=job['day'],asset=job['asset'],missing_close_symbols=closes,missing_oi_symbols=positions))
+    return batches
+
+
+def publish_fetched(config,local_root,day,rows):
+    counts=dict(inserted_rows=0,filled_close_rows=0,filled_oi_rows=0,oi_waiting_close_symbols=[])
+    def updates(rows,saved):
+        changed={}
+        for symbol,row in rows.items():
+            prior=saved.get(symbol)
+            if prior is None:
+                if not finite(row.get('close')) or row['close']<=0:
+                    counts['oi_waiting_close_symbols'].append(symbol)
+                    continue
+                changed[symbol]=row
+                counts['filled_close_rows']+=1
+                counts['filled_oi_rows']+=int(valid_oi(row))
+            elif valid_oi(row) and not valid_oi(prior):
+                changed[symbol]={**prior,'oi':row['oi'],'oi_source':row['source']}
+                counts['filled_oi_rows']+=1
+        counts['inserted_rows']=len(changed)
+        return changed
+
+    if rows:publish_day(config,local_root,day,rows,prepare=updates)
+    return counts
+
+
+def batch_key(batch):
+    return batch['day'],batch['asset']
+
+
+def fill(client,config,local_root,target,metadata,*,stop=lambda:False,budget=45,fetcher=None):
+    root=directory(config,local_root);deadline=time.monotonic()+budget
+    jobs=requests(config,local_root,target,metadata)
+    status_file=root/'status.json'
+    try:prior=json.loads(status_file.read_text(encoding='utf8'))
+    except (OSError,ValueError):prior={}
+    # Continue untouched dates first when a previous run used its time budget.
+    prior_gaps=prior.get('pending_details',[]) if prior.get('target')==target else []
+    deferred={batch_key(b) for b in prior_gaps if 'time_budget' in b.get('reasons',{})}
+    if deferred:jobs=sorted(jobs,key=lambda job:batch_key(job) not in deferred)
+    batches=[];failed=[];exit_reason='all_batches_attempted'
+    for job in jobs:
+        if stop():exit_reason='cancelled';break
+        if time.monotonic()>=deadline:exit_reason='time_budget';break
+        audit=dict(day=job['day'],asset=job['asset'],symbols=job['symbols'],requested_rows=len(job['symbols']),
+            returned_rows=None,validated_rows=None,validated_close_rows=None,validated_oi_rows=None,
+            inserted_rows=0,filled_close_rows=0,filled_oi_rows=0,stage='select')
+        started=time.monotonic()
+        try:
+            if fetcher is None:
+                rows=fetch_batch(client,job,root/'downloads',evidence=audit)
+            else:
+                rows=fetcher(client,job,root/'downloads')
+                audit.update(returned_rows=len(rows),validated_rows=len(rows),
+                    validated_close_rows=sum(finite(r.get('close')) and r['close']>0 for r in rows.values()),
+                    validated_oi_rows=sum(valid_oi(r) for r in rows.values()))
+            audit['stage']='publish'
+            audit.update(publish_fetched(config,local_root,job['day'],rows))
+            audit['stage']='complete'
+        except Exception as exc:
+            audit['error_type']=type(exc).__name__
+            failed.append({k:audit[k] for k in ('day','asset','symbols','stage','error_type')})
+            if not isinstance(exc,(ValueError,KeyError,TypeError)):exit_reason='batch_error'
+        finally:
+            audit['seconds']=round(time.monotonic()-started,3)
+            batches.append(audit)
+        if exit_reason=='batch_error':break
+
+    remaining=requests(config,local_root,target,metadata)
+    pending=gap_batches(config,local_root,remaining)
+    attempts={(batch['day'],batch['asset'],symbol):batch for batch in batches for symbol in batch['symbols']}
+    for detail in pending:
+        reasons={}
+        for field in ('close','oi'):
+            for symbol in detail[f'missing_{field}_symbols']:
+                audit=attempts.get((*batch_key(detail),symbol))
+                if audit is None:reason=exit_reason
+                elif audit.get('error_type'):reason=audit['stage']+'_error'
+                elif symbol not in audit.get('returned_symbols',[]):reason='source_no_row'
+                elif field=='oi' and symbol in audit.get('oi_waiting_close_symbols',[]):reason='oi_needs_close'
+                elif field=='oi' and audit.get('oi_column') is None:reason='oi_column_missing'
+                else:reason=f'invalid_or_missing_{field}'
+                reasons.setdefault(reason,{}).setdefault(field,[]).append(symbol)
+        detail['reasons']=reasons
+        detail['reason']=next(iter(reasons)) if len(reasons)==1 else 'mixed'
+    counts={k:sum(b[k] or 0 for b in batches) for k in
+        ('requested_rows','returned_rows','validated_rows','validated_close_rows','validated_oi_rows',
+         'inserted_rows','filled_close_rows','filled_oi_rows')}
+    value=dict(schema='overview-daily-status-v1',target=target,inserted=counts['inserted_rows'],
+        pending_batches=len(remaining),pending_rows=sum(len(j['symbols']) for j in remaining),
+        pending_close_rows=sum(len(b['missing_close_symbols']) for b in pending),
+        pending_oi_rows=sum(len(b['missing_oi_symbols']) for b in pending),
+        status='complete' if not remaining else 'partial',error_types=[b['error_type'] for b in failed],
+        failed_batches=failed,pending_details=pending,ddb_query=dict(**counts,exit_reason=exit_reason,
+            planned_batches=len(jobs),attempted_batches=len(batches),batches=batches),
         updated_at=datetime.now(timezone.utc).isoformat())
-    _atomic_bytes(root/'status.json',_json_bytes(value));return value
+    _atomic_bytes(status_file,_json_bytes(value));return value
 
 
 def quote_rows(config,local_root,day):

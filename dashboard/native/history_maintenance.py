@@ -33,7 +33,7 @@ class HistoryMaintenance:
         value=read(path) if path else {}
         return {**value,**(self.error or {})}
 
-    def start(self,*,deep=False,force=False):
+    def start(self,*,deep=False,force=False,target=None):
         if self.process is not None or not self.authorized or self.closing:return False
         roots=self.model.config.get('history_roots') or []
         if not roots:
@@ -55,6 +55,7 @@ class HistoryMaintenance:
         if os.name=='nt':cmd+=['--owner-pid',str(os.getpid())]
         if not deep:cmd+=['--incremental']
         cmd+=['--include-completed-today','--overview-daily','--overview-only']
+        if target:cmd+=['--overview-target',target]
         request=getattr(self.model,'indicator_analysis_request',None) or getattr(self.model,'indicator_history_request',None)
         if request:
             from dashboard.marketdata.indicator_analysis import aggregate_selection

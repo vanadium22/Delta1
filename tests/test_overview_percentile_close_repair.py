@@ -22,13 +22,71 @@ SYMBOL='IF2611.CFE'
 
 class CloseRepairTests(unittest.TestCase):
     def test_remote_valid_close_is_kept_when_required_oi_is_missing(self):
-        session=Mock();session.run.side_effect=[1,pd.DataFrame([dict(symbol=SYMBOL,trade_date=pd.Timestamp(DAY),
-            open=100.,high=102.,low=99.,close=101.,volume=10.,amount=2.,oi=None)])]
+        session=Mock();session.run.return_value=pd.DataFrame([dict(symbol=SYMBOL,trade_date=pd.Timestamp(DAY),
+            open=100.,high=102.,low=99.,close=101.,volume=10.,amount=2.,oi=None)])
         client=SimpleNamespace(session=session,bind=Mock())
         with tempfile.TemporaryDirectory() as tmp:
             rows=daily.fetch_batch(client,dict(asset='future',day=DAY,symbols=[SYMBOL],requires_oi=True),tmp)
             self.assertEqual(rows[SYMBOL]['close'],101.)
             self.assertIsNone(rows[SYMBOL]['oi']);self.assertTrue(rows[SYMBOL]['is_final'])
+
+    def test_company_oi_can_reuse_verified_close_when_ddb_bar_has_no_price(self):
+        day='2026-11-27';symbol='IF2612.CFE'
+        session=Mock();session.run.return_value=pd.DataFrame([dict(symbol=symbol,trade_date=pd.Timestamp(day),
+            open=None,high=None,low=None,close=None,oi=123.)])
+        client=SimpleNamespace(session=session,bind=Mock())
+        job=dict(asset='future',day=day,symbols=[symbol],requires_oi=True)
+        def requests(config,root,target,meta):
+            saved=daily.read_day(config,root,day).get('rows',{}).get(symbol,{})
+            return [] if daily.valid_oi(saved) else [job]
+
+        with tempfile.TemporaryDirectory() as tmp,patch.object(daily,'requests',side_effect=requests):
+            original=close_row(symbol,day,4321,oi=None)
+            daily.publish_day({},tmp,day,{symbol:original})
+            result=daily.fill(client,{},tmp,day,{})
+            cached=daily.read_day({},tmp,day)['rows'][symbol]
+        self.assertEqual(cached,{**original,'oi':123.,'oi_source':'DDB cindexfutureseodprices'})
+        self.assertEqual(result['pending_oi_rows'],0)
+        counts=result['ddb_query']
+        self.assertEqual([counts[k] for k in ('returned_rows','validated_rows','validated_close_rows','inserted_rows','filled_oi_rows')],
+            [1,1,0,1,1])
+
+    def test_etf_query_and_write_counts_expose_exact_gap_and_stage(self):
+        day='2026-11-26';valid='510300.SH';bad='510500.SH';absent='512100.SH'
+        symbols=[valid,bad,absent]
+        job=dict(asset='etf',day=day,symbols=symbols)
+        def requests(config,root,target,meta):
+            saved=daily.read_day(config,root,day).get('rows',{})
+            return [{**job,'symbols':[s for s in symbols if s not in saved]}]
+        session=Mock()
+        session.run.return_value=pd.DataFrame([dict(symbol=s,trade_date=pd.Timestamp(day),close=c,open=100.,low=200.,high=300.)
+            for s,c in [(valid,110.),(bad,None)]])
+        client=SimpleNamespace(session=session,bind=Mock())
+        with tempfile.TemporaryDirectory() as tmp,patch.object(daily,'requests',side_effect=requests):
+            result=daily.fill(client,{},tmp,'2026-11-27',{})
+            self.assertIsNone(daily.read_day({},tmp,day)['rows'][valid]['low'])
+            session.run.side_effect=TypeError('PRIVATE_DDB_ERROR')
+            failure=daily.fill(client,{},tmp,'2026-11-27',{})
+        self.assertEqual(result['pending_close_rows'],2)
+        self.assertEqual(result['pending_details'][0]['reasons'],
+            dict(invalid_or_missing_close={'close':[bad]},source_no_row={'close':[absent]}))
+        self.assertEqual(result['ddb_query']['batches'][0]['source_table'],'chinaclosedfundeodprice')
+        self.assertEqual([result['ddb_query'][k] for k in ('returned_rows','validated_rows','inserted_rows')],[2,1,1])
+        self.assertEqual(failure['failed_batches'][0]['stage'],'select')
+        self.assertIsNone(failure['ddb_query']['batches'][0]['returned_rows'])
+        self.assertNotIn('PRIVATE_DDB_ERROR',json.dumps(failure))
+
+    def test_budget_retains_exact_pending_dates_and_resumes_untouched_jobs_first(self):
+        jobs=[dict(day=day,asset='etf',symbols=['510300.SH']) for day in ('2026-11-27','2026-11-26')]
+        fetch=Mock(return_value={})
+        with tempfile.TemporaryDirectory() as tmp,patch.object(daily,'requests',return_value=jobs.copy()):
+            with patch.object(daily.time,'monotonic',side_effect=[0.,0.,0.,1.,10.]):
+                first=daily.fill(Mock(),{},tmp,'2026-11-27',{},budget=5,fetcher=fetch)
+            self.assertEqual(first['ddb_query']['attempted_batches'],1)
+            self.assertEqual(first['pending_details'][1]['reasons'],{'time_budget':{'close':['510300.SH']}})
+            fetch.reset_mock()
+            daily.fill(Mock(),{},tmp,'2026-11-27',{},fetcher=fetch)
+            self.assertEqual(fetch.call_args_list[0].args[1]['day'],'2026-11-26')
 
     def position_requests(self,config,root,target,meta):
         saved=daily.read_day(config,root,DAY).get('rows',{}).get(SYMBOL,{})
