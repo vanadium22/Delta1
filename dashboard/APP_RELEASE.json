@@ -1,4 +1,26 @@
 {
+  "colleague_source_check_20261130": {
+    "scope": "Dashboard and standalone read-only DDB daily source diagnostics",
+    "tables": [
+      "aindexeodprices",
+      "cindexfutureseodprices",
+      "chinaclosedfundeodprice"
+    ],
+    "artifact": "local_artifacts/distribution/Delta1_公司看板_20261130_21e7afe.zip",
+    "artifact_bytes": 475600918,
+    "artifact_sha256": "bded5140fedc7d09da51cdcf6c91a1e987b2653a20cfcdfdee3444ef0460c0f7",
+    "runtime_commit": "21e7afe2c5f4807dd6c048e501f440d4b5518bd5",
+    "credentials_included": false,
+    "validation": {
+      "focused_tests": 64,
+      "clean_bundled_tests": 4,
+      "zip_members": 21883,
+      "standalone_old_profile": true,
+      "windows_launcher": true,
+      "offline_external_python": true
+    },
+    "company_network_acceptance": "pending"
+  },
   "colleague_package_20261130": {
     "scope": "Dashboard completed-session DDB batch diagnostics and independent close/position validation",
     "python": "3.13.17-win-amd64",
