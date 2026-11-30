@@ -22,7 +22,7 @@ PYTHON_SHA256='9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38'
 POWERSHELL_SHA256='ce7484804c0f0ad4dda10c958e71acdaf7eebfb22505c1b480f89e0e9f1da94d'
 SOURCE_ROOTS=('dashboard','shared_data','index_strategy','index_futures_basis')
 SUFFIXES={'.py','.ps1','.cmd','.vbs','.json','.txt','.ico','.svg'}
-PORTABLE_FILES=('启动看板.vbs','Python环境设置.vbs','创建桌面快捷方式.vbs','使用说明.txt')
+PORTABLE_FILES=('启动看板.vbs','Python环境设置.vbs','创建桌面快捷方式.vbs','使用说明.txt','DDB日线源核验.cmd')
 PORTABLE_ACTIONS={'首次配置.vbs':'--first-setup','下载公盘分红 Excel.vbs':'--download-dividends'}
 
 

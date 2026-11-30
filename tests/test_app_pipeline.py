@@ -80,6 +80,34 @@ class PipelineTests(unittest.TestCase):
         w.collection.running.return_value=False
         with patch.object(p.history,'start',return_value=True) as start:p.tick();start.assert_called_once()
 
+    def test_ddb_source_check_waits_for_quotes_and_exports_separate_result(self):
+        from dashboard.marketdata.ddb_source_check import SOURCE_CHECK_FILE
+        from dashboard.marketdata.bars import _atomic_bytes,_json_bytes
+        w,p=self.fixture()
+        day='2026-11-27'
+        w.collection.running.return_value=True
+        p.request_source_check(day)
+        w.collection.stop.assert_called_once()
+        with patch('subprocess.Popen') as spawn:
+            p.tick()
+            spawn.assert_not_called()
+            w.collection.running.return_value=False
+            spawn.return_value.poll.return_value=None
+            p.tick()
+            argv=spawn.call_args.args[0]
+            self.assertEqual(argv[argv.index('--date')+1],day)
+            self.assertEqual(p.report()['ddb_source_check']['state'],'checking')
+            self.assertFalse((w.model.local_root/'history_control.json').exists())
+            result=dict(schema='ddb-daily-source-check-v1',state='complete',target=day,tables=[])
+            _atomic_bytes(w.model.local_root/SOURCE_CHECK_FILE,_json_bytes(result))
+            spawn.return_value.poll.return_value=0
+            spawn.return_value.returncode=0
+            p.tick()
+        self.assertEqual(p.report()['ddb_source_check'],result)
+        self.assertIsNone(p.report()['history']['state'])
+        self.assertFalse(p.enabled)
+        w.collection.start.assert_not_called()
+
     def test_realtime_restart_waits_for_current_request_and_keeps_reference_intent(self):
         w,p=self.fixture();w.collection.running.return_value=True
         p.request_realtime(force_reference=True)

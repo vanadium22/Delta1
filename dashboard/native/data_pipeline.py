@@ -118,6 +118,16 @@ class DataPipeline(QObject):
         self.force_reference=force_reference
         self.set_state('reference_before_history','先复核Wind资料，再用本地/HTTP昨收补最新一天，DDB只补剩余历史缺口；现有数据保持可读')
 
+    def request_source_check(self, target):
+        if self.closing or not self.instance_ready():return
+        if self.history.process is not None or self.action is not None:
+            self.set_state(self.phase,'请等当前数据任务结束，再核验 DDB 日线源')
+            return
+        self.dismiss_realtime_prompt();self.awaiting_realtime=False;self.prompted_key=None
+        self.action='source_check';self.history_target=target
+        self.collection.stop()
+        self.set_state('draining_realtime','等待当前报价采集结束，再核验 DDB 日线源')
+
     def request_realtime(self,once=False,*,force_reference=False):
         if self.closing or not self.instance_ready():return
         self.model.portable_history_day=None
@@ -301,6 +311,14 @@ class DataPipeline(QObject):
                     self.reference_started=True
                 if not job.running():self.request_history(force=self.force)
                 else:self.set_state('reference_before_history','Wind低频资料复核中；完成后自动开始DDB补齐，不重复下载或切换实时VPN')
+        elif self.action=='source_check':
+            if not self.collection.running() and not self.task and self.history.process is None:
+                self.history.authorized=True
+                self.action=None
+                if self.history.start(target=self.history_target,source_check=True):
+                    self.set_state('ddb_source_check','正在只读核验三张 DDB 日线源表')
+                else:
+                    self.set_state('history_wait','DDB 日线源核验无法启动，详见诊断')
         elif self.action=='history':
             if not self.collection.running() and not self.task and self.history.process is None and time.monotonic()>=self.history_not_before:
                 self.history.authorized=True
@@ -313,10 +331,16 @@ class DataPipeline(QObject):
         elif self.action=='realtime':
             if self.history.process is None and not self.task and not self.collection.running():
                 self.action=None;self.start_probe()
+        elif self.history.process is not None and self.history.source_check:
+            self.set_state('ddb_source_check','正在只读核验三张 DDB 日线源表')
         elif self.history.process is not None:
             s=self.history.state();side=s.get('overview_daily') or {}
             note=('；概览收盘 '+str(side.get('target'))+'，剩余 '+str(side.get('pending_rows',0))+' 条') if side else ''
             self.set_state('history',s.get('message','历史任务运行中')+note+'；旧结果继续可读')
+        elif code is not None and self.history.source_check:
+            self.history.authorized=False
+            self.set_state('history_finished','DDB 日线源核验结束，结果可导出')
+            self.next_retry=time.monotonic()+1
         elif code is not None:
             self.history.authorized=False
             self.history_retry=time.monotonic()+300
@@ -401,7 +425,7 @@ class DataPipeline(QObject):
             shutdown=self.shutdown_state(),startup=getattr(self.model,'startup_timing',{}),
             indicator_analysis=indicator_summary((getattr(self.window,'state',None) or {}).get('indicator_analysis')),
             indicator_draw=draw,index_industry_changes=changes,
-            ddb_connection=ddb_connection,data_dates=data_dates(overview,self.completed_target),
+            ddb_connection=ddb_connection,ddb_source_check=self.history.source_state(),data_dates=data_dates(overview,self.completed_target),
             history_pid=self.history.process.pid if history_running else None,
             collection_worker_running=self.collection.running(),quick=self.quick,credentials=self.credentials,
             finite_probe=self.probe,collection=collection,history=history,applied=self.applied,
@@ -478,6 +502,7 @@ class PipelinePage(QWidget):
         self.scroll_area.setWidget(content);self.actions=QGridLayout();self.actions.setSpacing(10);body.addLayout(self.actions)
         self.buttons=[];self.action_columns=None
         for title,fn in [('一键补齐收盘',pipeline.one_click),('下载公盘分红 Excel',pipeline.refresh_dividends),('概览日线核验',lambda:pipeline.request_history(True)),('按交易日补数',self.choose_history_day),
+                         ('DDB 日线源核验',lambda:self.choose_history_day(source_check=True)),
                          ('验证并开始实时',pipeline.request_realtime),('取消 / 只读缓存',pipeline.readonly),('导出诊断',self.export)]:
             button=QPushButton(title);button.clicked.connect(lambda checked=False,f=fn:f());self.buttons.append(button)
         self.arrange_actions()
@@ -501,13 +526,15 @@ class PipelinePage(QWidget):
     def resizeEvent(self,event):
         super().resizeEvent(event);self.arrange_actions()
 
-    def choose_history_day(self):
+    def choose_history_day(self, *, source_check=False):
         from dashboard.marketdata.overview_sessions import completed_target,latest_completed_session
         try:latest=latest_completed_session()
         except ValueError:
             self.head.setText('交易日历待核验')
             return
-        day,accepted=QInputDialog.getText(self,'按交易日补数','输入已结束的交易日（YYYY-MM-DD）',text=latest)
+        title='DDB 日线源核验' if source_check else '按交易日补数'
+        previous=self.pipeline.history.state().get('target') if source_check else None
+        day,accepted=QInputDialog.getText(self,title,'输入已结束的交易日（YYYY-MM-DD）',text=previous or latest)
         if not accepted:return
         try:target=completed_target(day.strip(),latest)
         except ValueError:
@@ -516,7 +543,8 @@ class PipelinePage(QWidget):
         if self.pipeline.history.running():
             self.head.setText('当前历史补数仍在运行，结束后可选择交易日')
             return
-        self.pipeline.request_history(target=target)
+        if source_check:self.pipeline.request_source_check(target)
+        else:self.pipeline.request_history(target=target)
 
     def export(self):
         try:path=self.pipeline.export();self.head.setText('诊断已保存：'+str(path))
@@ -536,6 +564,18 @@ class PipelinePage(QWidget):
             summary+=(f"\nDDB {daily['target']} · 查询 {query['attempted_batches']}/{query['planned_batches']} 批"
                 f" · 返回 {query['returned_rows']} 行 · 校验通过 {query['validated_rows']} 行 · 写入 {query['inserted_rows']} 行")
             if query['exit_reason']=='time_budget':summary+=' · 其余批次等待下轮'
+        source=report.get('ddb_source_check') or {}
+        if source:
+            parts=[f"DDB 日线源核验 {source.get('target') or '—'} · "+
+                {'checking':'运行中','complete':'已完成','partial':'部分查询失败','busy':'网络会话占用',
+                 'cancelled':'已取消','time_budget':'超过本轮时间预算'}.get(source.get('state'),'未完成')]
+            if source.get('tables'):parts[0]+=' · 行数按日期 / 日期加代码'
+            names={'index':'指数','future':'期货','etf':'ETF'}
+            for table in source.get('tables',[]):
+                cases=' / '.join(f"{c['day'][5:]} {c.get('date_rows','—')}/{c.get('date_and_code_rows','—')} 行" for c in table['cases'])
+                parts.append(f"{names[table['asset']]} · 最新 {table.get('latest_visible_trade_date') or '—'} · {cases or '源表未读取'}")
+            if source.get('stage'):parts.append('阶段 '+source['stage'])
+            summary+='\n'+'\n'.join(parts)
         snapshot=(report.get('overview_runtime') or {}).get('latest_snapshot') or {}
         dividend_job=(report.get('overview_runtime') or {}).get('dividend_scheduler') or {}
         dividend_result=dividend_job.get('last_result') or {}
