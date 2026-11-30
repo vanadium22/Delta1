@@ -112,8 +112,9 @@ class DailyReportTests(unittest.TestCase):
         latest = render.call_args.kwargs["latest"]
         self.assertEqual(latest["day"], "2025-12-30")
         for period in ("daily", "annual"):
-            self.assertEqual(tuple(latest[period][key] for key in ("actual_futures", "replacement", "difference")),
-                             (0, 99, 25))
+            self.assertEqual(tuple(latest[period][key] for key in
+                                   ("actual_futures", "excel_futures", "difference", "replacement", "excel_total")),
+                             (0, -25, 25, 99, 74))
         self.assertTrue((self.outputs / SERIES_FILENAME).is_file())
         self.assertEqual((self.outputs / CHART_NAME).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         book = load_workbook(self.outputs / BOOK_NAME, read_only=True, data_only=True)

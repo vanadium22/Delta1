@@ -159,18 +159,20 @@ def write_strategy_chart(path, timeline, *, latest):
             previous = (x, y)
 
     def summary_panel():
-        painter.fillRect(QRectF(summary_left, 130, summary_right - summary_left, 422), QColor("#FFFFFF"))
+        painter.fillRect(QRectF(summary_left, 130, summary_right - summary_left, 545), QColor("#FFFFFF"))
         label_x = summary_left + 24
-        amount_columns = (("daily", "当日", summary_left + 257), ("annual", "年内累计", summary_right - 24))
+        amount_columns = (("daily", "当日", summary_left + 270), ("annual", "年内累计", summary_right - 24))
         text(label_x, 174, "最新对账日指标", size=25, bold=True)
         text(label_x, 211, f"{latest['day']}  ·  万元", size=17, color=muted)
         for _, label, x in amount_columns:
             text(x, 251, label, size=17, color=muted, bold=True, align="right")
         metrics = (("actual_futures", "5526 账户收益", ""),
+                   ("excel_futures", "Excel 股指期货", ""),
+                   ("difference", "差额", "5526 − Excel 股指期货"),
                    ("replacement", "实际总收益", "替换后合计"),
-                   ("difference", "差额", "5526 − Excel 股指期货"))
+                   ("excel_total", "Excel 总收益", "Excel 原口径合计"))
         for index, (key, label, detail) in enumerate(metrics):
-            y = 308 + index * 87
+            y = 302 + index * 79
             stroke(label_x, y - 39, summary_right - 24, y - 39, grid)
             text(label_x, y, label, size=20, bold=True)
             if detail:
