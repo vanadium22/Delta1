@@ -6,13 +6,16 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from script_making.storage import ReportError
+from shared_data.io import atomic_json
 from shared_data.paths import DataPaths
 
-from .strategy_pnl import DESK, FIELDS, GROUPS, latest_report, source_reports, summarize
-from .strategy_reconciliation import reconcile
+from .baseline import ACCOUNTS, BASE_DAY
+from .series import SERIES_FILENAME
+from .strategy_pnl import DESK, FIELDS, GROUPS, SETTLED_FIELDS, latest_report, source_reports, summarize
+from .strategy_reconciliation import BOOK_NAME, publish_strategy, reconcile
 
 
 def make_report(folder, day, rows):
@@ -107,7 +110,7 @@ class StrategyPnlTests(unittest.TestCase):
         from .strategy_pnl import FUTURES, INDEX_ETF, OTHER_ETF, STOCK
 
         def snapshot(futures, index, other, stock):
-            return {"unclassified": 0,
+            return {"unclassified": 0, "rollover": {"present": [], "settled": []},
                     "totals": {group: {"realized": str(value), "unrealized": "5"}
                                for group, value in zip((FUTURES, INDEX_ETF, OTHER_ETF, STOCK),
                                                        (futures, index, other, stock))}}
@@ -119,9 +122,9 @@ class StrategyPnlTests(unittest.TestCase):
             "2026-01-05": snapshot(100, 38, 50, 39),
             "2026-01-07": snapshot(150, 44, 47, 48),
         }
-        accounts = {"2025-12-31": {"net_pnl": "25", "ytd_net_pnl": "32"},
-                    "2026-01-05": {"net_pnl": "-20", "ytd_net_pnl": "-20"},
-                    "2026-01-07": {"net_pnl": "10", "ytd_net_pnl": "17"}}
+        accounts = {"2025-12-31": {"net_pnl": "25", "ytd_net_pnl": "32", "since_baseline_net_pnl": "32"},
+                    "2026-01-05": {"net_pnl": "-20", "ytd_net_pnl": "-20", "since_baseline_net_pnl": "12"},
+                    "2026-01-07": {"net_pnl": "10", "ytd_net_pnl": "17", "since_baseline_net_pnl": "49"}}
         days = ["2025-12-30", "2025-12-31", "2026-01-05", "2026-01-06", "2026-01-07"]
         _, last_year, first_day, missing, after_gap = reconcile(days, snapshots, accounts)
         self.assertEqual(last_year["annual"]["difference"], 2)
@@ -135,6 +138,76 @@ class StrategyPnlTests(unittest.TestCase):
         self.assertEqual(after_gap["annual"]["excel_futures"], 20)
         self.assertEqual(after_gap["annual"]["difference"], -3)
         self.assertEqual(after_gap["annual"]["replacement"], 45)
+        self.assertEqual(after_gap["history"]["replacement"], 88)
+
+    def test_cross_year_replay_keeps_settled_history_and_bridges_only_verified_exits(self):
+        def write_report(day, positions):
+            rows = [(DESK, BASE_DAY, code, "沪深300ETF", "CNY", realized, 0, unrealized, 0)
+                    for code, _, realized, unrealized, _ in positions]
+            path = make_report(source, day, rows)
+            book = load_workbook(path)
+            sheet = book["合约信息"]
+            exposure_fields = [field for field in SETTLED_FIELDS if field not in FIELDS]
+            for index, field in enumerate(exposure_fields, len(FIELDS) + 2):
+                sheet.cell(2, index, field)
+            for index, (_, contract, _, _, position) in enumerate(positions, 3):
+                sheet.cell(index, len(FIELDS) + 1, contract)
+                for col in range(len(FIELDS) + 2, len(FIELDS) + 2 + len(exposure_fields)):
+                    sheet.cell(index, col, position)
+            book.save(path)
+            book.close()
+            return path
+
+        source = self.root / "source"
+        outputs = self.root / "output"
+        root = self.root / "data"
+        days = ["2025-12-30", "2025-12-31", "2026-01-05", "2026-01-06"]
+        old = [("510300.SH", "active", 100, 10, 1), ("510500.SH", "closed", -1200, 0, 0),
+               ("510500.SH", "still-reported", 50, 0, 0),
+               ("510310.SH", "closed-between", -10, 5, 1)]
+        new = [("510300.SH", "active", 105, 14, 1), ("510500.SH", "still-reported", 50, 0, 0)]
+        write_report(BASE_DAY, old)
+        write_report(days[0], old)
+        year_end = write_report(days[1], old)
+        write_report(days[2], new)
+        write_report(days[3], [("510300.SH", "active", 105, 17, 1), new[1]])
+        previous_cache = summarize(year_end)
+        atomic_json(root / "strategy_contract_cache.json", {
+            "version": previous_cache["schema_version"],
+            "days": {days[1]: {"source_sha256": previous_cache["source_sha256"],
+                              "totals": previous_cache["totals"], "unclassified": 0}},
+        })
+        account_amounts = [(0, 0, 0), (4, 4, 4), (7, 7, 11), (3, 10, 14)]
+        atomic_json(outputs / SERIES_FILENAME, {"schema_version": 1, "baseline_date": BASE_DAY, "currency": "CNY",
+                    "through": days[-1], "rows": [
+                        {"trading_date": day, "account_id": account, "net_pnl": str(daily),
+                         "ytd_net_pnl": str(annual), "since_baseline_net_pnl": str(history)}
+                        for day, (daily, annual, history) in zip(days, account_amounts)
+                        for account in (*ACCOUNTS, "total")
+                    ]})
+        self.assertEqual(publish_strategy(self.root, root, outputs, days, source_dir=source), days[-1])
+        with (outputs / BOOK_NAME).open("rb") as file:
+            book = load_workbook(file, read_only=True, data_only=True)
+            try:
+                self.assertEqual(book["每日PnL"]["J4"].value, 21)
+                self.assertEqual(book["年内累计"]["J5"].value, 27)
+                self.assertEqual(book["历史累计"]["J5"].value, 31)
+                row = list(book["ETF跨年核对"].values)[1]
+                self.assertEqual(row[11:15], (1214, 1, -1200, 14))
+            finally:
+                book.close()
+
+        year_end.unlink()
+        self.assertEqual(publish_strategy(self.root, root, outputs, days, source_dir=source), days[-1])
+        with (outputs / BOOK_NAME).open("rb") as file:
+            book = load_workbook(file, read_only=True, data_only=True)
+            try:
+                self.assertEqual(book["年内累计"]["G5"].value, 10)
+                self.assertIsNone(book["年内累计"]["J5"].value)
+                self.assertIsNone(book["历史累计"]["J5"].value)
+                self.assertIn("2025-12-31", list(book["ETF跨年核对"].values)[1][-1])
+            finally:
+                book.close()
 
     def test_backfill_checks_only_requested_older_dates(self):
         paths = DataPaths.for_repo(self.root)

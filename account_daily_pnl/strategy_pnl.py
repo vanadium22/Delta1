@@ -35,6 +35,8 @@ INDEXES = {"50": "上证50", "300": "沪深300", "500": "中证500", "1000": "�
 REALIZED = ("已实现资产收益_结算货币", "已实现利率收益_结算货币")
 UNREALIZED = ("待实现资产收益_结算货币", "待实现利率收益_结算货币")
 FIELDS = ("交易对手名称", "起始日", "标的物代码", "标的物名称", "交易货币", *REALIZED, *UNREALIZED)
+SETTLED_FIELDS = ("标的名义数量", "标的名义本金额", "标的市值", "Delta（我方方向）",
+                  "Delta金额（我方方向）", "待实现预付金返息", *UNREALIZED)
 WORKBOOK_ERRORS = (OSError, ValueError, BadZipFile, InvalidFileException, SyntaxError, KeyError)
 
 
@@ -81,7 +83,7 @@ def amount(row, fields, row_number):
     return result
 
 
-def summarize(path):
+def summarize(path, *, include_rollover=False):
     day = file_date(path.name, "strategy")
     if day is None:
         raise ReportError("日报文件须使用原始文件名 D1策略台日报_YYYY-MM-DD.xlsx。")
@@ -91,6 +93,9 @@ def summarize(path):
     totals = {group: Totals() for group in GROUPS}
     indexes = {index: Totals() for index in INDEXES.values()}
     daily = defaultdict(lambda: defaultdict(Totals))
+    etfs = defaultdict(Totals)
+    contracts, open_keys = set(), set()
+    settled = defaultdict(lambda: defaultdict(Totals))
     unclassified = []
     try:
         if SHEET not in book.sheetnames:
@@ -103,15 +108,29 @@ def summarize(path):
             if header.count(field) != 1:
                 raise ReportError(f"{SHEET}第 2 行须有唯一的「{field}」列。")
         columns = {field: header.index(field) for field in FIELDS}
+        rollover_fields = ("合约编号", *SETTLED_FIELDS)
+        rollover_columns = ({field: header.index(field) for field in rollover_fields}
+                            if include_rollover and all(header.count(field) == 1 for field in rollover_fields)
+                            else {})
+        rollover_identifiers_complete = True
         for row_number, values in enumerate(rows, 3):
             row = {field: values[i] if i < len(values) else None for field, i in columns.items()}
             if str(row["交易对手名称"] or "").strip() != DESK:
                 continue
             code = str(row["标的物代码"] or "").strip().upper()
             name = str(row["标的物名称"] or "").strip()
+            contract_key = None
+            if rollover_columns:
+                contract_values = {field: values[i] if i < len(values) else None for field, i in rollover_columns.items()}
+                identifier = str(contract_values["合约编号"] or "").strip()
+                if identifier and code:
+                    contract_key = (identifier, code)
+                    contracts.add(contract_key)
             group, index = classify(code, name)
             if group is None:
                 unclassified.append({"row": row_number, "code": code, "name": name})
+                if contract_key is not None:
+                    open_keys.add(contract_key)
                 continue
             start = row["起始日"]
             try:
@@ -127,18 +146,39 @@ def summarize(path):
                 daily[start][category].add(*earnings)
             if index:
                 indexes[index].add(*earnings)
+            if include_rollover and group == ETF:
+                etfs[code].add(*earnings)
+            if rollover_columns:
+                if contract_key is None:
+                    rollover_identifiers_complete = False
+                elif all(type(contract_values[field]) in (float, int) and contract_values[field] == 0
+                         for field in SETTLED_FIELDS):
+                    for category in categories:
+                        settled[contract_key][category].add(*earnings)
+                else:
+                    open_keys.add(contract_key)
     finally:
         book.close()
     if sha256(path) != fingerprint:
         raise ReportError("统计期间日报已更新，请重新运行。")
-    return {"schema_version": SNAPSHOT_VERSION, "report_date": day.isoformat(), "source_sha256": fingerprint,
-            "currency": "CNY", "counterparty": DESK,
-            "desk_rows": sum(totals[group].rows for group in (FUTURES, ETF, STOCK)) + len(unclassified),
-            "totals": {group: totals[group].as_dict() for group in GROUPS},
-            "index_etfs": {index: totals.as_dict() for index, totals in indexes.items()},
-            "by_start_date": {start.isoformat(): {group: sums.as_dict() for group, sums in groups.items()}
-                              for start, groups in sorted(daily.items())},
-            "unclassified": unclassified}
+    summary = {"schema_version": SNAPSHOT_VERSION, "report_date": day.isoformat(), "source_sha256": fingerprint,
+               "currency": "CNY", "counterparty": DESK,
+               "desk_rows": sum(totals[group].rows for group in (FUTURES, ETF, STOCK)) + len(unclassified),
+               "totals": {group: totals[group].as_dict() for group in GROUPS},
+               "index_etfs": {index: totals.as_dict() for index, totals in indexes.items()},
+               "by_start_date": {start.isoformat(): {group: sums.as_dict() for group, sums in groups.items()}
+                                 for start, groups in sorted(daily.items())},
+               "unclassified": unclassified}
+    if include_rollover:
+        summary["etf_by_instrument"] = {code: sums.as_dict() for code, sums in etfs.items()}
+        summary["rollover"] = None
+        if rollover_columns and rollover_identifiers_complete:
+            summary["rollover"] = {
+                "present": [list(key) for key in sorted(contracts)],
+                "settled": [{"key": list(key), "groups": {group: sums.as_dict() for group, sums in groups.items()}}
+                            for key, groups in sorted(settled.items()) if key not in open_keys],
+            }
+    return summary
 
 
 def source_reports(repo, days, source_dir, local_only, *, backfill=True):
