@@ -271,6 +271,7 @@ def main(argv=None):
     parser.add_argument('--current-route', action='store_true', help='Use existing network only, skip automatic VPN setup')
     parser.add_argument('--configured-python', action='store_true', help='Honor the configured history interpreter')
     parser.add_argument('--reference-file', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--run-id', type=uuid.UUID, help=argparse.SUPPRESS)
     parser.add_argument('--owner-pid', type=int)
     parser.add_argument('--stop-file', type=Path)
     import sys
@@ -310,6 +311,7 @@ def main(argv=None):
         output = folder / f'ddb-source-{stamp}-{uuid.uuid4().hex[:6]}.json'
     else:
         output = args.output.resolve()
+    result['run_id'] = args.run_id.hex if args.run_id else uuid.uuid4().hex
     _atomic_bytes(output, _json_bytes(result))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     print(f'JSON · {output}')

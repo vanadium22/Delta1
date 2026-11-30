@@ -40,7 +40,8 @@ class HistoryMaintenance:
         if not self.source_check:return read(path)
         if self.running():return dict(state='checking',target=self.source_target)
         if self.error:return self.error
-        if path.is_file() and path.stat().st_mtime>=self.started_at:return read(path)
+        value=read(path)
+        if value.get('run_id')==self.source_run_id:return value
         return dict(state='failed',target=self.source_target,stage='worker_output')
 
     def start(self,*,deep=False,force=False,target=None,source_check=False):
@@ -67,7 +68,8 @@ class HistoryMaintenance:
         cmd=[*prefix,'--local-root',str(self.model.local_root),'--stop-file',str(self.stop_file)]
         if os.name=='nt':cmd+=['--owner-pid',str(os.getpid())]
         if source_check:
-            cmd+=['--output',str(self.model.local_root/SOURCE_CHECK_FILE)]
+            self.source_run_id=uuid.uuid4().hex
+            cmd+=['--output',str(self.model.local_root/SOURCE_CHECK_FILE),'--run-id',self.source_run_id]
             if target:cmd+=['--date',target]
             if self.model.config.get('reference_file'):cmd+=['--reference-file',str(self.model.config['reference_file'])]
         else:

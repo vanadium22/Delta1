@@ -98,11 +98,14 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(argv[argv.index('--date')+1],day)
             self.assertEqual(p.report()['ddb_source_check']['state'],'checking')
             self.assertFalse((w.model.local_root/'history_control.json').exists())
-            result=dict(schema='ddb-daily-source-check-v1',state='complete',target=day,tables=[])
-            _atomic_bytes(w.model.local_root/SOURCE_CHECK_FILE,_json_bytes(result))
+            result=dict(schema='ddb-daily-source-check-v1',state='complete',target=day,tables=[],
+                        run_id=argv[argv.index('--run-id')+1])
+            _atomic_bytes(w.model.local_root/SOURCE_CHECK_FILE,_json_bytes({**result,'run_id':'previous'}))
             spawn.return_value.poll.return_value=0
             spawn.return_value.returncode=0
             p.tick()
+        self.assertEqual(p.report()['ddb_source_check']['stage'],'worker_output')
+        _atomic_bytes(w.model.local_root/SOURCE_CHECK_FILE,_json_bytes(result))
         self.assertEqual(p.report()['ddb_source_check'],result)
         self.assertIsNone(p.report()['history']['state'])
         self.assertFalse(p.enabled)
