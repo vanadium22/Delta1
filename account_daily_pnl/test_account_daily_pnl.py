@@ -105,9 +105,15 @@ class DailyReportTests(unittest.TestCase):
         with (patch("account_daily_pnl.sources.BctClient", FakeBct),
               patch("account_daily_pnl.charts.write_strategy_chart", wraps=write_strategy_chart) as render):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
-        render.assert_called_once_with(self.outputs / CHART_NAME, [
+        render.assert_called_once()
+        self.assertEqual(render.call_args.args, (self.outputs / CHART_NAME, [
             {"day": "2025-12-30", "daily_pnl": 0, "ytd_pnl": 0, "ytd_total": 99},
-        ])
+        ]))
+        latest = render.call_args.kwargs["latest"]
+        self.assertEqual(latest["day"], "2025-12-30")
+        for period in ("daily", "annual"):
+            self.assertEqual(tuple(latest[period][key] for key in ("actual_futures", "replacement", "difference")),
+                             (0, 99, 25))
         self.assertTrue((self.outputs / SERIES_FILENAME).is_file())
         self.assertEqual((self.outputs / CHART_NAME).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         book = load_workbook(self.outputs / BOOK_NAME, read_only=True, data_only=True)

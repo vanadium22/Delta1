@@ -88,20 +88,21 @@ def _save_png(image, path):
         stage.unlink(missing_ok=True)
 
 
-def write_strategy_chart(path, timeline):
+def write_strategy_chart(path, timeline, *, latest):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPointF, QRectF
     from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen
 
     app = QGuiApplication.instance() or QGuiApplication([])
     family = chart_font()
-    image = QImage(1440, 960, QImage.Format.Format_RGB32)
+    image = QImage(1680, 960, QImage.Format.Format_RGB32)
     image.fill(QColor("#EEF2F7"))
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     text = partial(_draw_text, painter, family)
 
-    left, right = 165, 1275
+    left, right = 165, 1090
+    chart_right, summary_left, summary_right = 1190, 1210, 1634
     navy, positive, negative = "#254F90", "#61A9A1", "#CE8F7E"
     muted, grid, zero = "#50637C", "#E0E7EF", "#899BB0"
     days = [row["day"] for row in timeline]
@@ -157,20 +158,41 @@ def write_strategy_chart(path, timeline):
             painter.drawEllipse(QPointF(x, y), 2.2, 2.2)
             previous = (x, y)
 
+    def summary_panel():
+        painter.fillRect(QRectF(summary_left, 130, summary_right - summary_left, 422), QColor("#FFFFFF"))
+        label_x = summary_left + 24
+        amount_columns = (("daily", "当日", summary_left + 257), ("annual", "年内累计", summary_right - 24))
+        text(label_x, 174, "最新对账日指标", size=25, bold=True)
+        text(label_x, 211, f"{latest['day']}  ·  万元", size=17, color=muted)
+        for _, label, x in amount_columns:
+            text(x, 251, label, size=17, color=muted, bold=True, align="right")
+        metrics = (("actual_futures", "5526 账户收益", ""),
+                   ("replacement", "实际总收益", "替换后合计"),
+                   ("difference", "差额", "5526 − Excel 股指期货"))
+        for index, (key, label, detail) in enumerate(metrics):
+            y = 308 + index * 87
+            stroke(label_x, y - 39, summary_right - 24, y - 39, grid)
+            text(label_x, y, label, size=20, bold=True)
+            if detail:
+                text(label_x, y + 28, detail, size=16, color=muted)
+            for period, _, x in amount_columns:
+                value = latest[period][key]
+                text(x, y, "—" if value is None else f"{value / 10000:,.2f}", size=21, bold=True, align="right")
+
     try:
         text(48, 67, "5526 账户收益与策略台总收益", size=39, bold=True)
         text(49, 105, f"{days[0]} 至 {days[-1]}  ·  {len(days)} 个交易日", size=19, color=muted)
-        painter.fillRect(QRectF(46, 130, 1348, 422), QColor("#FFFFFF"))
-        painter.fillRect(QRectF(46, 574, 1348, 326), QColor("#FFFFFF"))
+        painter.fillRect(QRectF(46, 130, chart_right - 46, 422), QColor("#FFFFFF"))
+        painter.fillRect(QRectF(46, 574, chart_right - 46, 326), QColor("#FFFFFF"))
 
         text(76, 174, "5526 账户直算", size=27, bold=True)
-        stroke(760, 167, 790, 167, navy, 3)
-        text(801, 173, "年内累计净盈亏", size=18, color=muted)
-        for x, color, label in ((1000, positive, "每日盈利"), (1161, negative, "每日亏损")):
+        stroke(622, 167, 652, 167, navy, 3)
+        text(663, 173, "年内累计净盈亏", size=18, color=muted)
+        for x, color, label in ((838, positive, "每日盈利"), (993, negative, "每日亏损")):
             painter.fillRect(QRectF(x, 160, 27, 12), QColor(color))
             text(x + 37, 173, label, size=18, color=muted)
         text(76, 212, "年内累计（万元）", size=17, color=navy)
-        text(1361, 212, "每日盈亏（万元）", size=17, color=muted, align="right")
+        text(chart_right - 33, 212, "每日盈亏（万元）", size=17, color=muted, align="right")
         guides(242, 520)
         cumulative_y = amount_axis(series["ytd_pnl"], 242, 520, side="left", color=navy)
         daily_y = amount_axis(series["daily_pnl"], 242, 520, side="right", color=muted)
@@ -185,14 +207,15 @@ def write_strategy_chart(path, timeline):
         curve(series["ytd_pnl"], cumulative_y)
 
         text(76, 617, "总收益 · 年内累计（万元）", size=25, bold=True)
-        text(1361, 617, "替换后合计  ·  个股＋全部 ETF＋5526 实盘净盈亏",
+        text(chart_right - 33, 617, "替换后合计  ·  个股＋全部 ETF＋5526 实盘净盈亏",
              size=18, color=muted, align="right")
         guides(657, 852, dates=True)
         total_y = amount_axis(series["ytd_total"], 657, 852, side="left", color=muted, highlight_zero=True)
         curve(series["ytd_total"], total_y)
         if all(value is None for value in series["ytd_total"]):
             text((left + right) / 2, 744, "该期间缺少可用总收益", size=21, color=muted, align="center")
-        text(49, 937, "缺项留空，折线在缺项处断开。数据来源、截止日期和计算口径见对账 Excel。",
+        summary_panel()
+        text(49, 937, "缺项时折线断开，指标显示「—」。数据来源和计算口径见对账 Excel。",
              size=17, color=muted)
     finally:
         painter.end()
