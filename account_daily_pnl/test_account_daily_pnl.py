@@ -89,6 +89,7 @@ class DailyReportTests(unittest.TestCase):
             data.close()
 
     def test_full_run_generates_strategy_workbook_and_chart_after_account_series(self):
+        from account_daily_pnl.charts import write_strategy_chart
         from account_daily_pnl.strategy_pnl import DESK
         from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
         from account_daily_pnl.test_strategy_pnl import make_report
@@ -99,10 +100,14 @@ class DailyReportTests(unittest.TestCase):
             make_report(self.args.strategy_source_dir, stamp, [
                 (DESK, BASE_DAY, "IF2512.CFE", "股指期货", "CNY", futures, 0, 5, 0),
             ])
-        with patch("account_daily_pnl.sources.BctClient", FakeBct):
+        with (patch("account_daily_pnl.sources.BctClient", FakeBct),
+              patch("account_daily_pnl.charts.write_strategy_chart", wraps=write_strategy_chart) as render):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
+        render.assert_called_once_with(self.outputs / CHART_NAME, [
+            {"day": "2025-12-30", "daily_pnl": 0, "ytd_pnl": 0, "ytd_difference": 25},
+        ])
         self.assertTrue((self.outputs / SERIES_FILENAME).is_file())
-        self.assertGreater((self.outputs / CHART_NAME).stat().st_size, 0)
+        self.assertEqual((self.outputs / CHART_NAME).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         book = load_workbook(self.outputs / BOOK_NAME, read_only=True, data_only=True)
         try:
             metrics = {row[0]: row[1:] for row in book["收益汇总"].iter_rows(min_row=2, max_col=3, values_only=True)}
@@ -126,6 +131,10 @@ class DailyReportTests(unittest.TestCase):
         manifest = app.read_json(result)
         self.assertEqual(manifest["mail"]["subject"], "策略台 PnL 汇总 2025-12-30")
         self.assertEqual(len(manifest["mail"]["attachments"]), 2)
+        image = manifest["mail"]["attachments"][1]
+        self.assertEqual(image["content_id"], "strategy-pnl@daily")
+        self.assertTrue(image["also_attach"])
+        self.assertEqual(image["sha256"], sha256(self.outputs / CHART_NAME))
         self.assertIn("账户收益截至 2025-12-31，策略台对账截至 2025-12-30", log.getvalue())
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], "2025-12-31")
         book = load_workbook(self.outputs / BOOK_NAME, read_only=True, data_only=True)

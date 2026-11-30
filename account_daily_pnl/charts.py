@@ -1,6 +1,7 @@
 """Export account performance charts as PNG using the company Qt runtime."""
 
 from collections import defaultdict
+from functools import partial
 import math
 import os
 from pathlib import Path
@@ -45,43 +46,174 @@ def write_charts(paths, history, annual):
     del app
 
 
-def write_strategy_chart(path, timeline, summary):
+def _draw_text(painter, family, x, y, label, *, size=16, color="#25354A", bold=False, align="left"):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QColor, QFont, QFontMetricsF
+
+    font = QFont(family)
+    font.setPixelSize(size)
+    font.setBold(bold)
+    painter.setFont(font)
+    painter.setPen(QColor(color))
+    if align != "left":
+        width = QFontMetricsF(font).horizontalAdvance(label)
+        x -= width if align == "right" else width / 2
+    painter.drawText(QPointF(x, y), label)
+
+
+def _amount_ticks(values):
+    known = [value for value in values if value is not None]
+    floor, ceiling = min([0, *known]), max([0, *known])
+    spread = ceiling - floor or 1
+    raw_step = spread / 4
+    power = 10 ** math.floor(math.log10(raw_step))
+    step = min(value * power for value in (1, 2, 2.5, 5, 10) if value * power >= raw_step)
+    floor = math.floor(floor / step) * step
+    ceiling = math.ceil(ceiling / step) * step
+    if floor == ceiling:
+        floor, ceiling = -step, step
+    digits = max(0, min(6, -math.floor(math.log10(step)) + (step / power == 2.5)))
+    ticks = [floor + index * step for index in range(round((ceiling - floor) / step) + 1)]
+    return floor, ceiling, step, ticks, digits
+
+
+def _save_png(image, path):
+    with NamedTemporaryFile(dir=path.parent, suffix=".png", delete=False) as temporary:
+        stage = Path(temporary.name)
+    try:
+        if not image.save(str(stage), "PNG"):
+            raise OSError(f"无法保存收益图：{path}")
+        stage.replace(path)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+def write_strategy_chart(path, timeline):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen
 
     app = QGuiApplication.instance() or QGuiApplication([])
-    colors = {"Excel股指期货": "#2563B5", "5526实盘净盈亏": "#148579"}
-    notes = ("Excel 日度和年内累计使用同口径日报余额差。5526 使用账户净盈亏。",
-             "曲线断点及汇总中的「—」表示缺数据。来源、日期和口径详见对账 Excel。")
-    write_chart(path, timeline, "策略台 PnL 对账", "ytd_pnl", chart_font(),
-                palette=colors, summary=summary, notes=notes)
+    family = chart_font()
+    image = QImage(1440, 960, QImage.Format.Format_RGB32)
+    image.fill(QColor("#EEF2F7"))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    text = partial(_draw_text, painter, family)
+
+    left, right = 165, 1275
+    navy, positive, negative = "#254F90", "#61A9A1", "#CE8F7E"
+    muted, grid, zero = "#50637C", "#E0E7EF", "#899BB0"
+    days = [row["day"] for row in timeline]
+    series = {key: [float(row[key]) / 10000 if row[key] is not None else None for row in timeline]
+              for key in ("daily_pnl", "ytd_pnl", "ytd_difference")}
+    spacing = (right - left) / max(1, len(days) - 1)
+    plot_positions = [(left + right) / 2] if len(days) == 1 else [left + i * spacing for i in range(len(days))]
+    bar_width = min(15, spacing * .68)
+    tick_count = min(7, len(days))
+    tick_indices = [0] if tick_count == 1 else [
+        round(i * (len(days) - 1) / (tick_count - 1)) for i in range(tick_count)
+    ]
+
+    def stroke(x1, y1, x2, y2, color, width=1):
+        painter.setPen(QPen(QColor(color), width))
+        painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+    def guides(top, bottom, *, dates=False):
+        for index in tick_indices:
+            x = plot_positions[index]
+            stroke(x, top, x, bottom, "#ECF1F6")
+            if dates:
+                text(x, bottom + 29, days[index][5:], size=17, color=muted, align="center")
+
+    def amount_axis(values, top, bottom, *, side, color, highlight_zero=False):
+        floor, ceiling, step, ticks, digits = _amount_ticks(values)
+
+        def y_at(value):
+            return bottom - (bottom - top) * (value - floor) / (ceiling - floor)
+
+        for value in ticks:
+            at_zero = abs(value) < step / 100
+            y = y_at(value)
+            label = f"{0 if at_zero else value:,.{digits}f}"
+            if side == "left":
+                stroke(left, y, right, y, zero if at_zero and highlight_zero else grid)
+                text(left - 14, y + 6, label, size=17, color=color, align="right")
+            else:
+                text(right + 14, y + 6, label, size=17, color=color)
+        return y_at
+
+    def curve(values, y_at):
+        previous = None
+        for x, value in zip(plot_positions, values):
+            if value is None:
+                previous = None
+                continue
+            y = y_at(value)
+            if previous is not None:
+                stroke(*previous, x, y, navy, 3)
+            painter.setPen(QColor(navy))
+            painter.setBrush(QColor(navy))
+            painter.drawEllipse(QPointF(x, y), 2.2, 2.2)
+            previous = (x, y)
+
+    try:
+        text(48, 67, "5526 收益与 Excel 对账差额", size=39, bold=True)
+        text(49, 105, f"{days[0]} 至 {days[-1]}  ·  {len(days)} 个交易日", size=19, color=muted)
+        painter.fillRect(QRectF(46, 130, 1348, 422), QColor("#FFFFFF"))
+        painter.fillRect(QRectF(46, 574, 1348, 326), QColor("#FFFFFF"))
+
+        text(76, 174, "5526 账户直算", size=27, bold=True)
+        stroke(760, 167, 790, 167, navy, 3)
+        text(801, 173, "年内累计净盈亏", size=18, color=muted)
+        for x, color, label in ((1000, positive, "每日盈利"), (1161, negative, "每日亏损")):
+            painter.fillRect(QRectF(x, 160, 27, 12), QColor(color))
+            text(x + 37, 173, label, size=18, color=muted)
+        text(76, 212, "年内累计（万元）", size=17, color=navy)
+        text(1361, 212, "每日盈亏（万元）", size=17, color=muted, align="right")
+        guides(242, 520)
+        cumulative_y = amount_axis(series["ytd_pnl"], 242, 520, side="left", color=navy)
+        daily_y = amount_axis(series["daily_pnl"], 242, 520, side="right", color=muted)
+        daily_zero = daily_y(0)
+        stroke(left - 9, daily_zero, right + 9, daily_zero, zero, 1.2)
+        for x, value in zip(plot_positions, series["daily_pnl"]):
+            if value is None:
+                continue
+            y = daily_y(value)
+            painter.fillRect(QRectF(x - bar_width / 2, min(y, daily_zero), bar_width,
+                                    max(1.5, abs(y - daily_zero))), QColor(positive if value >= 0 else negative))
+        curve(series["ytd_pnl"], cumulative_y)
+
+        text(76, 617, "年内累计差额（万元）", size=25, bold=True)
+        text(1361, 617, "5526 账户直算 − Excel 股指期货", size=18, color=muted, align="right")
+        guides(657, 852, dates=True)
+        difference_y = amount_axis(series["ytd_difference"], 657, 852, side="left", color=muted, highlight_zero=True)
+        curve(series["ytd_difference"], difference_y)
+        if all(value is None for value in series["ytd_difference"]):
+            text((left + right) / 2, 744, "该期间缺少可用累计差额", size=21, color=muted, align="center")
+        text(49, 937, "缺项留空，折线在缺项处断开。数据来源、截止日期和计算口径见对账 Excel。",
+             size=17, color=muted)
+    finally:
+        painter.end()
+    _save_png(image, path)
     del app
 
 
-def write_chart(path, timeline, title, cumulative_key, family, *, palette=COLORS, summary=(), notes=ACCOUNT_NOTES):
+def write_chart(path, timeline, title, cumulative_key, family):
     from PySide6.QtCore import QPointF, QRectF, Qt
-    from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen
+    from PySide6.QtGui import QColor, QImage, QPainter, QPen
 
     series = defaultdict(list)
     days = list(dict.fromkeys(row["day"] for row in timeline))
     for row in timeline:
         series[row["account"]].append(row)
 
-    image = QImage(1600 if summary else 1440, 1010, QImage.Format.Format_RGB32)
-    panel_end = 916 if summary else 1394
+    image = QImage(1440, 1010, QImage.Format.Format_RGB32)
+    panel_end = 1394
     image.fill(QColor("#F3F6FA"))
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-    def text(x, y, label, *, size=16, color="#25354A", bold=False, align_right=False):
-        font = QFont(family)
-        font.setPixelSize(size)
-        font.setBold(bold)
-        painter.setFont(font)
-        painter.setPen(QColor(color))
-        if align_right:
-            x -= QFontMetricsF(font).horizontalAdvance(label)
-        painter.drawText(QPointF(x, y), label)
+    text = partial(_draw_text, painter, family)
 
     def panel(top, label, metric):
         painter.fillRect(QRectF(46, top, panel_end - 46, 361), QColor("#FFFFFF"))
@@ -89,17 +221,9 @@ def write_chart(path, timeline, title, cumulative_key, family, *, palette=COLORS
         text(70, top + 69, "金额 · 万元", color="#5C6C80")
         left, right, first_y, last_y = 150, panel_end - 40, top + 90, top + 303
         by_account = {account: [float(row[metric]) / 10000 if row[metric] is not None else None
-                               for row in series[account]] for account in palette}
+                               for row in series[account]] for account in COLORS}
         known = [value for points in by_account.values() for value in points if value is not None]
-        floor, ceiling = min([0, *known]), max([0, *known])
-        spread = ceiling - floor or 1
-        raw_step = spread / 4
-        power = 10 ** math.floor(math.log10(raw_step))
-        step = min(value * power for value in (1, 2, 2.5, 5, 10) if value * power >= raw_step)
-        floor = math.floor(floor / step) * step
-        ceiling = math.ceil(ceiling / step) * step
-        if floor == ceiling:
-            floor, ceiling = -step, step
+        floor, ceiling, step, levels, digits = _amount_ticks(known)
 
         def x_at(index):
             return (left + right) / 2 if len(days) == 1 else left + (right - left) * index / (len(days) - 1)
@@ -107,12 +231,10 @@ def write_chart(path, timeline, title, cumulative_key, family, *, palette=COLORS
         def y_at(value):
             return last_y - (last_y - first_y) * (value - floor) / (ceiling - floor)
 
-        for index in range(round((ceiling - floor) / step) + 1):
-            value = floor + index * step
+        for value in levels:
             y = y_at(value)
             painter.setPen(QPen(QColor("#AAB8C9" if abs(value) < step / 100 else "#E0E7EF"), 1))
             painter.drawLine(QPointF(left, y), QPointF(right, y))
-            digits = max(0, min(6, -math.floor(math.log10(step)) + (step / power == 2.5)))
             text(68, y + 5, f"{0 if abs(value) < step / 100 else value:,.{digits}f}", size=15, color="#5C6C80")
         ticks = 1 if len(days) == 1 else min(7, len(days))
         for step_index in range(ticks):
@@ -120,7 +242,7 @@ def write_chart(path, timeline, title, cumulative_key, family, *, palette=COLORS
             label = days[index][2:] if days[0][:4] != days[-1][:4] else days[index][5:]
             text(x_at(index) - 32, last_y + 29, label, size=15, color="#5C6C80")
         for account, points in by_account.items():
-            color = QColor(palette[account])
+            color = QColor(COLORS[account])
             width = 3.0 if account == "合计" else 2.0
             painter.setPen(QPen(color, width, Qt.PenStyle.DashLine if account == "合计" else Qt.PenStyle.SolidLine))
             painter.setBrush(color)
@@ -133,47 +255,20 @@ def write_chart(path, timeline, title, cumulative_key, family, *, palette=COLORS
                     painter.drawEllipse(point, 2.5 if account == "合计" else 2.0, 2.5 if account == "合计" else 2.0)
                 previous = point
         if not known:
-            text((290 if summary else 574), top + 192,
-                 "该期间缺少可用对账数据" if summary else "该期间待补行情或权益数据", size=23, color="#5C6C80")
-
-    def summary_table():
-        painter.fillRect(QRectF(936, 152, 618, 742), QColor("#FFFFFF"))
-        text(965, 189, f"{days[-1]} PnL 汇总", size=23, bold=True)
-        text(965, 221, "金额 · 万元", color="#5C6C80")
-        text(1380, 272, "当日", bold=True, align_right=True)
-        text(1526, 272, "年内累计", bold=True, align_right=True)
-        for index, (label, daily, ytd) in enumerate(summary):
-            y = 323 + index * 57
-            bold = index in (1, 6, 7, 8)
-            if index in (0, 4, 7, 8):
-                painter.setPen(QPen(QColor("#E0E7EF"), 1))
-                painter.drawLine(QPointF(965, y - 33), QPointF(1526, y - 33))
-            text(965, y, label, size=19, bold=bold)
-            for x, value in ((1380, daily), (1526, ytd)):
-                text(x, y, "—" if value is None else f"{value / 10000:,.2f}",
-                     size=19, bold=bold, align_right=True)
+            text(574, top + 192, "该期间待补行情或权益数据", size=23, color="#5C6C80")
 
     try:
         text(47, 76, title, size=38, bold=True)
         text(48, 117, f"{days[0]} 至 {days[-1]}  |  {len(days)} 个交易日", size=18, color="#50637C")
-        for index, (account, color) in enumerate(palette.items()):
-            left = 850 + index * (252 if summary else 133)
+        for index, (account, color) in enumerate(COLORS.items()):
+            left = 850 + index * 133
             painter.setPen(QPen(QColor(color), 4, Qt.PenStyle.DashLine if account == "合计" else Qt.PenStyle.SolidLine))
             painter.drawLine(QPointF(left, 108), QPointF(left + 27, 108))
             text(left + 36, 114, account, size=17, bold=True)
         panel(152, "单日净盈亏", "pnl")
-        panel(533, "年内累计净盈亏" if summary else "累计净盈亏", cumulative_key)
-        if summary:
-            summary_table()
-        for index, note in enumerate(notes):
+        panel(533, "累计净盈亏", cumulative_key)
+        for index, note in enumerate(ACCOUNT_NOTES):
             text(48, 945 + index * 32, note, size=17, color="#50637C")
     finally:
         painter.end()
-    with NamedTemporaryFile(dir=path.parent, suffix=".png", delete=False) as temporary:
-        stage = Path(temporary.name)
-    try:
-        if not image.save(str(stage), "PNG"):
-            raise OSError(f"无法保存收益图：{path}")
-        stage.replace(path)
-    finally:
-        stage.unlink(missing_ok=True)
+    _save_png(image, path)

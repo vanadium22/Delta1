@@ -29,7 +29,6 @@ METRICS = (
     ("excel_total", "Excel原口径合计"),
     ("replacement", "替换后合计"),
 )
-CURVES = {name: label for name, label in METRICS if name in {"excel_futures", "actual_futures"}}
 RULES = (
     ("策略台日报", "交易对手为策略部交易台。按日报交易日对齐，起始日用于合约明细汇总。"),
     ("日报日期", "使用最近一个有可读日报且有同日 5526 日净盈亏的交易日。"),
@@ -174,10 +173,10 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
     from .charts import write_strategy_chart
 
     chart = outputs / CHART_NAME
-    chart_rows = [{"day": row["day"], "account": label, "pnl": row["daily"][key],
-                  "ytd_pnl": row["annual"][key]} for row in timeline if row["day"][:4] == report_day[:4]
-                  for key, label in CURVES.items()]
-    write_strategy_chart(chart, chart_rows, summary)
+    chart_rows = [{"day": row["day"], "daily_pnl": row["daily"]["actual_futures"],
+                   "ytd_pnl": row["annual"]["actual_futures"], "ytd_difference": row["annual"]["difference"]}
+                  for row in timeline if row["day"][:4] == report_day[:4]]
+    write_strategy_chart(chart, chart_rows)
     print(f"策略台对账：{workbook}", flush=True)
     print(f"策略台对账图：{chart}", flush=True)
     for _, note in [*source_notes[-3:], *snapshot_notes[:3]]:
