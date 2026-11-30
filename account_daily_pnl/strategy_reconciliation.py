@@ -174,7 +174,7 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
 
     chart = outputs / CHART_NAME
     chart_rows = [{"day": row["day"], "daily_pnl": row["daily"]["actual_futures"],
-                   "ytd_pnl": row["annual"]["actual_futures"], "ytd_difference": row["annual"]["difference"]}
+                   "ytd_pnl": row["annual"]["actual_futures"], "ytd_total": row["annual"]["replacement"]}
                   for row in timeline if row["day"][:4] == report_day[:4]]
     write_strategy_chart(chart, chart_rows)
     print(f"策略台对账：{workbook}", flush=True)

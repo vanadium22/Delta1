@@ -90,21 +90,23 @@ class DailyReportTests(unittest.TestCase):
 
     def test_full_run_generates_strategy_workbook_and_chart_after_account_series(self):
         from account_daily_pnl.charts import write_strategy_chart
-        from account_daily_pnl.strategy_pnl import DESK
+        from account_daily_pnl.strategy_pnl import DESK, ETF, FUTURES, INDEX_ETF, STOCK
         from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
         from account_daily_pnl.test_strategy_pnl import make_report
 
         self.args.skip_strategy = False
         self.args.strategy_source_dir = self.root / "strategy-source"
-        for stamp, futures in ((BASE_DAY, 40), ("2025-12-30", 15)):
+        for stamp, futures, stock, etf in ((BASE_DAY, 40, 100, 200), ("2025-12-30", 15, 165, 234)):
             make_report(self.args.strategy_source_dir, stamp, [
                 (DESK, BASE_DAY, "IF2512.CFE", "股指期货", "CNY", futures, 0, 5, 0),
+                (DESK, BASE_DAY, "600000.SH", "个股", "CNY", stock, 0, 0, 0),
+                (DESK, BASE_DAY, "510300.SH", "沪深300ETF", "CNY", etf, 0, 0, 0),
             ])
         with (patch("account_daily_pnl.sources.BctClient", FakeBct),
               patch("account_daily_pnl.charts.write_strategy_chart", wraps=write_strategy_chart) as render):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
         render.assert_called_once_with(self.outputs / CHART_NAME, [
-            {"day": "2025-12-30", "daily_pnl": 0, "ytd_pnl": 0, "ytd_difference": 25},
+            {"day": "2025-12-30", "daily_pnl": 0, "ytd_pnl": 0, "ytd_total": 99},
         ])
         self.assertTrue((self.outputs / SERIES_FILENAME).is_file())
         self.assertEqual((self.outputs / CHART_NAME).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
@@ -114,8 +116,9 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(metrics["Excel股指期货"], (-25, -25))
             self.assertEqual(metrics["5526实盘净盈亏"], (0, 0))
             self.assertEqual(metrics["股指差额（5526 − Excel）"], (25, 25))
-            self.assertEqual(metrics["替换后合计"], (0, 0))
-            self.assertEqual(len(list(book["合约起始日"].values)), 2)
+            self.assertEqual(metrics["替换后合计"], (99, 99))
+            categories = [row[1] for row in list(book["合约起始日"].values)[1:]]
+            self.assertCountEqual(categories, (FUTURES, STOCK, ETF, INDEX_ETF))
         finally:
             book.close()
 

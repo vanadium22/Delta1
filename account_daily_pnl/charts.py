@@ -106,7 +106,7 @@ def write_strategy_chart(path, timeline):
     muted, grid, zero = "#50637C", "#E0E7EF", "#899BB0"
     days = [row["day"] for row in timeline]
     series = {key: [float(row[key]) / 10000 if row[key] is not None else None for row in timeline]
-              for key in ("daily_pnl", "ytd_pnl", "ytd_difference")}
+              for key in ("daily_pnl", "ytd_pnl", "ytd_total")}
     spacing = (right - left) / max(1, len(days) - 1)
     plot_positions = [(left + right) / 2] if len(days) == 1 else [left + i * spacing for i in range(len(days))]
     bar_width = min(15, spacing * .68)
@@ -158,7 +158,7 @@ def write_strategy_chart(path, timeline):
             previous = (x, y)
 
     try:
-        text(48, 67, "5526 收益与 Excel 对账差额", size=39, bold=True)
+        text(48, 67, "5526 账户收益与策略台总收益", size=39, bold=True)
         text(49, 105, f"{days[0]} 至 {days[-1]}  ·  {len(days)} 个交易日", size=19, color=muted)
         painter.fillRect(QRectF(46, 130, 1348, 422), QColor("#FFFFFF"))
         painter.fillRect(QRectF(46, 574, 1348, 326), QColor("#FFFFFF"))
@@ -184,13 +184,14 @@ def write_strategy_chart(path, timeline):
                                     max(1.5, abs(y - daily_zero))), QColor(positive if value >= 0 else negative))
         curve(series["ytd_pnl"], cumulative_y)
 
-        text(76, 617, "年内累计差额（万元）", size=25, bold=True)
-        text(1361, 617, "5526 账户直算 − Excel 股指期货", size=18, color=muted, align="right")
+        text(76, 617, "总收益 · 年内累计（万元）", size=25, bold=True)
+        text(1361, 617, "替换后合计  ·  个股＋全部 ETF＋5526 实盘净盈亏",
+             size=18, color=muted, align="right")
         guides(657, 852, dates=True)
-        difference_y = amount_axis(series["ytd_difference"], 657, 852, side="left", color=muted, highlight_zero=True)
-        curve(series["ytd_difference"], difference_y)
-        if all(value is None for value in series["ytd_difference"]):
-            text((left + right) / 2, 744, "该期间缺少可用累计差额", size=21, color=muted, align="center")
+        total_y = amount_axis(series["ytd_total"], 657, 852, side="left", color=muted, highlight_zero=True)
+        curve(series["ytd_total"], total_y)
+        if all(value is None for value in series["ytd_total"]):
+            text((left + right) / 2, 744, "该期间缺少可用总收益", size=21, color=muted, align="center")
         text(49, 937, "缺项留空，折线在缺项处断开。数据来源、截止日期和计算口径见对账 Excel。",
              size=17, color=muted)
     finally:
