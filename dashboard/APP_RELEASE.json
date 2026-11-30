@@ -1,4 +1,27 @@
 {
+  "colleague_wind_pkey_20261130": {
+    "scope": "Dashboard overview daily Wind PKEY cutover",
+    "source_start": "2026-11-10",
+    "sources": {
+      "index": "dfs://ods_pkey_y_wind/aindexeodprices",
+      "future": "dfs://ods_pkey_wind/cindexfutureseodprices",
+      "etf": "dfs://ods_pkey_y_wind/chinaclosedfundeodprice"
+    },
+    "artifact": "local_artifacts/distribution/Delta1_公司看板_20261130_f1841e2.zip",
+    "artifact_bytes": 475601430,
+    "artifact_sha256": "e60e576f4e20aff6fe305d6884261f6df1bcdddf029aa315e964679b67a702a4",
+    "runtime_commit": "f1841e2be9d9b8062bab3f169f03ceef8ee43348",
+    "credentials_included": false,
+    "validation": {
+      "live_overlap_rows": 48,
+      "live_original_close_gaps_filled": 264,
+      "live_original_oi_gaps_filled": 16,
+      "live_overview_pending": 0,
+      "clean_bundled_tests": 25,
+      "zip_members": 21883
+    },
+    "colleague_machine_acceptance": "pending"
+  },
   "colleague_source_check_20261130": {
     "scope": "Dashboard and standalone read-only DDB daily source diagnostics",
     "tables": [
