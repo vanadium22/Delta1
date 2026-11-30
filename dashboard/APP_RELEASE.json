@@ -1,4 +1,29 @@
 {
+  "colleague_package_20261130": {
+    "scope": "Dashboard completed-session DDB batch diagnostics and independent close/position validation",
+    "python": "3.13.17-win-amd64",
+    "powershell": "7.6.9-win-x64",
+    "offline_wheels": 25,
+    "history_end": "2026-10-16",
+    "historical_dividend_workbooks": 9,
+    "latest_dividend_business_day": "2026-11-19",
+    "credentials_included": false,
+    "artifact": "local_artifacts/distribution/Delta1_公司看板_20261130_ee7b2db.zip",
+    "artifact_bytes": 475593156,
+    "artifact_sha256": "ffebcc43047365d2a22c19ddb4fbe5ca565a2354c3d776e19b80086daed76299",
+    "runtime_commit": "ee7b2db3db81cc018541b12281b89583f34b6225",
+    "clean_validation": {
+      "zip_members": 21880,
+      "overview_indices": 4,
+      "overview_futures": 16,
+      "mock_ddb_batches": 29,
+      "mock_ddb_missing_closes_filled": 264,
+      "mock_ddb_target_oi_filled": 16,
+      "dashboard_suite_passed": 606,
+      "baseline_connection_tests_reproduced": 8
+    },
+    "company_network_acceptance": "pending"
+  },
   "colleague_package_20261126": {
     "scope": "Dashboard Windows portable distribution, first-run historical view and credential setup",
     "python": "3.13.17-win-amd64",
