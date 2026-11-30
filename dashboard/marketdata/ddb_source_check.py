@@ -17,12 +17,11 @@ import pandas as pd
 
 from dashboard.app_config import MODULE_ROOT, connection_path, rebase_local_profiles, vpn_profile
 from dashboard.session_guard import network_lease
-from index_strategy.history.catalog import route
 from .bars import _atomic_bytes, _json_bytes
 from .ddb_connection import app_endpoint, with_endpoint
 from .ddb_vpn import VPNCancelled, VPNError
 from .history_maintenance import CredentialsUnavailable, open_direct, read_json
-from .overview_daily import directory, side_sources
+from .overview_daily import daily_source, directory
 from .overview_sessions import completed_target, latest_completed_session
 
 
@@ -66,12 +65,14 @@ def case_plan(config, local_root, target):
                 listed = batch.get('missing_close_symbols', []) + batch.get('missing_oi_symbols', [])
                 codes['future'][day] = sorted(set(codes['future'][day]).union(
                     s for s in listed if re.fullmatch(r'(?:IC|IF|IH|IM)\d{4}\.CFE', s)))
-    sources = {
-        'index': route('000300.SH', '1d')[1],
-        'future': route('IF2612.CFE', '1d')[1],
-        'etf': next(s for s in side_sources() if s['kind'] == 'etf'),
-    }
-    return [(asset, source, codes[asset]) for asset, source in sources.items()], notes
+    representatives = {'index': '000300.SH', 'future': 'IF2612.CFE', 'etf': '510300.SH'}
+    plan = {}
+    for asset, symbol in representatives.items():
+        for day, known_codes in codes[asset].items():
+            source = daily_source(symbol, asset, day)
+            _, _, cases = plan.setdefault((asset, source['db'], source['table']), (asset, source, {}))
+            cases[day] = known_codes
+    return list(plan.values()), notes
 
 
 def scalar(value):

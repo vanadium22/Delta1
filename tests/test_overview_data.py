@@ -186,6 +186,33 @@ class DatedDataTests(unittest.TestCase):
                 self.assertNotIn(symbol,str(session.run.call_args.args[0]))
                 session.run.assert_called_once()
 
+    def test_pkey_cutover_keeps_old_dates_and_preserves_decimal_adjustment(self):
+        from decimal import Decimal
+        for asset,symbol,before,after in (
+            ('index','000300.SH','dfs://ods_tsdb_m_wind','dfs://ods_pkey_y_wind'),
+            ('future','IF2611.CFE','dfs://ods_tsdb_y_wind','dfs://ods_pkey_wind'),
+            ('etf','510300.SH','dfs://ods_tsdb_y_wind','dfs://ods_pkey_y_wind'),
+            ('stock','600001.SH','dfs://ods_tsdb_m_wind','dfs://ods_tsdb_m_wind'),
+        ):
+            with self.subTest(asset=asset):
+                self.assertEqual(daily.daily_source(symbol,asset,'2026-11-09')['db'],before)
+                self.assertEqual(daily.daily_source(symbol,asset,'2026-11-10')['db'],after)
+        symbol='510300.SH';day='2026-11-27'
+        session=Mock()
+        session.run.return_value=pd.DataFrame([dict(symbol=symbol,trade_date=pd.Timestamp(day),
+            close=Decimal('4.0500'),source_prev_close=Decimal('4.0400'),adjustment_factor=Decimal('1.234567'),
+            volume=Decimal('123.4500'),amount=Decimal('231.2000'))])
+        client=SimpleNamespace(session=session,bind=Mock());audit={}
+        with tempfile.TemporaryDirectory() as tmp:
+            row=daily.fetch_batch(client,dict(asset='etf',day=day,symbols=[symbol]),tmp,evidence=audit)[symbol]
+        self.assertEqual(row['close'],4.05)
+        self.assertEqual(row['source_prev_close'],4.04)
+        self.assertEqual(row['adjustment_factor'],1.234567)
+        self.assertEqual(row['volume'],12345)
+        self.assertAlmostEqual(row['amount'],231200)
+        self.assertEqual(row['source_database'],'dfs://ods_pkey_y_wind')
+        self.assertEqual(audit['source_database'],row['source_database'])
+
     def test_bad_dates_duplicates_and_partial_rows_cannot_be_published_as_complete(self):
         for values in ([close_row('510300.SH','2026-10-22')],[close_row('510300.SH','2026-10-23')]*2):
             client=SimpleNamespace(bind=Mock(),session=Mock())

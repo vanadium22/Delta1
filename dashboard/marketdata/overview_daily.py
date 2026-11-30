@@ -26,6 +26,27 @@ def side_sources():
     return json.loads(Path(__file__).with_name('overview_sources.json').read_text(encoding='utf8'))['sources']
 
 
+# Wind's old TSDB copies stop at 2026-11-09 for these three daily
+# sources. The PKEY copies matched dated overlap in price, units and OI.
+PKEY_DAILY_START = '2026-11-10'
+PKEY_DAILY_DATABASES = {
+    'index': 'dfs://ods_pkey_y_wind',
+    'future': 'dfs://ods_pkey_wind',
+    'etf': 'dfs://ods_pkey_y_wind',
+}
+
+
+def daily_source(symbol, asset, day):
+    from index_strategy.history.catalog import route
+    if asset in ('stock','etf'):
+        source=next(s for s in side_sources() if s['kind']==asset)
+    else:
+        _,source=route(symbol,'1d',asset)
+    if day>=PKEY_DAILY_START and asset in PKEY_DAILY_DATABASES:
+        return {**source,'db':PKEY_DAILY_DATABASES[asset]}
+    return source
+
+
 def read_day(config,local_root,day):
     if not day:return {}
     try:
@@ -172,16 +193,15 @@ def seed_local(repo,frozen,config,local_root,target,metadata,*,stop=lambda:False
 
 def fetch_batch(client,job,raw_root,*,evidence=None):
     import numpy as np
-    from index_strategy.history.catalog import route,identify,field_map
+    from index_strategy.history.catalog import identify,field_map
     from index_strategy.history.transforms import normalize_units,units
     audit={} if evidence is None else evidence
     symbols=job['symbols'];day=job['day'];asset=job['asset']
     audit['stage']='source_mapping'
-    if asset in ('stock','etf'):
-        info=identify(symbols[0],asset)
-        source=next(s for s in side_sources() if s['kind']==asset)
-    else:info,source=route(symbols[0],'1d',asset)
+    info=identify(symbols[0],asset)
+    source=daily_source(symbols[0],asset,day)
     if any(identify(s,asset)['asset']!=info['asset'] for s in symbols):raise ValueError('日线批次类型不一致')
+    audit['source_database']=source['db']
     audit['source_table']=source['table']
     mapping,_=field_map(source,asset=asset,depth=0,oi=asset=='future')
     if 'close' not in mapping:raise ValueError('日线源缺收盘字段')
@@ -214,6 +234,9 @@ def fetch_batch(client,job,raw_root,*,evidence=None):
     audit['returned_symbols']=sorted(frame.symbol.tolist())
     audit['stage']='validate_fields'
     normal,factors=normalize_units(frame,info,'1d');result={}
+    # These auxiliary fields also arrive as Decimal in the Wind PKEY tables.
+    for key in ('source_prev_close','adjustment_factor'):
+        if key in normal:normal[key]=pd.to_numeric(normal[key],errors='coerce').astype('float64')
     valid_close=[];valid_oi=[];invalid_ohl=[]
     for row in normal.to_dict('records'):
         symbol=str(row['symbol'])
@@ -231,7 +254,7 @@ def fetch_batch(client,job,raw_root,*,evidence=None):
             invalid_ohl.append(symbol)
         if values['close'] is None and values['oi'] is None:continue
         result[symbol]=dict(symbol=symbol,trade_date=day,source_at=day+'T15:00:00+08:00',
-            source='DDB '+source['table'],units=units(info),unit_factors=factors,is_final=True,**values)
+            source='DDB '+source['table'],source_database=source['db'],units=units(info),unit_factors=factors,is_final=True,**values)
     audit.update(validated_rows=len(result),validated_close_rows=len(valid_close),validated_oi_rows=len(valid_oi),
         invalid_close_symbols=sorted(set(audit['returned_symbols'])-set(valid_close)),
         invalid_oi_symbols=sorted(set(audit['returned_symbols'])-set(valid_oi)) if asset=='future' else [],
@@ -239,7 +262,7 @@ def fetch_batch(client,job,raw_root,*,evidence=None):
     audit['stage']='archive_raw'
     raw_root=Path(raw_root);raw_root.mkdir(parents=True,exist_ok=True)
     raw_file=raw_root/(uuid.uuid4().hex+'.parquet');frame.to_parquet(raw_file,index=False)
-    _atomic_bytes(raw_file.with_suffix('.json'),_json_bytes(dict(source=source['table'],trade_date=day,
+    _atomic_bytes(raw_file.with_suffix('.json'),_json_bytes(dict(source=source['table'],source_database=source['db'],trade_date=day,
         sha256=hashlib.sha256(raw_file.read_bytes()).hexdigest(),rows=len(frame),field_mapping=mapping,
         raw_units='source native units; see audited catalog',fetched_at=datetime.now(timezone.utc).isoformat())))
     return result
@@ -274,6 +297,7 @@ def publish_fetched(config,local_root,day,rows):
                 counts['filled_oi_rows']+=int(valid_oi(row))
             elif valid_oi(row) and not valid_oi(prior):
                 changed[symbol]={**prior,'oi':row['oi'],'oi_source':row['source']}
+                if row.get('source_database'):changed[symbol]['oi_source_database']=row['source_database']
                 counts['filled_oi_rows']+=1
         counts['inserted_rows']=len(changed)
         return changed

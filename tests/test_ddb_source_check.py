@@ -64,7 +64,9 @@ class SourceCheckTests(unittest.TestCase):
         self.assertTrue(result['authenticated'])
         self.assertEqual(result['state'],'complete')
         index, future, etf=result['tables']
-        self.assertEqual(index['database'],'dfs://ods_tsdb_m_wind')
+        self.assertEqual(index['database'],'dfs://ods_pkey_y_wind')
+        self.assertEqual(future['database'],'dfs://ods_pkey_wind')
+        self.assertEqual(etf['database'],'dfs://ods_pkey_y_wind')
         self.assertEqual(index['latest_visible_trade_date'],'2026-08-01')
         self.assertEqual([c['day'] for c in index['cases']],['2026-11-26',TARGET])
         self.assertEqual(index['cases'][0]['finding'],'date_empty_for_account')
@@ -76,6 +78,25 @@ class SourceCheckTests(unittest.TestCase):
         for command in session.log:
             if isinstance(command,str):
                 self.assertTrue(command.startswith(('sourceCheckTable = loadTable','exec count','exec max','select top 5')))
+
+    def test_source_check_tracks_both_databases_across_the_cutover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan,_=check.case_plan({},Path(tmp),'2026-11-10')
+        by_asset={}
+        for asset,source,dates in plan:
+            by_asset.setdefault(asset,[]).append((source['db'],list(dates)))
+        self.assertEqual(by_asset['index'],[
+            ('dfs://ods_tsdb_m_wind',['2026-11-09']),
+            ('dfs://ods_pkey_y_wind',['2026-11-10']),
+        ])
+        self.assertEqual(by_asset['future'],[
+            ('dfs://ods_tsdb_y_wind',['2026-11-09']),
+            ('dfs://ods_pkey_wind',['2026-11-10']),
+        ])
+        self.assertEqual(by_asset['etf'],[
+            ('dfs://ods_tsdb_y_wind',['2026-11-09']),
+            ('dfs://ods_pkey_y_wind',['2026-11-10']),
+        ])
 
     def test_permission_error_is_not_an_empty_result_and_does_not_stop_other_tables(self):
         session = Mock()

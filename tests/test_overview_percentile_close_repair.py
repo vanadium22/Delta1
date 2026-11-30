@@ -45,7 +45,8 @@ class CloseRepairTests(unittest.TestCase):
             daily.publish_day({},tmp,day,{symbol:original})
             result=daily.fill(client,{},tmp,day,{})
             cached=daily.read_day({},tmp,day)['rows'][symbol]
-        self.assertEqual(cached,{**original,'oi':123.,'oi_source':'DDB cindexfutureseodprices'})
+        self.assertEqual(cached,{**original,'oi':123.,'oi_source':'DDB cindexfutureseodprices',
+                                 'oi_source_database':'dfs://ods_pkey_wind'})
         self.assertEqual(result['pending_oi_rows'],0)
         counts=result['ddb_query']
         self.assertEqual([counts[k] for k in ('returned_rows','validated_rows','validated_close_rows','inserted_rows','filled_oi_rows')],
