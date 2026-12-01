@@ -366,8 +366,7 @@ def run(args, root, outputs, now):
 
         account_days = [day for day in days if account_day is None or day <= account_day]
         strategy_day = publish_strategy(REPO, root, outputs, account_days, source_dir=args.strategy_source_dir,
-                                        local_only=args.no_download,
-                                        exclude_contract=getattr(args, "strategy_exclude_contract", None))
+                                        local_only=args.no_download)
         if not strategy_day:
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2
@@ -395,8 +394,6 @@ def main(argv=None):
     parser.add_argument("--no-wind", action="store_true", help="仅使用已有行情，不调用 Wind")
     parser.add_argument("--wind-log-detail", action="store_true", help="列出 Wind 行情复用、新下载和仍待补的标的日")
     parser.add_argument("--strategy-source-dir", type=Path, help="读取手动保存的策略台日报目录")
-    parser.add_argument("--strategy-exclude-contract", type=str.upper, metavar="合约",
-                        help="另存剔除 5526 指定股指期货合约净盈亏的试算图")
     parser.add_argument("--skip-strategy", action="store_true", help="本次仅生成账户收益")
     parser.add_argument("--data", type=Path, default=paths.root / "account_daily_pnl")
     parser.add_argument("--output", type=Path, default=paths.export("account_daily_pnl"))
@@ -418,13 +415,6 @@ def main(argv=None):
         parser.error("请用 setup-daily.cmd --register-only 在任务运行之外更新工作台登记。")
     if args.wa_output and (args.only_day or args.prepare or args.skip_strategy):
         parser.error("邮件任务需要完整账户及策略台对账。")
-    if args.strategy_exclude_contract:
-        from .strategy_pnl import FUTURES, classify
-
-        if classify(args.strategy_exclude_contract, "")[0] != FUTURES:
-            parser.error("试算合约请填写完整的股指期货合约代码，如 IF2601.CFE。")
-        if args.only_day or args.prepare or args.skip_strategy or args.wa_output or args.setup_daily or args.scheduled:
-            parser.error("剔除合约试算需要手工执行完整策略台对账。")
     print(f"Python：{sys.executable}", flush=True)
     try:
         with file_lock(args.data / ".writer.lock", timeout=3):

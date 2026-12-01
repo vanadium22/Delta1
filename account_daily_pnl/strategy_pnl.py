@@ -27,10 +27,12 @@ from .series import SERIES_FILENAME, load_series
 REPO = Path(__file__).resolve().parents[1]
 DESK = "策略部交易台"
 SHEET = "合约信息"
+CONFIRMATION_FIELD = "交易确认书编号"
+CONFIRMATION_PREFIX = "DOB"
 FUTURES, ETF, STOCK, INDEX_ETF, OTHER_ETF = GROUPS = (
     "股指期货", "全部ETF", "个股", "50/300/500/1000指数ETF", "其他ETF",
 )
-SNAPSHOT_VERSION = 2
+SNAPSHOT_VERSION = 3
 INDEXES = {"50": "上证50", "300": "沪深300", "500": "中证500", "1000": "中证1000"}
 REALIZED = ("已实现资产收益_结算货币", "已实现利率收益_结算货币")
 UNREALIZED = ("待实现资产收益_结算货币", "待实现利率收益_结算货币")
@@ -104,10 +106,11 @@ def summarize(path, *, include_rollover=False):
         sheet.reset_dimensions()
         rows = sheet.iter_rows(min_row=2, values_only=True)
         header = tuple(str(value or "").strip() for value in next(rows, ()))
-        for field in FIELDS:
+        required_fields = (*FIELDS, CONFIRMATION_FIELD)
+        for field in required_fields:
             if header.count(field) != 1:
                 raise ReportError(f"{SHEET}第 2 行须有唯一的「{field}」列。")
-        columns = {field: header.index(field) for field in FIELDS}
+        columns = {field: header.index(field) for field in required_fields}
         rollover_fields = ("合约编号", *SETTLED_FIELDS)
         rollover_columns = ({field: header.index(field) for field in rollover_fields}
                             if include_rollover and all(header.count(field) == 1 for field in rollover_fields)
@@ -115,7 +118,8 @@ def summarize(path, *, include_rollover=False):
         rollover_identifiers_complete = True
         for row_number, values in enumerate(rows, 3):
             row = {field: values[i] if i < len(values) else None for field, i in columns.items()}
-            if str(row["交易对手名称"] or "").strip() != DESK:
+            confirmation = str(row[CONFIRMATION_FIELD] or "").strip()
+            if str(row["交易对手名称"] or "").strip() != DESK or not confirmation.startswith(CONFIRMATION_PREFIX):
                 continue
             code = str(row["标的物代码"] or "").strip().upper()
             name = str(row["标的物名称"] or "").strip()
@@ -162,7 +166,7 @@ def summarize(path, *, include_rollover=False):
     if sha256(path) != fingerprint:
         raise ReportError("统计期间日报已更新，请重新运行。")
     summary = {"schema_version": SNAPSHOT_VERSION, "report_date": day.isoformat(), "source_sha256": fingerprint,
-               "currency": "CNY", "counterparty": DESK,
+               "currency": "CNY", "counterparty": DESK, "confirmation_prefix": CONFIRMATION_PREFIX,
                "desk_rows": sum(totals[group].rows for group in (FUTURES, ETF, STOCK)) + len(unclassified),
                "totals": {group: totals[group].as_dict() for group in GROUPS},
                "index_etfs": {index: totals.as_dict() for index, totals in indexes.items()},
@@ -266,7 +270,7 @@ def main(argv=None):
                 raise ReportError("策略台统计需使用独立的 JSON 输出路径。")
             atomic_json(output, result)
             print(f"统计已保存：{output.resolve()}")
-        print(f"日报日期 {result['report_date']}，策略部交易台 {result['desk_rows']} 行，"
+        print(f"日报日期 {result['report_date']}，{DESK} {CONFIRMATION_PREFIX} {result['desk_rows']} 行，"
               f"未分类 {len(result['unclassified'])} 行。")
         for group, metric in result["totals"].items():
             print(f"{group} {metric['rows']} 行，已实现 {Decimal(metric['realized']):,.2f} 元，"

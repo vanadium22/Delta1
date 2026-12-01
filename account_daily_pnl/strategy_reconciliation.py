@@ -8,12 +8,12 @@ from script_making.storage import ReportError
 from shared_data.io import atomic_json, sha256
 
 from .baseline import BASE_DAY
-from .daily_cache import CACHE_FILENAME, CACHE_VERSION, decode
-from .ledger import POSITIONS, rounded, total
+from .ledger import rounded, total
 from .series import SERIES_FILENAME, load_series
 from .sources import write_book
 from .strategy_pnl import (
-    ETF, FUTURES, INDEX_ETF, OTHER_ETF, SNAPSHOT_VERSION, STOCK, WORKBOOK_ERRORS, source_reports, summarize,
+    CONFIRMATION_FIELD, CONFIRMATION_PREFIX, DESK, ETF, FUTURES, INDEX_ETF, OTHER_ETF, SNAPSHOT_VERSION, STOCK,
+    WORKBOOK_ERRORS, source_reports, summarize,
 )
 
 
@@ -31,7 +31,8 @@ METRICS = (
     ("replacement", "替换后合计"),
 )
 RULES = (
-    ("策略台日报", "交易对手为策略部交易台。按日报交易日对齐，起始日用于合约明细汇总。"),
+    ("策略台日报", f"交易对手为{DESK}，且{CONFIRMATION_FIELD}以 {CONFIRMATION_PREFIX} 开头。"
+                  "按日报交易日对齐，起始日用于合约明细汇总。"),
     ("日报日期", "使用最近一个有可读日报且有同日 5526 日净盈亏的交易日。"),
     ("Excel 日 PnL", "相邻交易日报的累计余额差。余额为已实现及待实现的资产和利率收益之和。"),
     ("Excel 年内累计", "本日报余额减上年末可比余额。跨年时按合约编号和标的识别已结清且退出日报的旧记录。"),
@@ -219,50 +220,7 @@ def _etf_year_comparisons(days, snapshots):
         yield from sorted(detail, key=lambda row: (-abs(row[11]), row[2]))
 
 
-def _exclude_contract(timeline, cache_path, contract):
-    cache = json.loads(cache_path.read_text(encoding="utf-8"), object_hook=decode)
-    if cache.get("version") != CACHE_VERSION:
-        raise ReportError("试算需要当前版本的账户估值缓存。")
-    account_col, code_col, pnl_col = (POSITIONS.index(label) for label in ("账户", "标的", "单日盈亏"))
-    current_year = None
-    year_removed = Decimal(0)
-    found = False
-    adjusted = []
-    for row in timeline:
-        day = row["day"]
-        if day[:4] != current_year:
-            current_year = day[:4]
-            year_removed = Decimal(0)
-        valuation = cache["days"].get(day, {}).get("valuation")
-        if valuation is None:
-            removed = None
-        else:
-            contract_pnl = [line[pnl_col] for line in valuation["detail"]
-                            if line[account_col] == "5526" and line[code_col] == contract]
-            found |= bool(contract_pnl)
-            removed = total(contract_pnl)
-        year_removed = total([year_removed, removed])
-        periods = {}
-        for period, reduction in (("daily", removed), ("annual", year_removed)):
-            values = row[period].copy()
-            for metric in ("actual_futures", "replacement", "difference"):
-                value = values[metric]
-                values[metric] = value - reduction if value is not None and reduction is not None else None
-            periods[period] = values
-        adjusted.append({**row, **periods})
-    if not found:
-        raise ReportError(f"5526 估值明细中没有 {contract}，请核对合约及交易日。")
-    return adjusted
-
-
-def _chart_timeline(timeline):
-    report_year = timeline[-1]["day"][:4]
-    return [{"day": row["day"], "daily_total": row["daily"]["replacement"],
-             "ytd_total": row["annual"]["replacement"], "ytd_difference": row["annual"]["difference"]}
-            for row in timeline if row["day"].startswith(report_year)]
-
-
-def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False, exclude_contract=None):
+def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False):
     target = days[-1]
     series = load_series(outputs / SERIES_FILENAME, required_through=target)
     accounts = {row["trading_date"]: row for row in series["rows"] if row["account_id"] == "5526"}
@@ -337,13 +295,10 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
     from .charts import write_strategy_chart
 
     chart = outputs / CHART_NAME
-    write_strategy_chart(chart, _chart_timeline(timeline), latest=current)
-    if exclude_contract:
-        scenario = _exclude_contract(timeline, root / CACHE_FILENAME, exclude_contract)
-        scenario_chart = outputs / f"策略台PnL试算_剔除5526_{exclude_contract}.png"
-        write_strategy_chart(scenario_chart, _chart_timeline(scenario), latest=scenario[-1],
-                             excluded_contract=exclude_contract)
-        print(f"剔除合约试算图：{scenario_chart}", flush=True)
+    chart_rows = [{"day": row["day"], "daily_total": row["daily"]["replacement"],
+                   "ytd_total": row["annual"]["replacement"], "ytd_difference": row["annual"]["difference"]}
+                  for row in timeline if row["day"][:4] == report_day[:4]]
+    write_strategy_chart(chart, chart_rows, latest=current)
     print(f"策略台对账：{workbook}", flush=True)
     print(f"策略台对账图：{chart}", flush=True)
     for _, note in [*source_notes[-3:], *snapshot_notes[:3]]:

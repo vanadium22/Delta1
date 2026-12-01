@@ -88,21 +88,21 @@ def _save_png(image, path):
         stage.unlink(missing_ok=True)
 
 
-def write_strategy_chart(path, timeline, *, latest, excluded_contract=None):
+def write_strategy_chart(path, timeline, *, latest):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPointF, QRectF
     from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen
 
     app = QGuiApplication.instance() or QGuiApplication([])
     family = chart_font()
-    image = QImage(1680, 960, QImage.Format.Format_RGB32)
+    image = QImage(1740, 960, QImage.Format.Format_RGB32)
     image.fill(QColor("#EEF2F7"))
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     text = partial(_draw_text, painter, family)
 
     left, right = 165, 1090
-    chart_right, summary_left, summary_right = 1190, 1210, 1634
+    chart_right, summary_left, summary_right = 1190, 1210, 1694
     navy, positive, negative = "#254F90", "#CB6155", "#4B997C"
     muted, grid, zero = "#50637C", "#E0E7EF", "#899BB0"
     days = [row["day"] for row in timeline]
@@ -161,16 +161,18 @@ def write_strategy_chart(path, timeline, *, latest, excluded_contract=None):
     def summary_panel():
         painter.fillRect(QRectF(summary_left, 130, summary_right - summary_left, 545), QColor("#FFFFFF"))
         label_x = summary_left + 24
-        amount_columns = (("daily", "当日", summary_left + 270), ("annual", "年内累计", summary_right - 24))
+        amount_columns = (("daily", "当日", summary_left + 329), ("annual", "年内累计", summary_right - 24))
         text(label_x, 174, "最新对账日指标", size=25, bold=True)
         text(label_x, 211, f"{latest['day']}  ·  万元", size=17, color=muted)
         for _, label, x in amount_columns:
             text(x, 251, label, size=17, color=muted, bold=True, align="right")
-        metrics = (("actual_futures", "5526 试算收益" if excluded_contract else "5526 账户收益", ""),
-                   ("excel_futures", "Excel 股指期货", ""),
-                   ("difference", "差额", "5526 − Excel 股指期货"),
-                   ("replacement", "试算总收益" if excluded_contract else "实际总收益", "替换后合计"),
-                   ("excel_total", "Excel 总收益", "Excel 原口径合计"))
+        metrics = (
+            ("excel_total", "原始 Excel 总收益", "个股＋全部 ETF＋Excel 股指期货"),
+            ("replacement", "使用 5526 的总收益", "个股＋全部 ETF＋5526 实盘"),
+            ("excel_futures", "Excel 股指期货", ""),
+            ("actual_futures", "5526 实盘净盈亏", ""),
+            ("difference", "差额", "5526 − Excel 股指期货"),
+        )
         for index, (key, label, detail) in enumerate(metrics):
             y = 302 + index * 79
             stroke(label_x, y - 39, summary_right - 24, y - 39, grid)
@@ -183,15 +185,11 @@ def write_strategy_chart(path, timeline, *, latest, excluded_contract=None):
 
     try:
         text(48, 67, "策略台总收益与对账差额", size=39, bold=True)
-        if excluded_contract:
-            text(summary_right, 68, f"试算 · 剔除 5526 {excluded_contract}", size=24, color=muted,
-                 bold=True, align="right")
         text(49, 105, f"{days[0]} 至 {days[-1]}  ·  {len(days)} 个交易日", size=19, color=muted)
         painter.fillRect(QRectF(46, 130, chart_right - 46, 422), QColor("#FFFFFF"))
         painter.fillRect(QRectF(46, 574, chart_right - 46, 326), QColor("#FFFFFF"))
 
-        title = "试算总收益（替换后合计）" if excluded_contract else "实际总收益（替换后合计）"
-        text(76, 174, title, size=27, bold=True)
+        text(76, 174, "实际总收益（替换后合计）", size=27, bold=True)
         stroke(622, 167, 652, 167, navy, 3)
         text(663, 173, "年内累计净盈亏", size=18, color=muted)
         for x, color, label in ((838, positive, "每日盈利"), (993, negative, "每日亏损")):
@@ -215,17 +213,15 @@ def write_strategy_chart(path, timeline, *, latest, excluded_contract=None):
             text((left + right) / 2, 369, "该期间缺少可用实际总收益", size=21, color=muted, align="center")
 
         text(76, 617, "差额 · 年内累计（万元）", size=25, bold=True)
-        difference_label = "5526 试算净盈亏" if excluded_contract else "5526 实盘净盈亏"
-        text(chart_right - 33, 617, f"{difference_label} − Excel 股指期货", size=18, color=muted, align="right")
+        text(chart_right - 33, 617, "5526 实盘净盈亏 − Excel 股指期货", size=18, color=muted, align="right")
         guides(657, 852, dates=True)
         difference_y = amount_axis(series["ytd_difference"], 657, 852, side="left", color=muted, highlight_zero=True)
         curve(series["ytd_difference"], difference_y)
         if all(value is None for value in series["ytd_difference"]):
             text((left + right) / 2, 744, "该期间缺少可用累计差额", size=21, color=muted, align="center")
         summary_panel()
-        footer = ("试算按持仓明细扣除指定合约的成交估值净盈亏。缺项时折线断开，指标显示「—」。"
-                  if excluded_contract else "缺项时折线断开，指标显示「—」。数据来源和计算口径见对账 Excel。")
-        text(49, 937, footer, size=17, color=muted)
+        text(49, 937, "Excel 仅统计策略部交易台 DOB 确认书。缺项时折线断开，指标显示「—」。",
+             size=17, color=muted)
     finally:
         painter.end()
     _save_png(image, path)
