@@ -24,6 +24,7 @@
   "account_date_policy": "latest-valued-day-with-continuous-flows-on-automatic-runs",
   "strategy_report_date_policy": "latest-readable-with-same-day-5526-pnl-through-account-cutoff",
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",
+  "next_work": {"account": "5524", "source_sheet": "存续合约估值", "status": "pending-business-rules"},
   "daily_checkpoint": {"file": "daily_cache.json", "schema_version": 1},
   "wind_log_detail_option": "--wind-log-detail",
   "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 策略台PnL对账.png"},
