@@ -1,6 +1,7 @@
 """Export account performance charts as PNG using the company Qt runtime."""
 
 from collections import defaultdict
+from decimal import Decimal
 from functools import partial
 import math
 import os
@@ -184,7 +185,7 @@ def write_strategy_chart(path, timeline, *, latest):
                 text(x, y, "—" if value is None else f"{value / 10000:,.2f}", size=21, bold=True, align="right")
 
     try:
-        text(48, 67, "策略台总收益与对账差额", size=39, bold=True)
+        text(48, 67, "策略台收益", size=39, bold=True)
         text(49, 105, f"{days[0]} 至 {days[-1]}  ·  {len(days)} 个交易日", size=19, color=muted)
         painter.fillRect(QRectF(46, 130, chart_right - 46, 422), QColor("#FFFFFF"))
         painter.fillRect(QRectF(46, 574, chart_right - 46, 326), QColor("#FFFFFF"))
@@ -225,6 +226,111 @@ def write_strategy_chart(path, timeline, *, latest):
     finally:
         painter.end()
     _save_png(image, path)
+    del app
+
+
+def write_index_enhancement_chart(path, report):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
+
+    from .index_enhancement import PNL_METRICS
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    family = chart_font()
+    image = QImage(1520, 892, QImage.Format.Format_RGB32)
+    image.fill(QColor("#EEF2F7"))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    text = partial(_draw_text, painter, family)
+    muted, positive, negative = "#50637C", "#CB6155", "#4B997C"
+    otc = report["otc"]
+    amounts = otc["amounts"] if otc else {}
+    groups = (("customer", "指增空头"), ("otc_hedge", "场外对冲"))
+    labels = ("已实现资产", "已实现利率", "待实现资产", "待实现利率")
+    plotted = {key: [None if value is None else float(Decimal(value) / 10000)
+                     for value in amounts.get(key, (None,) * len(labels))] for key, _ in groups}
+    floor, ceiling, _, ticks, digits = _amount_ticks([value for series in plotted.values() for value in series])
+
+    def at(value):
+        return 241 + 575 * (value - floor) / (ceiling - floor)
+
+    def rect(x, y, width, height, color):
+        painter.fillRect(QRectF(x, y, width, height), QColor(color))
+
+    def display(value):
+        return "—" if value is None else f"{Decimal(value) / 10000:,.2f}"
+
+    try:
+        text(48, 67, "指数增强收益", size=39, bold=True)
+        day = report["valuation_date"] or "待补"
+        requested = report["requested_date"] or day
+        source_day = report["source_date"] or "未确认"
+        text(48, 105, f"场外估值日  {day}     计划检查至  {requested}     共享源确认日  {source_day}", size=19, color=muted)
+        rect(46, 130, 940, 690, "#FFFFFF")
+        rect(1006, 130, 468, 300, "#FFFFFF")
+        rect(1006, 450, 468, 370, "#FFFFFF")
+        text(76, 177, "场外收益余额（万元）", size=26, bold=True)
+        for y, (group, caption) in zip((225, 510), groups):
+            values = amounts.get(group, (None,) * len(labels))
+            rect(76, y + 12, 880, 1, "#E0E7EF")
+            count = otc["rows"][group] if otc else "—"
+            text(76, y, f"{caption} · {count} 条", size=21, bold=True)
+            for tick in ticks:
+                x = at(tick)
+                rect(x, y + 23, 1, 184, "#899BB0" if abs(tick) < 1e-9 else "#E0E7EF")
+                text(x, y + 229, f"{tick:,.{digits}f}", size=15, color=muted, align="center")
+            zero = at(0)
+            for i, (name, raw, value) in enumerate(zip(labels, values, plotted[group])):
+                row_y = y + 53 + i * 45
+                text(76, row_y, name, size=19)
+                if value:
+                    end = at(value)
+                    rect(min(zero, end), row_y - 17, max(1, abs(end - zero)), 19,
+                         positive if value > 0 else negative)
+                text(954, row_y, display(raw), size=19, bold=True, align="right")
+
+        totals = otc["totals"] if otc else {}
+        text(1030, 177, "场外余额汇总", size=25, bold=True)
+        text(1449, 177, "万元", size=17, color=muted, align="right")
+        for y, (group, caption) in zip((219, 259, 299), (*groups, ("otc_total", "场外合计"))):
+            rect(1030, y + 14, 420, 1, "#E0E7EF")
+            text(1030, y, caption, size=21, bold=group == "otc_total")
+            text(1449, y, display(totals.get(group)), size=23, bold=True, align="right")
+        if otc:
+            text(1030, 341, f"指增空头含量化交易台 {otc['internal_customer_rows']} 条", size=18, color=muted)
+            text(1030, 372, f"场外对冲含名单外标的 {otc['hedge_outside_indexes']} 条", size=18, color=muted)
+            if otc["issues"]:
+                text(1030, 403, "部分收益缺项，明细见本机 JSON。", size=18, color=muted)
+        else:
+            text(1030, 341, "估值待补，检查结果见日更日志。", size=18, color=muted)
+
+        account = report["account"]
+        same_day = account["same_day"]
+        comparison = report["comparison"]
+        text(1030, 492, "共同日收益分拆", size=25, bold=True)
+        text(1449, 492, "万元", size=17, color=muted, align="right")
+        common = same_day["date"] if same_day else "待补"
+        text(1030, 527, f"共同交易日  {common}  ·  5524 截止日  {account['through']}", size=17, color=muted)
+        periods = (("daily", "当日", 1310), ("ytd", "年内累计", 1449))
+        for _, heading, x in periods:
+            text(x, 567, heading, size=17, color=muted, align="right")
+        for i, (metric, caption) in enumerate(PNL_METRICS.items()):
+            y = 603 + i * 39
+            emphasized = metric in {"all_hedges", "business_total"}
+            if emphasized:
+                rect(1026, y - 25, 428, 35, "#EEF3FA")
+            text(1030, y, caption, size=19, bold=emphasized)
+            for period, _, x in periods:
+                value = comparison[period]["pnl"][metric] if comparison else None
+                text(x, y, display(value), size=20, bold=emphasized, align="right")
+        basis = (same_day["pnl_source"] or "待核") if same_day else account["last_available_date"] or "待补"
+        text(1030, 798, ("5524 单日来源  " if same_day else "5524 最近单日有值日  ") + basis, size=16, color=muted)
+        text(48, 862, "收益互换日报 · 存续合约估值  /  所有对冲＝场外期间盈亏＋5524 场内净盈亏  /  「—」表示缺项",
+             size=17, color=muted)
+    finally:
+        painter.end()
+    _save_png(image, Path(path))
     del app
 
 

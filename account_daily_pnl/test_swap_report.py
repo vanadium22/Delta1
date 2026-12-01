@@ -7,8 +7,28 @@ from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from .swap_report import check_swap, sync_swap
+from .swap_report import VALUATION_COLUMNS, VALUATION_SHEET, check_swap, sync_swap
 from script_making.storage import filename
+from shared_data.io import sha256
+
+
+def make_swap(root, day, value=None, *, rows=None, columns=VALUATION_COLUMNS):
+    folder = root / day
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / filename("swap", day)
+    book = Workbook()
+    book.active.title = "收益总览"
+    book.active["K5"] = value if value is not None else datetime.fromisoformat(day)
+    sheet = book.create_sheet(VALUATION_SHEET)
+    sheet.append(("估值",))
+    sheet.append(columns)
+    if rows is None:
+        rows = [{"合约编号": "TEST", "标的物代码": "000852.SH"}]
+    for row in rows:
+        sheet.append(tuple(row.get(name) for name in columns))
+    book.save(path)
+    book.close()
+    return path
 
 
 class SwapReportTests(unittest.TestCase):
@@ -16,21 +36,9 @@ class SwapReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             base = root / "reports"
-            def make(day, value):
-                folder = base / day
-                folder.mkdir(parents=True)
-                path = folder / filename("swap", day)
-                book = Workbook()
-                book.active.title = "收益总览"
-                book.active["K5"] = value
-                book.create_sheet("存续合约估值")
-                book.save(path)
-                book.close()
-                return path
-
-            old = make("2026-11-18", datetime(2026, 11, 18))
-            new = make("2026-11-19", datetime(2026, 11, 18))
-            future = make("2026-11-20", datetime(2026, 11, 20))
+            old = make_swap(base, "2026-11-18")
+            make_swap(base, "2026-11-19", datetime(2026, 11, 18))
+            future = make_swap(base, "2026-11-20")
 
             class FakeSettings:
                 def __init__(self, folder):
@@ -41,41 +49,47 @@ class SwapReportTests(unittest.TestCase):
             with patch("account_daily_pnl.swap_report.Settings", FakeSettings), \
                     patch("account_daily_pnl.swap_report.subprocess.run") as worker:
                 worker.return_value.returncode = 0
-                worker.return_value.stdout = json.dumps({"ok": True, "result": {"date": "2026-11-19"}})
+                worker.return_value.stdout = json.dumps({"ok": True, "date": "2026-11-18"})
                 result = check_swap(root, "2026-11-19")
                 self.assertEqual(result["date"], "2026-11-18")
                 self.assertEqual(result["path"], str(old.resolve()))
                 self.assertIn("K5", result["notes"][0])
                 self.assertNotEqual(result["path"], str(future.resolve()))
                 self.assertIn("2026-11-19", worker.call_args.args[0])
-                book = Workbook()
-                book.active.title = "收益总览"
-                book.active["K5"] = datetime(2026, 11, 19)
-                book.create_sheet("存续合约估值")
-                book.save(new)
-                book.close()
+                self.assertEqual(result["source_date"], "2026-11-18")
+                make_swap(base, "2026-11-19")
                 self.assertEqual(check_swap(root, "2026-11-19", local_only=True)["date"], "2026-11-19")
+                self.assertEqual(check_swap(root, "2026-11-19", local_only=True,
+                                            eligible_days={"2026-11-18"})["date"], "2026-11-18")
                 self.assertEqual(worker.call_count, 1)
 
     def test_syncs_swap_without_requiring_review_file_and_reuses_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            source = root / "source" / "2026-11-19"
-            source.mkdir(parents=True)
-            book = Workbook()
-            book.active.title = "收益总览"
-            book.active["K5"] = datetime(2026, 11, 19)
-            book.create_sheet("存续合约估值")
-            book.save(source / filename("swap", "2026-11-19"))
-            book.close()
+            source = root / "source"
+            make_swap(source, "2026-11-18")
+            make_swap(source, "2026-11-19")
+            make_swap(source, "2026-11-20")
 
             class FakeSettings:
                 def get(self):
-                    return {"source_root": str(source.parent)}
+                    return {"source_root": str(source)}
                 def data_path(self):
                     return root / "archive"
 
             first = sync_swap(FakeSettings(), "2026-11-19")
             self.assertEqual(first["date"], "2026-11-19")
-            self.assertTrue((root / "archive" / "2026-11-19" / filename("swap", "2026-11-19")).is_file())
+            archive = root / "archive"
+            saved = archive / "2026-11-19" / filename("swap", "2026-11-19")
+            original = sha256(saved)
             self.assertTrue(sync_swap(FakeSettings(), "2026-11-19")["reused"])
+            make_swap(source, "2026-11-19", columns=VALUATION_COLUMNS[:-1])
+            self.assertEqual(sync_swap(FakeSettings(), "2026-11-19")["date"], "2026-11-18")
+            make_swap(source, "2026-11-19", rows=[])
+            self.assertEqual(sync_swap(FakeSettings(), "2026-11-19")["date"], "2026-11-18")
+            self.assertEqual(sha256(saved), original)
+            edited = make_swap(source, "2026-11-19", rows=[{"合约编号": "R1"}])
+            result = sync_swap(FakeSettings(), "2026-11-19")
+            self.assertEqual(sha256(saved), sha256(edited))
+            previous = result["files"]["swap"]["previous_version"]
+            self.assertEqual(sha256(archive / previous), original)

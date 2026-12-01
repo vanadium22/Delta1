@@ -11,7 +11,7 @@
 | securities_lending | 券源下载、查询、行业与金额筛选 | [券源交接](securities_lending/PROJECT_HANDOFF.md) |
 | script_making | 交易前日报查询、人工簿记和日报管理；兼容既有统计自动任务 | [日报交接](script_making/PROJECT_HANDOFF.md) |
 | statistics_app | 独立统计桌面入口，复用原统计实现和数据 | [统计交接](statistics_app/PROJECT_HANDOFF.md) |
-| account_daily_pnl | 三账户场内收益日更、策略台合约收益分类统计 | [PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md) |
+| account_daily_pnl | 三账户场内收益日更、策略台和指数增强收益双图邮件 | [PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md) |
 | index_futures_basis | 独立基差、分红、期限结构及报告；历史 Excel 与简报生成问题可双击 `diagnose_recent_brief.cmd` 测试 | [基差交接](index_futures_basis/PROJECT_HANDOFF.md) |
 | basis_trade_ledger | 基差记账、今日成交和敞口、指数实际持仓、ETF 融券额度、逐笔基差、对冲数量及估值 | [台账交接](basis_trade_ledger/PROJECT_HANDOFF.md) |
 | index_strategy | 历史 / 实时采集与兼容桌面工具 | [采集接口](index_strategy/instant_dld/README.md) |
@@ -19,7 +19,9 @@
 
 ## 最近发布
 
-- 2026-12-01 策略台 Excel 按策略部交易台且确认书编号以 DOB 开头筛选，历史缓存按新口径重算。对账图并列两种总收益，盈利红柱、亏损绿柱。5526 取全账户净盈亏替换 Excel 股指期货收益。下一步从收益互换日报「存续合约估值」核对 5524 的统计范围。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
+- 2026-12-01 收益日更自动检查两类日报至计划交易日，加入「指数增强收益」和 5524 共同交易日核对。原工作台任务生成「业务收益分拆 汇总-日期」，按顺序展示策略台及指数增强两张内嵌图。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
+
+- 2026-12-01 策略台 Excel 按策略部交易台且确认书编号以 DOB 开头筛选，历史缓存按新口径重算。对账图并列两种总收益，盈利红柱、亏损绿柱。5526 取全账户净盈亏替换 Excel 股指期货收益。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
 
 - 2026-11-30 策略台对账修正跨年结清记录退出日报造成的余额跳变，增加「历史累计」和「ETF跨年核对」。公司可使用已有归档复算，再核对开年当日和最新累计。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
 

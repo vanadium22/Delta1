@@ -14,6 +14,7 @@ from openpyxl import load_workbook
 
 from account_daily_pnl import __main__ as app
 from account_daily_pnl.baseline import ACCOUNTS, BASE_DAY
+from account_daily_pnl.index_enhancement import CHART_NAME as INDEX_CHART, REPORT_NAME as INDEX_REPORT
 from account_daily_pnl.ledger import Ledger, report
 from account_daily_pnl.prices import CACHE_COLUMNS, resolve
 from account_daily_pnl.seed import INPUTS, install_seed, make_seed
@@ -139,12 +140,17 @@ class DailyReportTests(unittest.TestCase):
               redirect_stdout(log)):
             self.assertEqual(app.main(args), 0)
         manifest = app.read_json(result)
-        self.assertEqual(manifest["mail"]["subject"], "策略台 PnL 汇总 2025-12-30")
-        self.assertEqual(len(manifest["mail"]["attachments"]), 2)
+        mail = manifest["mail"]
+        self.assertEqual(mail["subject"], "业务收益分拆 汇总-2025-12-30")
+        self.assertEqual(len(mail["attachments"]), 3)
         image = manifest["mail"]["attachments"][1]
         self.assertEqual(image["content_id"], "strategy-pnl@daily")
         self.assertTrue(image["also_attach"])
         self.assertEqual(image["sha256"], sha256(self.outputs / CHART_NAME))
+        index_image = mail["attachments"][2]
+        self.assertEqual(index_image["content_id"], "index-enhancement@daily")
+        self.assertEqual(index_image["sha256"], sha256(self.outputs / INDEX_CHART))
+        self.assertLess(mail["html_body"].index("cid:strategy-pnl"), mail["html_body"].index("cid:index-enhancement"))
         self.assertIn("账户收益截至 2025-12-31，策略台对账截至 2025-12-30", log.getvalue())
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], "2025-12-31")
         book = load_workbook(self.outputs / BOOK_NAME, read_only=True, data_only=True)
@@ -174,18 +180,29 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 2)
         self.assertEqual([sha256(self.outputs / name) for name in (BOOK_NAME, CHART_NAME)], previous)
 
-    def test_mail_manifest_freezes_both_attachments_and_deduplicates(self):
+    def write_index_mail_fixture(self):
+        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-19"})
+        (self.outputs / INDEX_CHART).write_bytes(b"index image bytes")
+
+    def test_mail_manifest_freezes_all_attachments_and_deduplicates(self):
         from account_daily_pnl.daily_mail import create_manifest
         from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
 
         write_book(self.outputs / BOOK_NAME, [("收益汇总", ("项目 · 2026-11-18", "当日", "年内"),
                                                 [("合计", 12, 20)])])
         (self.outputs / CHART_NAME).write_bytes(b"test image bytes")
+        self.write_index_mail_fixture()
         first = create_manifest(self.outputs)
         self.assertEqual(first["mail"]["to"], ["meiyifan@swhysc.com"])
-        self.assertEqual(len(first["mail"]["attachments"]), 2)
+        self.assertEqual(first["mail"]["subject"], "业务收益分拆 汇总-2026-11-19")
+        self.assertEqual(len(first["mail"]["attachments"]), 3)
         self.assertEqual(first["mail"]["attachments"][1]["also_attach"], True)
         self.assertEqual(first, create_manifest(self.outputs))
+        first_index = first["mail"]["attachments"][2]
+        (self.outputs / INDEX_CHART).write_bytes(b"revised index image bytes")
+        revised = create_manifest(self.outputs)
+        self.assertNotEqual(first["delivery_key"], revised["delivery_key"])
+        self.assertEqual(sha256(first_index["path"]), first_index["sha256"])
         frozen = Path(first["mail"]["attachments"][0]["path"])
         write_book(self.outputs / BOOK_NAME, [("收益汇总", ("项目 · 2026-11-18", "当日", "年内"),
                                                 [("合计", 15, 20)])])
@@ -198,6 +215,7 @@ class DailyReportTests(unittest.TestCase):
 
         write_book(self.outputs / BOOK_NAME, [("收益汇总", ("项目 · 2026-11-18", "当日"), [("合计", 12)])])
         (self.outputs / CHART_NAME).write_bytes(b"test image bytes")
+        self.write_index_mail_fixture()
         output = self.root / "workbench-result.json"
         args = ["--data", str(self.root), "--output", str(self.outputs), "--scheduled", "--wa-output", str(output)]
         with patch.object(app, "run", return_value=2):

@@ -5,7 +5,6 @@ from collections import defaultdict
 from datetime import date, datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
@@ -299,6 +298,26 @@ def run(args, root, outputs, now):
         configure_credentials(root, config, args.bct_script)
         configure_daily(REPO, root, outputs, args)
         print("开始试跑报表。试跑文件可在输出目录查看。", flush=True)
+    if not (args.only_day or args.prepare):
+        from .swap_report import check_swap
+
+        try:
+            swap = check_swap(REPO, target, local_only=args.no_download, eligible_days=days)
+        except (OSError, ValueError) as exc:
+            swap = {"requested_date": target, "date": None, "path": None, "notes": [str(exc)]}
+        atomic_json(root / "swap_report_status.json", swap)
+        if swap["date"]:
+            print(f"收益互换日报：{swap['date']}，{swap['path']}", flush=True)
+        else:
+            print(f"收益互换日报：截至 {target} 暂无可读本地归档。", flush=True)
+        for note in swap["notes"][-3:]:
+            print(f"收益互换日报检查：{note}", flush=True)
+        if not args.skip_strategy:
+            from .strategy_reconciliation import check_strategy_sources
+
+            print(f"策略台日报：检查更新至 {target}。", flush=True)
+            strategy_source = check_strategy_sources(REPO, days, source_dir=args.strategy_source_dir,
+                                                      local_only=args.no_download)
     state_path = root / "download_state.json"
     state = read_json(state_path, {"version": STATE_VERSION})
     if state.get("version") != STATE_VERSION:
@@ -340,22 +359,11 @@ def run(args, root, outputs, now):
     account_day = export_reports(root, outputs, days, {target} if args.only_day else set(days), baseline, config,
                                  args.no_wind, only_day=args.only_day, allow_fallback=automatic,
                                  log_detail=getattr(args, "wind_log_detail", False))
-    if not args.only_day:
-        from .swap_report import check_swap
+    if not (args.only_day or args.skip_strategy):
+        from .index_enhancement import publish_index_enhancement
 
-        try:
-            swap = check_swap(REPO, target, local_only=args.no_download)
-            atomic_json(root / "swap_report_status.json", swap)
-            if swap["date"]:
-                print(f"收益互换日报：{swap['date']}，{swap['path']}", flush=True)
-            else:
-                print(f"收益互换日报：截至 {target} 暂无可读本地归档。", flush=True)
-            for note in swap["notes"][-3:]:
-                print(f"收益互换日报检查：{note}", flush=True)
-        except (OSError, ValueError) as exc:
-            atomic_json(root / "swap_report_status.json", {"requested_date": target, "date": None,
-                                                          "path": None, "notes": [str(exc)]})
-            print(f"收益互换日报检查失败：{exc}", flush=True)
+        publish_index_enhancement(REPO, outputs, swap, calendar_days=[BASE_DAY, *days],
+                                  local_only=args.no_download or not swap.get("source_date"))
     if not account_day and (automatic or company_run or getattr(args, "scheduled", False)
                             or getattr(args, "setup_daily", False)):
         print("账户日报已保存，所需交易日的盈亏仍有缺项。", flush=True)
@@ -365,8 +373,7 @@ def run(args, root, outputs, now):
         from .strategy_reconciliation import publish_strategy
 
         account_days = [day for day in days if account_day is None or day <= account_day]
-        strategy_day = publish_strategy(REPO, root, outputs, account_days, source_dir=args.strategy_source_dir,
-                                        local_only=args.no_download)
+        strategy_day = publish_strategy(REPO, root, outputs, account_days, source=strategy_source)
         if not strategy_day:
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2
@@ -390,7 +397,7 @@ def main(argv=None):
     parser.add_argument("--date", help="显式指定一个已完成交易日，默认前一个交易日")
     parser.add_argument("--only-day", action="store_true", help="仅导出目标日，优先续用已有日终持仓")
     parser.add_argument("--prepare", action="store_true", help="仅准备输入 Excel")
-    parser.add_argument("--no-download", action="store_true", help="仅使用现有 BCT 和策略台日报文件")
+    parser.add_argument("--no-download", action="store_true", help="仅使用现有 BCT、收益互换和策略台日报文件")
     parser.add_argument("--no-wind", action="store_true", help="仅使用已有行情，不调用 Wind")
     parser.add_argument("--wind-log-detail", action="store_true", help="列出 Wind 行情复用、新下载和仍待补的标的日")
     parser.add_argument("--strategy-source-dir", type=Path, help="读取手动保存的策略台日报目录")
@@ -414,7 +421,7 @@ def main(argv=None):
     if args.register_only and (not args.setup_daily or args.scheduled or args.wa_output):
         parser.error("请用 setup-daily.cmd --register-only 在任务运行之外更新工作台登记。")
     if args.wa_output and (args.only_day or args.prepare or args.skip_strategy):
-        parser.error("邮件任务需要完整账户及策略台对账。")
+        parser.error("邮件任务需要账户、策略台和指数增强收益报表。")
     print(f"Python：{sys.executable}", flush=True)
     try:
         with file_lock(args.data / ".writer.lock", timeout=3):

@@ -220,15 +220,20 @@ def _etf_year_comparisons(days, snapshots):
         yield from sorted(detail, key=lambda row: (-abs(row[11]), row[2]))
 
 
-def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False):
+def check_strategy_sources(repo, days, *, source_dir=None, local_only=False):
+    try:
+        return source_reports(repo, [BASE_DAY, *days], source_dir, local_only)
+    except (OSError, ReportError) as exc:
+        return {}, [(days[-1], f"日报来源读取失败。{exc}")]
+
+
+def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False, source=None):
     target = days[-1]
     series = load_series(outputs / SERIES_FILENAME, required_through=target)
     accounts = {row["trading_date"]: row for row in series["rows"] if row["account_id"] == "5526"}
     requested = [BASE_DAY, *days]
-    try:
-        paths, source_notes = source_reports(repo, requested, source_dir, local_only)
-    except (OSError, ReportError) as exc:
-        paths, source_notes = {}, [(target, f"日报来源读取失败。{exc}")]
+    paths, source_notes = (source if source is not None else
+                           check_strategy_sources(repo, days, source_dir=source_dir, local_only=local_only))
     account_days = {day for day, row in accounts.items() if row["net_pnl"] is not None}
     snapshots, latest, snapshot_notes = load_snapshots(paths, requested, root / "strategy_contract_cache.json", account_days)
     if latest is None:

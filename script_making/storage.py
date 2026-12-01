@@ -178,15 +178,16 @@ def backup_revision(path: Path, base: Path) -> Path:
     return backup
 
 
-def save_files(data_dir: Path, sources: dict[str, Path], day: str, origin: str, *, replace_existing=False) -> dict:
+def save_files(data_dir: Path, sources: dict[str, Path], day: str, origin: str, *, replace_existing=False,
+               validator=validate_workbook) -> dict:
     try:
         with file_lock(data_dir / ".writer.lock"):
-            return _save_files(data_dir, sources, day, origin, replace_existing=replace_existing)
+            return _save_files(data_dir, sources, day, origin, replace_existing=replace_existing, validator=validator)
     except TimeoutError as exc:
         raise ReportError(str(exc)) from exc
 
 
-def _save_files(data_dir: Path, sources: dict[str, Path], day: str, origin: str, *, replace_existing=False) -> dict:
+def _save_files(data_dir: Path, sources: dict[str, Path], day: str, origin: str, *, replace_existing, validator) -> dict:
     """Stage and validate every input before touching the destination."""
     valid_date(day)
     if not sources or any(kind not in REPORTS for kind in sources):
@@ -211,7 +212,7 @@ def _save_files(data_dir: Path, sources: dict[str, Path], day: str, origin: str,
                 raise ReportError("来源文件仍在生成，请稍后重试。")
             if checked.stat().st_size != before.st_size:
                 raise ReportError("文件复制不完整，请重试。")
-            validate_workbook(checked, kind)
+            validator(checked, kind)
             digest = sha256(checked)
             if sha256(source) != digest:
                 raise ReportError("来源与本地文件校验不一致，请重试。")

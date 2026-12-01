@@ -24,10 +24,10 @@
   "account_date_policy": "latest-valued-day-with-continuous-flows-on-automatic-runs",
   "strategy_report_date_policy": "latest-readable-with-same-day-5526-pnl-through-account-cutoff",
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",
-  "next_work": {"account": "5524", "source_sheet": "存续合约估值", "status": "pending-business-rules"},
+  "index_enhancement": {"account": "5524", "source_sheet": "存续合约估值", "outputs": ["指数增强收益.png", "index_enhancement_pnl.json"], "all_hedges": "same-period OTC hedge PnL + 5524 net PnL", "fixed_history": "pending-source-workbook"},
   "daily_checkpoint": {"file": "daily_cache.json", "schema_version": 1},
   "wind_log_detail_option": "--wind-log-detail",
-  "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 策略台PnL对账.png"},
+  "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 策略台收益.png + 指数增强收益.png", "subject": "业务收益分拆 汇总-YYYY-MM-DD"},
   "trade_summary": {"name": "三账户当日成交汇总", "schedule": "daily 15:30 Asia/Shanghai", "catch_up": false, "setup_entry": "trade-summary.cmd", "workbench_entry": "trade_summary.py", "output": "账户成交汇总_YYYY-MM-DD.xlsx", "workbook_style": "instrument-bands-and-side-colors", "gross_amount_sign": "buy-positive-sell-negative"},
-  "company_checks": ["策略台跨年结清调整及历史累计", "Wind 登录及缺价补录", "期货日终估值字段对账", "三账户基准资金及出入金覆盖确认"]
+  "company_checks": ["收益互换与策略台共享日报的最新日期及修订", "5524 共同交易日及双图邮件预览", "策略台跨年结清调整及历史累计", "Wind 登录及缺价补录", "期货日终估值字段对账", "三账户基准资金及出入金覆盖确认"]
 }
