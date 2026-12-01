@@ -31,6 +31,9 @@ def create_manifest(outputs):
         index_status = f"估值日 {index_day}"
         if not index_report.get("otc"):
             index_status += "，数据待核"
+    if index_report.get("interval_baseline"):
+        interval_day = date.fromisoformat(index_report["interval_baseline"]["date"]).isoformat()
+        index_status += f"，区间累计自 {interval_day} 收盘"
     book = load_workbook(book_path, read_only=True, data_only=True)
     try:
         title = book["收益汇总"]["A1"].value

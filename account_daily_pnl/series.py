@@ -12,6 +12,7 @@ from .ledger import rounded
 
 SERIES_FILENAME = "account_daily_pnl.json"
 SCHEMA_VERSION = 1
+EXPORT_REVISION = 2
 TOTAL = "total"
 AMOUNT_KEYS = (
     ("pnl", "net_pnl"), ("modeled_pnl", "trade_net_pnl"), ("equity_pnl", "equity_net_pnl"),
@@ -27,7 +28,8 @@ def series_payload(timeline):
     rows = []
     for row in timeline:
         values = {"trading_date": row["day"], "account_id": row["account"] if row["account"] in ACCOUNTS else TOTAL,
-                  "pnl_source": row["pnl_source"], "equity_source": row["equity_source"], "status": row["status"]}
+                  "pnl_source": row["pnl_source"], "equity_source": row["equity_source"], "status": row["status"],
+                  "ytd_pnl_source": row.get("ytd_source")}
         for current, exported in AMOUNT_KEYS:
             values[exported] = None if row[current] is None else format(rounded(row[current]), "f")
         for current, exported in RATE_KEYS:

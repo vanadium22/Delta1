@@ -20,6 +20,7 @@ from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, VALUATION_SHEET, R
 CHART_NAME = "指数增强收益.png"
 REPORT_NAME = "index_enhancement_pnl.json"
 ACCOUNT_ID = "5524"
+HISTORY_START = "2026-03-04"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
@@ -38,6 +39,14 @@ def decimal_value(value):
 
 def amount_text(value):
     return format(rounded(value), "f") if value is not None else None
+
+
+def interval_account_pnl(anchor, current, daily_sum):
+    source = anchor.get("ytd_pnl_source")
+    start, end = (decimal_value(row.get("ytd_net_pnl")) for row in (anchor, current))
+    if source in {"结算权益差", "成交估值"} and source == current.get("ytd_pnl_source") and start is not None and end is not None:
+        return end - start, source
+    return daily_sum, "单日净盈亏累计" if daily_sum is not None else None
 
 
 def label(value):
@@ -216,9 +225,11 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     notes = list(swap["notes"])
     cutoff = min(through, swap["date"]) if swap["date"] else through
     year = cutoff[:4]
-    days = sorted(day for day in set(calendar_days) if day[:4] == year and day <= cutoff)
+    history_days = {day for day in calendar_days if HISTORY_START <= day <= cutoff}
+    days = sorted(day for day in history_days if day[:4] == year)
+    first_trading_day = min((day for day in calendar_days if day[:4] == year and day <= cutoff), default=None)
     year_anchor = max((day for day in calendar_days if day[:4] < year), default=None)
-    needed = [day for day in (year_anchor, *days[:1], *reversed(days[1:])) if day]
+    needed = [day for day in (year_anchor, *days[:1], *reversed(days[1:])) if day in history_days]
     try:
         last_report = json.loads((outputs / REPORT_NAME).read_text(encoding="utf-8"))
         retry_days = last_report.get("coverage", {}).get("unreadable_reports", [])
@@ -252,15 +263,29 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         return snapshot, positions
 
     latest, latest_positions = read_day(swap["date"])
-    end_of_year = read_day(year_anchor)
-    first_of_year = read_day(days[0]) if days and days[0] != swap["date"] else (latest, latest_positions)
-    previous_day, previous = year_anchor, end_of_year
+    end_of_year = read_day(year_anchor) if year_anchor in history_days else (None, {})
+    first_of_year = None, {}
+    if first_trading_day in history_days:
+        first_of_year = (latest, latest_positions) if first_trading_day == swap["date"] else read_day(first_trading_day)
+    use_interval = not (end_of_year[0] and end_of_year[0]["totals"]["otc_total"] is not None and first_of_year[0])
+    interval_baseline = None
+    interval_positions = {}
+    interval_account = {}
+    daily_sum = ZERO
+    previous_day = max((day for day in calendar_days if days and day < days[0]), default=None)
+    previous = end_of_year if previous_day == year_anchor else (None, {})
     comparison = common_otc = None
     timeline = []
     for index, day in enumerate(days):
-        current = (latest, latest_positions) if day == swap["date"] else first_of_year if not index else read_day(day)
+        if day == swap["date"]:
+            current = latest, latest_positions
+        elif day == first_trading_day:
+            current = first_of_year
+        else:
+            current = read_day(day)
         snapshot, positions = current
         account = rows.get(day, {})
+        account_ready = any(decimal_value(account.get(key)) is not None for key in ("net_pnl", "ytd_net_pnl"))
         daily_roll = first_of_year[1] if not index and first_of_year[0] else None
         daily = period_comparison(snapshot, previous[0], positions, previous[1], rollover_positions=daily_roll,
                                   account_value=account.get("net_pnl"))
@@ -276,34 +301,57 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                 section["notes"].append(f"{label}缺场外基准日报 {anchor_day}。" if anchor_day else f"{label}场外基准日待核。")
             if section["pnl"]["on_exchange_hedge"] is None:
                 section["notes"].append(f"{day} 5524 的{label}净盈亏缺项。")
-        if not first_of_year[0] and days:
-            annual["notes"].append(f"年内累计缺开年首个交易日估值日报 {days[0]}。")
+        if not first_of_year[0] and first_trading_day:
+            if first_trading_day < HISTORY_START:
+                annual["notes"].append(f"开年首个交易日 {first_trading_day} 早于历史补查起点 {HISTORY_START}。")
+            else:
+                annual["notes"].append(f"年内累计缺开年首个交易日估值日报 {first_trading_day}。")
+        interval = None
+        if use_interval:
+            if interval_baseline is not None:
+                daily_sum = total([daily_sum, decimal_value(account.get("net_pnl"))])
+            elif snapshot and snapshot["totals"]["otc_total"] is not None and account_ready:
+                interval_baseline, interval_positions = current
+                interval_account = account
+            if interval_baseline:
+                account_pnl, account_source = interval_account_pnl(interval_account, account, daily_sum)
+                interval = period_comparison(snapshot, interval_baseline, positions, interval_positions,
+                                             rollover_positions=None, account_value=account_pnl)
+                if account_pnl is None:
+                    interval["notes"].append("5524 区间净盈亏缺可比端点或完整逐日数据。")
+                interval.update(anchor_date=interval_baseline["date"], account_pnl_source=account_source)
         timeline.append({"date": day, "daily": daily["pnl"], "ytd": annual["pnl"],
-                         "daily_notes": daily["notes"], "ytd_notes": annual["notes"]})
-        if snapshot and snapshot["totals"]["otc_hedge"] is not None and any(
-            decimal_value(account.get(key)) is not None for key in ("net_pnl", "ytd_net_pnl")
-        ):
-            comparison = {"date": day, "daily": daily, "ytd": annual}
+                         "interval": interval["pnl"] if interval else None,
+                         "daily_notes": daily["notes"], "ytd_notes": annual["notes"],
+                         "interval_notes": interval["notes"] if interval else []})
+        if snapshot and snapshot["totals"]["otc_hedge"] is not None and account_ready:
+            comparison = {"date": day, "daily": daily, "ytd": annual, "interval": interval}
             common_otc = snapshot
         previous_day, previous = day, current
 
     def account_values(day):
-        return {"date": day, **{field: rows[day][field] for field in ("net_pnl", "ytd_net_pnl", "pnl_source", "status")}}
+        return {"date": day, **{field: rows[day].get(field) for field in ("net_pnl", "ytd_net_pnl", "pnl_source",
+                                                                         "ytd_pnl_source", "status")}}
 
     common = comparison["date"] if comparison else None
     if comparison:
         notes.extend(comparison["daily"]["notes"] + comparison["ytd"]["notes"])
-    coverage = {"year": year, "year_anchor": year_anchor, "first_trading_date": days[0] if days else None,
+        if comparison["interval"]:
+            notes.extend(comparison["interval"]["notes"])
+    coverage = {"year": year, "year_anchor": year_anchor, "first_trading_date": first_trading_day,
                 "missing_reports": sorted(set(needed) - verified.keys()), "unreadable_reports": sorted(unreadable),
                 "daily_total_days": sum(row["daily"]["business_total"] is not None for row in timeline),
-                "ytd_total_days": sum(row["ytd"]["business_total"] is not None for row in timeline)}
-    report = {"schema_version": 3, "requested_date": swap.get("requested_date"),
+                "ytd_total_days": sum(row["ytd"]["business_total"] is not None for row in timeline),
+                "interval_total_days": sum(row["interval"] is not None and row["interval"]["business_total"] is not None
+                                           for row in timeline), "history_start": HISTORY_START}
+    report = {"schema_version": 4, "requested_date": swap.get("requested_date"),
               "valuation_date": swap["date"], "source_date": swap.get("source_date"), "currency": "CNY",
               "source": None if not swap["date"] else {"path": swap["path"], "sheet": VALUATION_SHEET,
                                                         "date": swap["date"], "sha256": swap["sha256"]},
               "earnings_columns": EARNINGS_COLUMNS, "deduplication_key": KEY_FIELDS,
               "customer_indexes": CUSTOMER_INDEXES, "otc": latest, "common_otc": common_otc,
-              "comparison": comparison, "timeline": timeline, "history_sources": verified, "coverage": coverage,
+              "comparison": comparison, "interval_baseline": interval_baseline,
+              "timeline": timeline, "history_sources": verified, "coverage": coverage,
               "account": {"id": ACCOUNT_ID, "file": str(path.resolve()), "sha256": fingerprint, "through": through,
                           "latest": account_values(through), "last_available_date": max(usable, default=None),
                           "same_day": account_values(common) if common else None}, "notes": notes}
@@ -314,6 +362,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     for note in notes[len(swap["notes"]):][-3:]:
         print(f"指数增强数据检查：{note}", flush=True)
     print(f"指数增强历史日报缺 {len(coverage['missing_reports'])} 日；"
-          f"总收益可画当日 {coverage['daily_total_days']} 日、年内累计 {coverage['ytd_total_days']} 日。", flush=True)
+          f"总收益可画当日 {coverage['daily_total_days']} 日、年内累计 {coverage['ytd_total_days']} 日、"
+          f"区间累计 {coverage['interval_total_days']} 日。", flush=True)
     print(f"指数增强收益图：{chart}，估值日 {swap['date'] or '待补'}，共同交易日 {common or '待补'}。", flush=True)
     return report

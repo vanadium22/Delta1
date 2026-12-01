@@ -21,7 +21,7 @@ from .ledger import POSITIONS, SUMMARY, ZERO, money, report, snapshot_checks
 from .performance import PERIOD_COLUMNS, Performance, period_summary, sheet_rows
 from .prices import resolve
 from .seed import ARCHIVE_NAME, install_seed, make_seed
-from .series import SERIES_FILENAME, write_series
+from .series import EXPORT_REVISION, SERIES_FILENAME, write_series
 from .sources import ArchiveUnavailable, archive_missing, bct_credential_path, read_source, write_book
 
 
@@ -231,15 +231,17 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
         fingerprint = hashlib.sha256(json.dumps((CHART_VERSION, all_summaries),
                                                 ensure_ascii=False, default=str).encode()).hexdigest()
         images = [outputs / name for name in ("历史至今_账户收益.png", f"{days[-1][:4]}年_账户收益.png")]
-        if report_state.get("_performance") != fingerprint or not history_path.is_file() or not all(p.is_file() for p in images):
+        changed = report_state.get("_performance") != fingerprint
+        if changed or not history_path.is_file() or not all(p.is_file() for p in images):
             write_book(history_path, [("收益概览", PERIOD_COLUMNS, periods),
                                       ("逐交易日统计", SUMMARY, sheet_rows(all_summaries)),
                                       ("今年逐日", SUMMARY, sheet_rows(annual))])
             write_charts(images, all_summaries, annual)
-            write_series(series_path, all_summaries)
             report_state["_performance"] = fingerprint
-        elif not series_path.is_file():
+        series_export = [str(series_path), EXPORT_REVISION]
+        if changed or report_state.get("_series_export") != series_export or not series_path.is_file():
             write_series(series_path, all_summaries)
+            report_state["_series_export"] = series_export
         print(f"历史统计：{history_path}", flush=True)
         print(f"账户收益数据：{series_path}", flush=True)
         for path in images:
@@ -299,10 +301,12 @@ def run(args, root, outputs, now):
         configure_daily(REPO, root, outputs, args)
         print("开始试跑报表。试跑文件可在输出目录查看。", flush=True)
     if not (args.only_day or args.prepare):
+        from .index_enhancement import HISTORY_START
         from .swap_report import check_swap
 
         try:
-            swap = check_swap(REPO, target, local_only=args.no_download, eligible_days=days)
+            swap = check_swap(REPO, target, local_only=args.no_download,
+                              eligible_days=[day for day in days if day >= HISTORY_START])
         except (OSError, ValueError) as exc:
             swap = {"requested_date": target, "date": None, "path": None, "notes": [str(exc)]}
         atomic_json(root / "swap_report_status.json", swap)

@@ -246,7 +246,11 @@ def write_index_enhancement_chart(path, report):
     left, right, top, bottom = 161, 934, 248, 573
     timeline = report["timeline"]
     days = [row["date"] for row in timeline]
-    values = {period: [row[period]["business_total"] for row in timeline] for period in ("daily", "ytd")}
+    interval_baseline = report.get("interval_baseline")
+    cumulative_period = "interval" if interval_baseline else "ytd"
+    cumulative_label = "区间累计" if interval_baseline else "年内累计"
+    values = {period: [(row[period] or {}).get("business_total") for row in timeline]
+              for period in ("daily", cumulative_period)}
     spacing = (right - left) / max(1, len(days) - 1)
     positions = [(left + right) / 2] if len(days) == 1 else [left + i * spacing for i in range(len(days))]
 
@@ -287,15 +291,16 @@ def write_index_enhancement_chart(path, report):
         rect(1068, 129, 428, 499, "#FFFFFF")
         text(72, 174, "总收益", size=27, bold=True)
         stroke(546, 167, 573, 167, navy, 3)
-        text(582, 174, "年内累计", size=17, color=muted)
+        text(582, 174, cumulative_label, size=17, color=muted)
         for x, color, heading in ((694, positive, "当日盈利"), (810, negative, "当日亏损")):
             rect(x, 158, 21, 14, color)
             text(x + 29, 174, heading, size=17, color=muted)
-        text(73, 215, "年内累计（万元）", size=17, color=navy)
+        text(73, 215, f"{cumulative_label}（万元）", size=17, color=navy)
         text(1018, 215, "每日盈亏（万元）", size=17, color=muted, align="right")
 
         coverage = report["coverage"]
-        if coverage["daily_total_days"] or coverage["ytd_total_days"]:
+        cumulative_days = coverage[f"{cumulative_period}_total_days"]
+        if coverage["daily_total_days"] or cumulative_days:
             tick_count = min(6, len(days))
             indices = [0] if tick_count == 1 else [round(i * (len(days) - 1) / (tick_count - 1)) for i in range(tick_count)]
             for i in indices:
@@ -303,8 +308,8 @@ def write_index_enhancement_chart(path, report):
                 stroke(x, top, x, bottom, "#ECF1F6")
                 text(x, bottom + 31, days[i][5:], size=16, color=muted, align="center")
             daily, cumulative = ([None if value is None else float(Decimal(value) / 10000) for value in values[period]]
-                                 for period in ("daily", "ytd"))
-            if coverage["ytd_total_days"]:
+                                 for period in ("daily", cumulative_period))
+            if cumulative_days:
                 y_cumulative = axis(cumulative, True)
             if coverage["daily_total_days"]:
                 y_daily = axis(daily, False)
@@ -316,7 +321,7 @@ def write_index_enhancement_chart(path, report):
                         y = y_daily(value)
                         rect(x - width / 2, min(y, zero), width, max(1.5, abs(y - zero)),
                              positive if value > 0 else negative if value < 0 else "#899BB0")
-            if coverage["ytd_total_days"]:
+            if cumulative_days:
                 previous = None
                 for x, value in zip(positions, cumulative):
                     if value is None:
@@ -336,7 +341,7 @@ def write_index_enhancement_chart(path, report):
         text(1092, 174, "收益分拆", size=25, bold=True)
         common = comparison["date"] if comparison else "共同交易日待补"
         text(1092, 218, f"{common}  ·  万元", size=18, color=muted)
-        periods = (("daily", "当日", 1344), ("ytd", "年内累计", 1472))
+        periods = (("daily", "当日", 1344), (cumulative_period, cumulative_label, 1472))
         for _, heading, x in periods:
             text(x, 267, heading, size=18, color=muted, align="right")
         metrics = (("customer", "指增空头"), ("otc_hedge", "量化组场外对冲"), ("on_exchange_hedge", "场内5524对冲"))
@@ -345,10 +350,13 @@ def write_index_enhancement_chart(path, report):
             stroke(1092, y - 31, 1472, y - 31, grid)
             text(1092, y, caption, size=20, bold=True)
             for period, _, x in periods:
-                value = comparison[period]["pnl"][metric] if comparison else None
+                section = comparison[period] if comparison else None
+                value = section["pnl"][metric] if section else None
                 text(x, y, display(value), size=20, bold=True, align="right")
         anchor = coverage["year_anchor"]
-        if anchor in coverage["missing_reports"]:
+        if interval_baseline:
+            text(1092, 565, f"累计起点  {interval_baseline['date']} 收盘", size=16, color=muted)
+        elif anchor in coverage["missing_reports"]:
             text(1092, 565, f"年末基准待补  {anchor}", size=16, color=muted)
         elif coverage["first_trading_date"] in coverage["missing_reports"]:
             text(1092, 565, f"开年估值待补  {coverage['first_trading_date']}", size=16, color=muted)

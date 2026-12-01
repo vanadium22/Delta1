@@ -55,12 +55,12 @@ class IndexEnhancementTests(unittest.TestCase):
         sample = row("A", "000852.SH")
         hedge = row("H", "000852.SH", "多头", "收取", desk="量化交易台1", values=(0, 0, 50, -10))
         earlier = {**hedge, EARNINGS_COLUMNS[2]: 40}
-        latest = self.report("2026-11-24", [sample, hedge])
-        incomplete = self.report("2026-11-23", [sample, {**hedge, EARNINGS_COLUMNS[2]: None}])
-        common = self.report("2026-11-20", [sample, hedge])
-        previous = self.report("2026-11-19", [sample, earlier])
-        year_end = self.report("2025-12-31", [sample, {**earlier, EARNINGS_COLUMNS[2]: 30}])
-        first = self.report("2026-01-05", [sample, earlier])
+        latest = self.report("2027-11-23", [sample, hedge])
+        incomplete = self.report("2027-11-22", [sample, {**hedge, EARNINGS_COLUMNS[2]: None}])
+        common = self.report("2027-11-19", [sample, hedge])
+        previous = self.report("2027-11-18", [sample, earlier])
+        year_end = self.report("2026-12-31", [sample, {**earlier, EARNINGS_COLUMNS[2]: 30}])
+        first = self.report("2027-01-04", [sample, earlier])
         rows = []
         for day in (common["date"], incomplete["date"], latest["date"]):
             for account in ("2602", "5526", "5524", "total"):
@@ -75,9 +75,10 @@ class IndexEnhancementTests(unittest.TestCase):
         cache = self.root / "cache"
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])) as checked:
             report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days, cache_root=cache)
-        self.assertEqual(checked.call_args.args[1][:2], ["2025-12-31", "2026-01-05"])
-        self.assertEqual(report["otc"]["date"], "2026-11-24")
-        self.assertEqual(report["common_otc"]["date"], "2026-11-20")
+        self.assertEqual(checked.call_args.args[1][:2], [year_end["date"], first["date"]])
+        self.assertEqual(report["otc"]["date"], latest["date"])
+        self.assertEqual(report["common_otc"]["date"], common["date"])
+        self.assertIsNone(report["interval_baseline"])
         self.assertEqual(report["account"]["same_day"]["net_pnl"], "0.00")
         self.assertIsNone(report["account"]["latest"]["net_pnl"])
         daily = report["comparison"]["daily"]
@@ -89,7 +90,7 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(annual["pnl"]["all_hedges"], "17.00")
         self.assertEqual([entry["daily"]["business_total"] for entry in report["timeline"]],
                          [None, None, "10.00", None, None])
-        self.assertEqual(report["history_sources"]["2026-11-19"]["sha256"], previous["sha256"])
+        self.assertEqual(report["history_sources"][previous["date"]]["sha256"], previous["sha256"])
         self.assertEqual((self.root / CHART_NAME).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
         rows[-2]["ytd_net_pnl"] = "-2.00"
@@ -98,9 +99,44 @@ class IndexEnhancementTests(unittest.TestCase):
               patch("account_daily_pnl.index_enhancement.read_snapshot") as parse):
             new = publish_index_enhancement(self.root, self.root, latest, calendar_days=days, cache_root=cache)
         parse.assert_not_called()
-        self.assertEqual(new["comparison"]["date"], "2026-11-24")
+        self.assertEqual(new["comparison"]["date"], latest["date"])
         self.assertIsNone(new["comparison"]["daily"]["pnl"]["business_total"])
         self.assertEqual(new["comparison"]["ytd"]["pnl"]["business_total"], "18.00")
+
+    def test_history_starts_march_four_and_interval_keeps_missing_dates_blank(self):
+        days = ["2025-12-31", "2026-01-05", "2026-03-03", "2026-03-04", "2026-03-05", "2026-03-06",
+                "2026-03-09", "2026-03-10"]
+
+        def workbook(day, customer, hedge):
+            return self.report(day, [row("A", "000852.SH", values=(0, 0, customer, 0)),
+                                     row("H", "000852.SH", "多头", "收取", desk="量化交易台1", values=(hedge, 0, 0, 0))])
+
+        older = workbook(days[2], -1000, 0)
+        base = workbook(days[3], 100, -20)
+        first_gain = workbook(days[4], 130, -25)
+        after_gap = workbook(days[6], 170, -35)
+        latest = workbook(days[7], 200, -40)
+        paths = {source["date"]: Path(source["path"]) for source in (older, base, first_gain, after_gap, latest)}
+        account_days = zip(days[3:], (3, 12, None, 13, 1), (100, 112, None, 140, 141),
+                           ("成交估值", "成交估值", None, "成交估值", "结算权益差"))
+        rows = [{"trading_date": day, "account_id": account, "net_pnl": str(daily) if daily is not None else None,
+                 "ytd_net_pnl": str(ytd) if ytd is not None else None, "ytd_pnl_source": source, "pnl_source": source,
+                 "status": ""} for day, daily, ytd, source in account_days for account in ("2602", "5526", "5524", "total")]
+        atomic_json(self.root / SERIES_FILENAME, {"schema_version": 1, "baseline_date": BASE_DAY,
+                                                 "currency": "CNY", "through": latest["date"], "rows": rows})
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])) as checked:
+            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days)
+        self.assertEqual(set(checked.call_args.args[1]), set(days[3:]))
+        self.assertEqual(report["interval_baseline"]["sha256"], base["sha256"])
+        self.assertNotIn(older["date"], report["history_sources"])
+        self.assertEqual(report["coverage"]["missing_reports"], [days[5]])
+        timeline = report["timeline"]
+        self.assertEqual([entry["date"] for entry in timeline], days[3:])
+        self.assertIsNone(timeline[0]["daily"]["business_total"])
+        self.assertEqual([entry["daily"]["business_total"] for entry in timeline], [None, "37.00", None, None, "26.00"])
+        self.assertEqual([entry["interval"]["business_total"] for entry in timeline], ["0.00", "37.00", None, "95.00", None])
+        self.assertTrue(all(entry["ytd"]["business_total"] is None for entry in timeline))
+        self.assertIsNone(report["comparison"]["interval"]["pnl"]["on_exchange_hedge"])
 
     def test_all_hedges_requires_valid_period_and_handles_year_end_exit(self):
         old = row("R", "000852.SH", "多头", "收取", desk="量化交易台1", values=(90, -5, 0, 0), quantity=0)
