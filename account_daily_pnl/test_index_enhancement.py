@@ -155,3 +155,38 @@ class IndexEnhancementTests(unittest.TestCase):
         partial = period_comparison(open_year, close, new_positions, old_positions,
                                     rollover_positions=new_positions, account_value=None)
         self.assertIsNone(partial["pnl"]["all_hedges"])
+
+    def test_interval_rolls_past_settled_exit_and_preserves_unverified_gap(self):
+        dates = ["2026-03-04", "2026-04-07", "2026-04-08", "2026-04-09", "2026-04-10"]
+        desk = "量化策略交易台1"
+        first_hedge = row("H", "000852.SH", "多头", "收取", desk=desk, values=(0, 0, 50, 0))
+        closed = row("H", "000852.SH", "多头", "收取", desk=desk, values=(29, 0, 0, 0), quantity=0)
+        base = self.report(dates[0], [row("C", "000852.SH", values=(0, 0, 100, 0)), first_hedge,
+                                      row("R", "000852.SH", "多头", "收取", desk=desk, values=(0, 0, 20, 0))])
+        eod = self.report(dates[1], [row("C", "000852.SH", values=(0, 0, 110, 0)), closed,
+                                     row("R", "000852.SH", "多头", "收取", desk=desk, values=(0, 0, 22, 0))])
+        after_close = self.report(dates[2], [row("C", "000852.SH", values=(0, 0, 120, 0)),
+                                             row("R", "000852.SH", "多头", "收取", desk=desk, values=(0, 0, 25, 0))])
+        reappearing = self.report(dates[3], [row("C", "000852.SH", values=(0, 0, 130, 0)), closed,
+                                             row("R", "000852.SH", "多头", "收取", desk=desk, values=(0, 0, 26, 0))])
+        unresolved = self.report(dates[4], [row("C", "000852.SH", values=(0, 0, 140, 0))])
+        paths = {source["date"]: Path(source["path"]) for source in (base, eod, after_close, reappearing, unresolved)}
+        net_values = (0, 5, 3, 2, 1)
+        rows = [{"trading_date": day, "account_id": account, "net_pnl": str(net), "ytd_net_pnl": None,
+                 "pnl_source": "成交估值", "status": ""} for day, net in zip(dates, net_values)
+                for account in ("2602", "5526", "5524", "total")]
+        atomic_json(self.root / SERIES_FILENAME, {"schema_version": 1, "baseline_date": BASE_DAY,
+                                                 "currency": "CNY", "through": dates[-1], "rows": rows})
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
+            report = publish_index_enhancement(self.root, self.root, unresolved, calendar_days=dates)
+
+        after = report["timeline"][2]
+        self.assertEqual(after["interval_otc_anchor_dates"]["otc_hedge"], dates[1])
+        self.assertEqual(after["daily"]["business_total"], "16.00")
+        self.assertEqual(after["interval"]["otc_hedge"], "-16.00")
+        self.assertEqual(after["interval"]["business_total"], "12.00")
+        self.assertEqual(report["timeline"][3]["daily"]["business_total"], "13.00")
+        self.assertEqual(report["timeline"][3]["interval"]["business_total"], "25.00")
+        self.assertEqual(report["comparison"]["interval"]["pnl"]["customer"], "40.00")
+        self.assertIsNone(report["comparison"]["interval"]["pnl"]["business_total"])
+        self.assertIn("合约待核", report["comparison"]["interval"]["notes"][0])

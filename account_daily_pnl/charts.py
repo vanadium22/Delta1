@@ -344,9 +344,12 @@ def write_index_enhancement_chart(path, report):
         periods = (("daily", "当日", 1344), (cumulative_period, cumulative_label, 1472))
         for _, heading, x in periods:
             text(x, 267, heading, size=18, color=muted, align="right")
-        metrics = (("customer", "指增空头"), ("otc_hedge", "量化组场外对冲"), ("on_exchange_hedge", "场内5524对冲"))
+        metrics = (("customer", "指增空头"), ("otc_hedge", "量化组场外对冲"),
+                   ("on_exchange_hedge", "场内5524对冲"), ("business_total", "总收益"))
         for i, (metric, caption) in enumerate(metrics):
-            y = 325 + i * 74
+            y = 325 + i * 62
+            if metric == "business_total":
+                rect(1086, y - 29, 392, 44, "#EDF3FB")
             stroke(1092, y - 31, 1472, y - 31, grid)
             text(1092, y, caption, size=20, bold=True)
             for period, _, x in periods:

@@ -141,43 +141,92 @@ def read_snapshot(report):
     return snapshot, positions
 
 
-def period_comparison(current, anchor, current_positions, anchor_positions, *, rollover_positions, account_value):
+def otc_changes(current_positions, anchor_positions, *, rollover_positions=None):
     changes = {group: None for group in GROUPS}
-    notes = []
+    notes = {}
     adjustments = {group: ZERO for group in GROUPS}
-    if current and anchor:
-        blocked = set()
-        retired = dict.fromkeys(GROUPS, 0)
-        for key, (group, settled, values) in anchor_positions.items():
-            if key in current_positions:
-                close_group = current_positions[key][0]
-                if close_group != group:
-                    blocked.update((group, close_group))
-            elif rollover_positions is not None and key not in rollover_positions and group and settled:
-                realized = total(list(values[:2]))
-                if realized is not None:
-                    adjustments[group] += realized
-                    retired[group] += 1
-                else:
-                    blocked.add(group)
-            elif group and not (settled and all(value == ZERO for value in values)):
-                blocked.add(group)
-        for group in GROUPS:
-            start = total([total(list(values)) for leg, _, values in anchor_positions.values() if leg == group])
-            end = total([total(list(values)) for leg, _, values in current_positions.values() if leg == group])
-            if group in blocked:
-                notes.append(f"{PNL_METRICS[group]}有退出或改归属的合约待核。")
-            elif start is None or end is None:
-                notes.append(f"{PNL_METRICS[group]}在期间端点缺少收益字段。")
+    blocked = set()
+    retired = dict.fromkeys(GROUPS, 0)
+    for key, (group, settled, values) in anchor_positions.items():
+        if key in current_positions:
+            close_group = current_positions[key][0]
+            if close_group != group:
+                blocked.update((group, close_group))
+        elif rollover_positions is not None and key not in rollover_positions and group and settled:
+            realized = total(list(values[:2]))
+            if realized is not None:
+                adjustments[group] += realized
+                retired[group] += 1
             else:
-                changes[group] = end - start + adjustments[group]
-                if retired[group]:
-                    notes.append(f"{PNL_METRICS[group]}衔接跨年已结清退出的 {retired[group]} 个合约标的。")
+                blocked.add(group)
+        elif group and not (settled and all(value == ZERO for value in values)):
+            blocked.add(group)
+    for group in GROUPS:
+        start = total([total(list(values)) for leg, _, values in anchor_positions.values() if leg == group])
+        end = total([total(list(values)) for leg, _, values in current_positions.values() if leg == group])
+        if group in blocked:
+            notes[group] = f"{PNL_METRICS[group]}有退出或改归属的合约待核。"
+        elif start is None or end is None:
+            notes[group] = f"{PNL_METRICS[group]}在期间端点缺少收益字段。"
+        else:
+            changes[group] = end - start + adjustments[group]
+            if retired[group]:
+                notes[group] = f"{PNL_METRICS[group]}衔接跨年已结清退出的 {retired[group]} 个合约标的。"
+    return changes, adjustments, notes
+
+
+def period_pnl(otc, account_value):
+    changes = dict(otc)
     changes["on_exchange_hedge"] = decimal_value(account_value)
     changes["all_hedges"] = total([changes["otc_hedge"], changes["on_exchange_hedge"]])
     changes["business_total"] = total([changes["customer"], changes["all_hedges"]])
-    return {"pnl": {key: amount_text(value) for key, value in changes.items()},
-            "rollover_adjustments": {group: amount_text(adjustments[group]) for group in GROUPS}, "notes": notes}
+    return {key: amount_text(value) for key, value in changes.items()}
+
+
+def period_comparison(current, anchor, current_positions, anchor_positions, *, rollover_positions, account_value,
+                      verified_steps=None):
+    changes, adjustments, notes = dict.fromkeys(GROUPS), dict.fromkeys(GROUPS, ZERO), {}
+    if current and anchor and len(verified_steps or {}) < len(GROUPS):
+        changes, adjustments, notes = otc_changes(current_positions, anchor_positions, rollover_positions=rollover_positions)
+    for group, value in (verified_steps or {}).items():
+        changes[group] = value
+        notes.pop(group, None)
+    return {"pnl": period_pnl(changes, account_value),
+            "rollover_adjustments": {group: amount_text(adjustments[group]) for group in GROUPS},
+            "notes": list(notes.values())}
+
+
+def roll_interval(snapshot, positions, anchors):
+    """Carry each leg from its last comparable closing balance without rounding each step."""
+    cumulative = dict.fromkeys(GROUPS)
+    starts = {group: anchor[0] for group, anchor in anchors.items()}
+    notes = []
+    steps = {}
+    compared = {}
+    if snapshot:
+        for group, (day, opening, total_pnl) in anchors.items():
+            # Retained settlements keep previously recognized balances after a row leaves the sheet.
+            retained = {key: record for key, record in opening.items()
+                        if record[0] == group and record[1] and key not in positions
+                        and all(value is not None for value in record[2]) and any(record[2])}
+            ending = positions | retained if retained else positions
+            if retained:
+                changes, _, issues = otc_changes(ending, opening)
+            else:
+                key = (day, id(opening))
+                if key not in compared:
+                    compared[key] = otc_changes(ending, opening)
+                changes, _, issues = compared[key]
+            delta = changes[group]
+            if delta is None:
+                notes.append(f"{day} 至 {snapshot['date']}，{issues[group]}")
+                continue
+            cumulative[group] = total_pnl + delta
+            steps[group] = delta
+            anchors[group] = (snapshot["date"], ending, cumulative[group])
+            if retained:
+                notes.append(f"{PNL_METRICS[group]}延续 {len(retained)} 条已结清退出记录的已实现余额。")
+    return cumulative, starts, notes, steps
 
 
 def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
@@ -269,7 +318,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         first_of_year = (latest, latest_positions) if first_trading_day == swap["date"] else read_day(first_trading_day)
     use_interval = not (end_of_year[0] and end_of_year[0]["totals"]["otc_total"] is not None and first_of_year[0])
     interval_baseline = None
-    interval_positions = {}
+    interval_anchors = {}
     interval_account = {}
     daily_sum = ZERO
     previous_day = max((day for day in calendar_days if days and day < days[0]), default=None)
@@ -286,9 +335,27 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         snapshot, positions = current
         account = rows.get(day, {})
         account_ready = any(decimal_value(account.get(key)) is not None for key in ("net_pnl", "ytd_net_pnl"))
+        interval = None
+        verified_steps = {}
+        if use_interval:
+            if interval_baseline is not None:
+                daily_sum = total([daily_sum, decimal_value(account.get("net_pnl"))])
+            elif snapshot and snapshot["totals"]["otc_total"] is not None and account_ready:
+                interval_baseline = snapshot
+                interval_anchors = {group: (day, positions, ZERO) for group in GROUPS}
+                interval_account = account
+            if interval_baseline:
+                account_pnl, account_source = interval_account_pnl(interval_account, account, daily_sum)
+                cumulative, starts, interval_notes, steps = roll_interval(snapshot, positions, interval_anchors)
+                verified_steps = {group: value for group, value in steps.items() if starts[group] == previous_day}
+                if account_pnl is None:
+                    interval_notes.append("5524 区间净盈亏缺可比端点或完整逐日数据。")
+                interval = {"pnl": period_pnl(cumulative, account_pnl), "notes": interval_notes,
+                            "anchor_date": interval_baseline["date"], "otc_anchor_dates": starts,
+                            "account_pnl_source": account_source}
         daily_roll = first_of_year[1] if not index and first_of_year[0] else None
         daily = period_comparison(snapshot, previous[0], positions, previous[1], rollover_positions=daily_roll,
-                                  account_value=account.get("net_pnl"))
+                                  account_value=account.get("net_pnl"), verified_steps=verified_steps)
         annual = period_comparison(snapshot, end_of_year[0] if first_of_year[0] else None, positions, end_of_year[1],
                                    rollover_positions=first_of_year[1] if first_of_year[0] else None,
                                    account_value=account.get("ytd_net_pnl"))
@@ -306,24 +373,11 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                 annual["notes"].append(f"开年首个交易日 {first_trading_day} 早于历史补查起点 {HISTORY_START}。")
             else:
                 annual["notes"].append(f"年内累计缺开年首个交易日估值日报 {first_trading_day}。")
-        interval = None
-        if use_interval:
-            if interval_baseline is not None:
-                daily_sum = total([daily_sum, decimal_value(account.get("net_pnl"))])
-            elif snapshot and snapshot["totals"]["otc_total"] is not None and account_ready:
-                interval_baseline, interval_positions = current
-                interval_account = account
-            if interval_baseline:
-                account_pnl, account_source = interval_account_pnl(interval_account, account, daily_sum)
-                interval = period_comparison(snapshot, interval_baseline, positions, interval_positions,
-                                             rollover_positions=None, account_value=account_pnl)
-                if account_pnl is None:
-                    interval["notes"].append("5524 区间净盈亏缺可比端点或完整逐日数据。")
-                interval.update(anchor_date=interval_baseline["date"], account_pnl_source=account_source)
         timeline.append({"date": day, "daily": daily["pnl"], "ytd": annual["pnl"],
                          "interval": interval["pnl"] if interval else None,
                          "daily_notes": daily["notes"], "ytd_notes": annual["notes"],
-                         "interval_notes": interval["notes"] if interval else []})
+                         "interval_notes": interval["notes"] if interval else [],
+                         "interval_otc_anchor_dates": interval["otc_anchor_dates"] if interval else {}})
         if snapshot and snapshot["totals"]["otc_hedge"] is not None and account_ready:
             comparison = {"date": day, "daily": daily, "ytd": annual, "interval": interval}
             common_otc = snapshot
@@ -344,7 +398,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                 "ytd_total_days": sum(row["ytd"]["business_total"] is not None for row in timeline),
                 "interval_total_days": sum(row["interval"] is not None and row["interval"]["business_total"] is not None
                                            for row in timeline), "history_start": HISTORY_START}
-    report = {"schema_version": 4, "requested_date": swap.get("requested_date"),
+    report = {"schema_version": 5, "requested_date": swap.get("requested_date"),
               "valuation_date": swap["date"], "source_date": swap.get("source_date"), "currency": "CNY",
               "source": None if not swap["date"] else {"path": swap["path"], "sheet": VALUATION_SHEET,
                                                         "date": swap["date"], "sha256": swap["sha256"]},
