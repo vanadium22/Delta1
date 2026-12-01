@@ -363,6 +363,7 @@ def run(args, root, outputs, now):
         from .index_enhancement import publish_index_enhancement
 
         publish_index_enhancement(REPO, outputs, swap, calendar_days=[BASE_DAY, *days],
+                                  cache_root=root / "index_enhancement_cache",
                                   local_only=args.no_download or not swap.get("source_date"))
     if not account_day and (automatic or company_run or getattr(args, "scheduled", False)
                             or getattr(args, "setup_daily", False)):

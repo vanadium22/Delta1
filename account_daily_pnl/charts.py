@@ -231,102 +231,130 @@ def write_strategy_chart(path, timeline, *, latest):
 
 def write_index_enhancement_chart(path, report):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QRectF
-    from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
-
-    from .index_enhancement import PNL_METRICS
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen
 
     app = QGuiApplication.instance() or QGuiApplication([])
     family = chart_font()
-    image = QImage(1520, 892, QImage.Format.Format_RGB32)
+    image = QImage(1540, 695, QImage.Format.Format_RGB32)
     image.fill(QColor("#EEF2F7"))
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     text = partial(_draw_text, painter, family)
-    muted, positive, negative = "#50637C", "#CB6155", "#4B997C"
-    otc = report["otc"]
-    amounts = otc["amounts"] if otc else {}
-    groups = (("customer", "指增空头"), ("otc_hedge", "场外对冲"))
-    labels = ("已实现资产", "已实现利率", "待实现资产", "待实现利率")
-    plotted = {key: [None if value is None else float(Decimal(value) / 10000)
-                     for value in amounts.get(key, (None,) * len(labels))] for key, _ in groups}
-    floor, ceiling, _, ticks, digits = _amount_ticks([value for series in plotted.values() for value in series])
-
-    def at(value):
-        return 241 + 575 * (value - floor) / (ceiling - floor)
+    muted, navy, positive, negative = "#50637C", "#254F90", "#CB6155", "#4B997C"
+    grid = "#E0E7EF"
+    left, right, top, bottom = 161, 934, 248, 573
+    timeline = report["timeline"]
+    days = [row["date"] for row in timeline]
+    values = {period: [row[period]["business_total"] for row in timeline] for period in ("daily", "ytd")}
+    spacing = (right - left) / max(1, len(days) - 1)
+    positions = [(left + right) / 2] if len(days) == 1 else [left + i * spacing for i in range(len(days))]
 
     def rect(x, y, width, height, color):
         painter.fillRect(QRectF(x, y, width, height), QColor(color))
 
+    def stroke(x1, y1, x2, y2, color, width=1):
+        painter.setPen(QPen(QColor(color), width))
+        painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
     def display(value):
         return "—" if value is None else f"{Decimal(value) / 10000:,.2f}"
 
+    def axis(amounts, cumulative):
+        floor, ceiling, step, ticks, digits = _amount_ticks(amounts)
+
+        def y_at(value):
+            return bottom - (bottom - top) * (value - floor) / (ceiling - floor)
+
+        for tick in ticks:
+            zero = abs(tick) < step / 100
+            y = y_at(tick)
+            if cumulative:
+                stroke(left, y, right, y, grid)
+            text(left - 13 if cumulative else right + 13, y + 6,
+                 f"{0 if zero else tick:,.{digits}f}", size=16,
+                 color=navy if cumulative else muted, align="right" if cumulative else "left")
+        return y_at
+
     try:
-        text(48, 67, "指数增强收益", size=39, bold=True)
-        day = report["valuation_date"] or "待补"
-        requested = report["requested_date"] or day
-        source_day = report["source_date"] or "未确认"
-        text(48, 105, f"场外估值日  {day}     计划检查至  {requested}     共享源确认日  {source_day}", size=19, color=muted)
-        rect(46, 130, 940, 690, "#FFFFFF")
-        rect(1006, 130, 468, 300, "#FFFFFF")
-        rect(1006, 450, 468, 370, "#FFFFFF")
-        text(76, 177, "场外收益余额（万元）", size=26, bold=True)
-        for y, (group, caption) in zip((225, 510), groups):
-            values = amounts.get(group, (None,) * len(labels))
-            rect(76, y + 12, 880, 1, "#E0E7EF")
-            count = otc["rows"][group] if otc else "—"
-            text(76, y, f"{caption} · {count} 条", size=21, bold=True)
-            for tick in ticks:
-                x = at(tick)
-                rect(x, y + 23, 1, 184, "#899BB0" if abs(tick) < 1e-9 else "#E0E7EF")
-                text(x, y + 229, f"{tick:,.{digits}f}", size=15, color=muted, align="center")
-            zero = at(0)
-            for i, (name, raw, value) in enumerate(zip(labels, values, plotted[group])):
-                row_y = y + 53 + i * 45
-                text(76, row_y, name, size=19)
-                if value:
-                    end = at(value)
-                    rect(min(zero, end), row_y - 17, max(1, abs(end - zero)), 19,
-                         positive if value > 0 else negative)
-                text(954, row_y, display(raw), size=19, bold=True, align="right")
+        text(44, 68, "指数增强收益", size=39, bold=True)
+        first = days[0] if days else "—"
+        last = days[-1] if days else "—"
+        visible_day = report["valuation_date"] or "待补"
+        account_day = report["account"]["through"]
+        text(46, 106, f"{first} 至 {last}  ·  互换日报 {visible_day}  ·  5524 截至 {account_day}", size=19, color=muted)
+        rect(44, 129, 1004, 499, "#FFFFFF")
+        rect(1068, 129, 428, 499, "#FFFFFF")
+        text(72, 174, "总收益", size=27, bold=True)
+        stroke(546, 167, 573, 167, navy, 3)
+        text(582, 174, "年内累计", size=17, color=muted)
+        for x, color, heading in ((694, positive, "当日盈利"), (810, negative, "当日亏损")):
+            rect(x, 158, 21, 14, color)
+            text(x + 29, 174, heading, size=17, color=muted)
+        text(73, 215, "年内累计（万元）", size=17, color=navy)
+        text(1018, 215, "每日盈亏（万元）", size=17, color=muted, align="right")
 
-        totals = otc["totals"] if otc else {}
-        text(1030, 177, "场外余额汇总", size=25, bold=True)
-        text(1449, 177, "万元", size=17, color=muted, align="right")
-        for y, (group, caption) in zip((219, 259, 299), (*groups, ("otc_total", "场外合计"))):
-            rect(1030, y + 14, 420, 1, "#E0E7EF")
-            text(1030, y, caption, size=21, bold=group == "otc_total")
-            text(1449, y, display(totals.get(group)), size=23, bold=True, align="right")
-        if otc:
-            text(1030, 341, f"指增空头含量化交易台 {otc['internal_customer_rows']} 条", size=18, color=muted)
-            text(1030, 372, f"场外对冲含名单外标的 {otc['hedge_outside_indexes']} 条", size=18, color=muted)
-            if otc["issues"]:
-                text(1030, 403, "部分收益缺项，明细见本机 JSON。", size=18, color=muted)
+        coverage = report["coverage"]
+        if coverage["daily_total_days"] or coverage["ytd_total_days"]:
+            tick_count = min(6, len(days))
+            indices = [0] if tick_count == 1 else [round(i * (len(days) - 1) / (tick_count - 1)) for i in range(tick_count)]
+            for i in indices:
+                x = positions[i]
+                stroke(x, top, x, bottom, "#ECF1F6")
+                text(x, bottom + 31, days[i][5:], size=16, color=muted, align="center")
+            daily, cumulative = ([None if value is None else float(Decimal(value) / 10000) for value in values[period]]
+                                 for period in ("daily", "ytd"))
+            if coverage["ytd_total_days"]:
+                y_cumulative = axis(cumulative, True)
+            if coverage["daily_total_days"]:
+                y_daily = axis(daily, False)
+                zero = y_daily(0)
+                stroke(left, zero, right, zero, "#899BB0")
+                width = min(16, max(2, spacing * .65))
+                for x, value in zip(positions, daily):
+                    if value is not None:
+                        y = y_daily(value)
+                        rect(x - width / 2, min(y, zero), width, max(1.5, abs(y - zero)),
+                             positive if value > 0 else negative if value < 0 else "#899BB0")
+            if coverage["ytd_total_days"]:
+                previous = None
+                for x, value in zip(positions, cumulative):
+                    if value is None:
+                        previous = None
+                        continue
+                    y = y_cumulative(value)
+                    if previous:
+                        stroke(*previous, x, y, navy, 3)
+                    painter.setPen(QColor(navy))
+                    painter.setBrush(QColor(navy))
+                    painter.drawEllipse(QPointF(x, y), 2.6, 2.6)
+                    previous = (x, y)
         else:
-            text(1030, 341, "估值待补，检查结果见日更日志。", size=18, color=muted)
+            text(546, 413, "暂无可合并的总收益", size=23, color=muted, align="center")
 
-        account = report["account"]
-        same_day = account["same_day"]
         comparison = report["comparison"]
-        text(1030, 492, "共同日收益分拆", size=25, bold=True)
-        text(1449, 492, "万元", size=17, color=muted, align="right")
-        common = same_day["date"] if same_day else "待补"
-        text(1030, 527, f"共同交易日  {common}  ·  5524 截止日  {account['through']}", size=17, color=muted)
-        periods = (("daily", "当日", 1310), ("ytd", "年内累计", 1449))
+        text(1092, 174, "收益分拆", size=25, bold=True)
+        common = comparison["date"] if comparison else "共同交易日待补"
+        text(1092, 218, f"{common}  ·  万元", size=18, color=muted)
+        periods = (("daily", "当日", 1344), ("ytd", "年内累计", 1472))
         for _, heading, x in periods:
-            text(x, 567, heading, size=17, color=muted, align="right")
-        for i, (metric, caption) in enumerate(PNL_METRICS.items()):
-            y = 603 + i * 39
-            emphasized = metric in {"all_hedges", "business_total"}
-            if emphasized:
-                rect(1026, y - 25, 428, 35, "#EEF3FA")
-            text(1030, y, caption, size=19, bold=emphasized)
+            text(x, 267, heading, size=18, color=muted, align="right")
+        metrics = (("customer", "指增空头"), ("otc_hedge", "量化组场外对冲"), ("on_exchange_hedge", "场内5524对冲"))
+        for i, (metric, caption) in enumerate(metrics):
+            y = 325 + i * 74
+            stroke(1092, y - 31, 1472, y - 31, grid)
+            text(1092, y, caption, size=20, bold=True)
             for period, _, x in periods:
                 value = comparison[period]["pnl"][metric] if comparison else None
-                text(x, y, display(value), size=20, bold=emphasized, align="right")
-        basis = (same_day["pnl_source"] or "待核") if same_day else account["last_available_date"] or "待补"
-        text(1030, 798, ("5524 单日来源  " if same_day else "5524 最近单日有值日  ") + basis, size=16, color=muted)
-        text(48, 862, "收益互换日报 · 存续合约估值  /  所有对冲＝场外期间盈亏＋5524 场内净盈亏  /  「—」表示缺项",
+                text(x, y, display(value), size=20, bold=True, align="right")
+        anchor = coverage["year_anchor"]
+        if anchor in coverage["missing_reports"]:
+            text(1092, 565, f"年末基准待补  {anchor}", size=16, color=muted)
+        elif coverage["first_trading_date"] in coverage["missing_reports"]:
+            text(1092, 565, f"开年估值待补  {coverage['first_trading_date']}", size=16, color=muted)
+        elif comparison and comparison["ytd"]["pnl"]["on_exchange_hedge"] is None:
+            text(1092, 565, "5524 年内净盈亏待补", size=16, color=muted)
+        text(46, 667, f"历史互换日报待补 {len(coverage['missing_reports'])} 日  ·  缺项标为「—」，收益曲线按缺项断开",
              size=17, color=muted)
     finally:
         painter.end()

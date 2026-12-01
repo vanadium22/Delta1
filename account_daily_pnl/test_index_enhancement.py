@@ -65,16 +65,17 @@ class IndexEnhancementTests(unittest.TestCase):
         for day in (common["date"], incomplete["date"], latest["date"]):
             for account in ("2602", "5526", "5524", "total"):
                 net = None if day == latest["date"] else "0.00"
-                rows.append({"trading_date": day, "account_id": account, "net_pnl": net, "ytd_net_pnl": "-3.00",
+                rows.append({"trading_date": day, "account_id": account, "net_pnl": net,
+                             "ytd_net_pnl": "-3.00" if net is not None else None,
                              "status": "缺少价格" if net is None else "", "pnl_source": "成交估值" if net else None})
-        atomic_json(self.root / SERIES_FILENAME, {"schema_version": 1, "baseline_date": BASE_DAY,
-                                                 "currency": "CNY", "through": latest["date"], "rows": rows})
-        with patch("account_daily_pnl.index_enhancement.check_swap",
-                   side_effect=[incomplete, common, previous, year_end, first]) as checked:
-            days = ["2025-12-31", "2026-01-05", "2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24"]
-            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days)
-        self.assertEqual(checked.call_args_list[0].kwargs["eligible_days"], {"2026-11-20", "2026-11-23"})
-        self.assertEqual(checked.call_args_list[1].kwargs["eligible_days"], {"2026-11-20"})
+        series = {"schema_version": 1, "baseline_date": BASE_DAY, "currency": "CNY", "through": latest["date"], "rows": rows}
+        atomic_json(self.root / SERIES_FILENAME, series)
+        paths = {source["date"]: Path(source["path"]) for source in (incomplete, common, previous, year_end, first, latest)}
+        days = sorted(paths)
+        cache = self.root / "cache"
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])) as checked:
+            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days, cache_root=cache)
+        self.assertEqual(checked.call_args.args[1][:2], ["2025-12-31", "2026-01-05"])
         self.assertEqual(report["otc"]["date"], "2026-11-24")
         self.assertEqual(report["common_otc"]["date"], "2026-11-20")
         self.assertEqual(report["account"]["same_day"]["net_pnl"], "0.00")
@@ -86,7 +87,20 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(annual["pnl"]["otc_hedge"], "20.00")
         self.assertEqual(annual["pnl"]["on_exchange_hedge"], "-3.00")
         self.assertEqual(annual["pnl"]["all_hedges"], "17.00")
+        self.assertEqual([entry["daily"]["business_total"] for entry in report["timeline"]],
+                         [None, None, "10.00", None, None])
+        self.assertEqual(report["history_sources"]["2026-11-19"]["sha256"], previous["sha256"])
         self.assertEqual((self.root / CHART_NAME).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+        rows[-2]["ytd_net_pnl"] = "-2.00"
+        atomic_json(self.root / SERIES_FILENAME, series)
+        with (patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])),
+              patch("account_daily_pnl.index_enhancement.read_snapshot") as parse):
+            new = publish_index_enhancement(self.root, self.root, latest, calendar_days=days, cache_root=cache)
+        parse.assert_not_called()
+        self.assertEqual(new["comparison"]["date"], "2026-11-24")
+        self.assertIsNone(new["comparison"]["daily"]["pnl"]["business_total"])
+        self.assertEqual(new["comparison"]["ytd"]["pnl"]["business_total"], "18.00")
 
     def test_all_hedges_requires_valid_period_and_handles_year_end_exit(self):
         old = row("R", "000852.SH", "多头", "收取", desk="量化交易台1", values=(90, -5, 0, 0), quantity=0)

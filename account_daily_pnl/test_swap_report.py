@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from .swap_report import VALUATION_COLUMNS, VALUATION_SHEET, check_swap, sync_swap
+from .swap_report import VALUATION_COLUMNS, VALUATION_SHEET, check_swap, check_swap_history, sync_swap
 from script_making.storage import filename
 from shared_data.io import sha256
 
@@ -32,6 +32,29 @@ def make_swap(root, day, value=None, *, rows=None, columns=VALUATION_COLUMNS):
 
 
 class SwapReportTests(unittest.TestCase):
+    def test_history_checks_only_missing_and_prior_bad_dates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            existing = make_swap(base, "2026-11-18")
+            retry = make_swap(base, "2026-11-19")
+            days = ["2026-11-18", "2026-11-19", "2026-11-20"]
+            with patch("account_daily_pnl.swap_report.Settings") as settings, \
+                    patch("account_daily_pnl.swap_report.subprocess.run") as worker:
+                settings.return_value.data_path.return_value = base
+                worker.return_value.returncode = 0
+                worker.return_value.stdout = json.dumps({"ok": True, "warnings": []})
+                def complete(*_args, **_kwargs):
+                    make_swap(base, "2026-11-20")
+                    return worker.return_value
+                worker.side_effect = complete
+                discovered, _ = check_swap_history(base, days, retry_days={"2026-11-19"})
+                self.assertEqual(json.loads(worker.call_args.kwargs["input"]), ["2026-11-19", "2026-11-20"])
+                self.assertEqual(discovered["2026-11-18"], existing)
+                self.assertEqual(discovered["2026-11-19"], retry)
+                self.assertEqual(set(discovered), set(days))
+                check_swap_history(base, days)
+                worker.assert_called_once()
+
     def test_sync_latest_fallback_and_date_validation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

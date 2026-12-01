@@ -74,6 +74,13 @@ def report_files(base, target, eligible_days=None):
             yield day, path
 
 
+def save_swap(archive, day, path):
+    def check_staged(staged, _kind):
+        validate_swap(staged, day)
+
+    return save_files(archive, {"swap": path}, day, "共享目录下载", replace_existing=True, validator=check_staged)
+
+
 def sync_swap(settings, target, *, eligible_days=None):
     source = settings.get().get("source_root")
     if not source:
@@ -81,18 +88,59 @@ def sync_swap(settings, target, *, eligible_days=None):
     archive = settings.data_path()
     notes = []
     for day, path in report_files(Path(source), target, eligible_days):
-        def check_staged(staged, _kind):
-            validate_swap(staged, day)
-
         try:
-            result = save_files(archive, {"swap": path}, day, "共享目录下载", replace_existing=True,
-                                validator=check_staged)
+            result = save_swap(archive, day, path)
         except (OSError, ValueError) as exc:
             notes.append(f"{day} 来源日报不可读：{exc}")
             continue
         result["warnings"] = notes
         return result
     raise ReportError(f"共享目录截至 {target} 尚无可读收益互换日报。{'；'.join(notes[:3])}")
+
+
+def sync_swap_history(settings, days):
+    source = settings.get().get("source_root")
+    if not source:
+        raise ReportError("日报共享来源尚未配置。")
+    archive = settings.data_path()
+    candidates = dict(report_files(Path(source), max(days), set(days)))
+    notes = []
+    for day in days:
+        path = candidates.get(day)
+        if path is None:
+            continue
+        try:
+            save_swap(archive, day, path)
+        except (OSError, ValueError) as exc:
+            notes.append(f"{day} 历史日报同步待补：{exc}")
+    return notes
+
+
+def check_swap_history(repo, days, *, local_only=False, retry_days=()):
+    if not days:
+        return {}, []
+    repo = Path(repo)
+    notes = []
+    base = Settings(repo / "script_making").data_path()
+    paths = dict(report_files(base, max(days), set(days))) if base.is_dir() else {}
+    pending = [day for day in days if day not in paths or day in retry_days]
+    if pending and not local_only:
+        print(f"指数增强历史：检查 {len(pending)} 个待补或待复核的交易日。", flush=True)
+        command = [sys.executable, "-X", "utf8", "-m", "account_daily_pnl.swap_report", "--sync-history"]
+        try:
+            result = subprocess.run(command, cwd=repo, input=json.dumps(pending), capture_output=True, text=True,
+                                    encoding="utf-8", timeout=1200,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            response = json.loads(result.stdout)
+            if result.returncode or not response.get("ok"):
+                notes.append("历史日报共享检查未完成：" + str(response.get("error", "同步失败")))
+            else:
+                notes.extend(response["warnings"])
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            notes.append("历史日报共享同步失败或超时，本次使用已完成的本地归档。")
+        if base.is_dir():
+            paths.update(report_files(base, max(pending), set(pending)))
+    return paths, notes
 
 
 def check_swap(repo, target, *, local_only=False, eligible_days=None):
@@ -143,9 +191,15 @@ def main(argv=None):
     parser.add_argument("--date", help="截止交易日，默认前一交易日")
     parser.add_argument("--local-only", action="store_true", help="仅检查已有归档")
     parser.add_argument("--sync-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--sync-history", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--eligible-days", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
+        if args.sync_history:
+            days = list(dict.fromkeys(date.fromisoformat(day).isoformat() for day in json.load(sys.stdin)))
+            notes = sync_swap_history(Settings(REPO / "script_making"), days) if days else []
+            print(json.dumps({"ok": True, "warnings": notes}, ensure_ascii=False))
+            return 0
         if args.date:
             target = date.fromisoformat(args.date).isoformat()
         else:
@@ -160,7 +214,7 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["date"] else 2
     except (OSError, ValueError) as exc:
-        if args.sync_only:
+        if args.sync_only or args.sync_history:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             return 1
         print(f"收益互换日报检查失败：{exc}", file=sys.stderr)

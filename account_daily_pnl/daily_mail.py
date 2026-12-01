@@ -62,6 +62,7 @@ def create_manifest(outputs):
                            "source": (index_report.get("source") or {}).get("sha256"),
                            "common_source": (index_report.get("common_otc") or {}).get("sha256"),
                            "index_comparison": index_report.get("comparison"),
+                           "index_history": {day: value["sha256"] for day, value in index_report.get("history_sources", {}).items()},
                            "images": [digests[path] for path, _, cid in parts if cid]},
                           ensure_ascii=False, sort_keys=True, default=serialize).encode("utf-8")
     key = hashlib.sha256(identity).hexdigest()

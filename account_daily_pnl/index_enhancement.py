@@ -1,6 +1,7 @@
 """Read OTC index-enhancement balances and match the 5524 account by trading day."""
 
 from decimal import Decimal, InvalidOperation
+import json
 from pathlib import Path
 import re
 from unicodedata import normalize
@@ -12,7 +13,8 @@ from shared_data.io import atomic_json, sha256
 from .ledger import ZERO, rounded, total
 from .series import SERIES_FILENAME, load_series
 from .strategy_pnl import WORKBOOK_ERRORS
-from .swap_report import EARNINGS_COLUMNS, POSITION_COLUMNS, VALUATION_SHEET, ReportError, check_swap, valuation_columns
+from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, VALUATION_SHEET, ReportError, check_swap_history,
+                          validate_swap, valuation_columns)
 
 
 CHART_NAME = "指数增强收益.png"
@@ -77,7 +79,7 @@ def read_snapshot(report):
             counterparty = label(row["交易对手名称"])
             quant_desk = bool(QUANT_DESK.fullmatch(counterparty))
             group = row_group(row, code, quant_desk)
-            amounts = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
+            amounts = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS) if group else ()
             currency = label(row["交易货币"]).upper()
             contract = label(row["合约编号"])
             if group and not (contract and code):
@@ -86,7 +88,7 @@ def read_snapshot(report):
                 continue
             key = (contract, code)
             # Compare amounts and attribution before ignoring a repeated contract/underlying.
-            position = tuple(decimal_value(row[field]) for field in POSITION_COLUMNS)
+            position = tuple(decimal_value(row[field]) for field in POSITION_COLUMNS) if group else ()
             record = (group, counterparty, currency, row["我方资产方向"], row["我方利率方向"], amounts, position)
             if key in records:
                 previous, previous_number = records[key]
@@ -169,7 +171,37 @@ def period_comparison(current, anchor, current_positions, anchor_positions, *, r
             "rollover_adjustments": {group: amount_text(adjustments[group]) for group in GROUPS}, "notes": notes}
 
 
-def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), local_only=False):
+def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
+    path = Path(path).resolve()
+    stat = path.stat()
+    identity = [str(path), stat.st_size, stat.st_mtime_ns]
+    cached_file = cache_root / f"{day}.json" if cache_root is not None else None
+    if cached_file and cached_file.is_file():
+        try:
+            saved = json.loads(cached_file.read_text(encoding="utf-8"))
+            snapshot = saved["snapshot"]
+            if (saved["version"] == 1 and saved["identity"] == identity and snapshot["date"] == day
+                    and (expected_sha is None or expected_sha == snapshot["sha256"])):
+                positions = {tuple(key): (None, False, ()) for key in saved["other_keys"]}
+                positions.update({(contract, code): (group, settled, tuple(map(decimal_value, values)))
+                                  for contract, code, group, settled, values in saved["positions"]})
+                return snapshot, positions
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+
+    digest = expected_sha or sha256(path)
+    if expected_sha is None:
+        validate_swap(path, day)
+    snapshot, positions = read_snapshot({"path": path, "date": day, "sha256": digest})
+    if cached_file:
+        selected = [[*key, group, settled, [str(value) if value is not None else None for value in values]]
+                    for key, (group, settled, values) in positions.items() if group]
+        atomic_json(cached_file, {"version": 1, "identity": identity, "snapshot": snapshot,
+                                  "positions": selected, "other_keys": [list(k) for k, v in positions.items() if not v[0]]})
+    return snapshot, positions
+
+
+def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_root=None, local_only=False):
     from .charts import write_index_enhancement_chart
 
     path = outputs / SERIES_FILENAME
@@ -181,90 +213,96 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), local_on
     through = series["through"]
     usable = {day: row for day, row in rows.items() if decimal_value(row["net_pnl"]) is not None}
     notes = list(swap["notes"])
-    snapshots = {}
-    positions = {}
+    cutoff = min(through, swap["date"]) if swap["date"] else through
+    year = cutoff[:4]
+    days = sorted(day for day in set(calendar_days) if day[:4] == year and day <= cutoff)
+    year_anchor = max((day for day in calendar_days if day[:4] < year), default=None)
+    needed = [day for day in (year_anchor, *days[:1], *reversed(days[1:])) if day]
+    try:
+        last_report = json.loads((outputs / REPORT_NAME).read_text(encoding="utf-8"))
+        retry_days = last_report.get("coverage", {}).get("unreadable_reports", [])
+    except (OSError, ValueError):
+        retry_days = []
+    try:
+        sources, source_notes = check_swap_history(repo, needed, local_only=local_only, retry_days=retry_days)
+        notes.extend(source_notes)
+    except (OSError, ValueError) as exc:
+        sources = {}
+        notes.append(f"历史日报归档读取待补：{exc}")
+    verified = {}
+    unreadable = set()
 
-    def read_checked(checked):
-        if not checked["date"]:
-            return None
+    def read_day(day):
+        if not day:
+            return None, {}
+        latest_day = day == swap["date"]
+        path = swap["path"] if latest_day else sources.get(day)
+        if path is None:
+            return None, {}
         try:
-            snapshot, evidence = read_snapshot(checked)
+            snapshot, positions = read_archived_snapshot(path, day, cache_root,
+                                                         expected_sha=swap["sha256"] if latest_day else None)
         except WORKBOOK_ERRORS as exc:
-            notes.append(f"{checked['date']} 指数增强估值检查失败：{exc}")
-            return None
-        notes.extend(f"{snapshot['date']} {note}" for note in snapshot["issues"][:3])
-        snapshots[snapshot["date"]] = snapshot
-        positions[snapshot["date"]] = evidence
-        return snapshot
+            unreadable.add(day)
+            notes.append(f"{day} 指数增强估值检查失败：{exc}")
+            return None, {}
+        verified[day] = {key: snapshot[key] for key in ("path", "date", "sheet", "sha256")}
+        notes.extend(f"{day} {issue}" for issue in snapshot["issues"][:3])
+        return snapshot, positions
 
-    latest = read_checked(swap)
-    common = None
-    if swap["date"]:
-        eligible_days = {day for day in usable if day <= swap["date"]}
-        while eligible_days:
-            if latest and max(eligible_days) == latest["date"]:
-                candidate = latest
-                eligible_days.remove(candidate["date"])
-            else:
-                checked = check_swap(repo, max(eligible_days), local_only=local_only, eligible_days=eligible_days)
-                if not checked["date"]:
-                    notes.extend(checked["notes"])
-                    break
-                eligible_days = {day for day in eligible_days if day < checked["date"]}
-                candidate = read_checked(checked)
-            if candidate and candidate["totals"]["otc_hedge"] is not None:
-                common = candidate["date"]
-                break
+    latest, latest_positions = read_day(swap["date"])
+    end_of_year = read_day(year_anchor)
+    first_of_year = read_day(days[0]) if days and days[0] != swap["date"] else (latest, latest_positions)
+    previous_day, previous = year_anchor, end_of_year
+    comparison = common_otc = None
+    timeline = []
+    for index, day in enumerate(days):
+        current = (latest, latest_positions) if day == swap["date"] else first_of_year if not index else read_day(day)
+        snapshot, positions = current
+        account = rows.get(day, {})
+        daily_roll = first_of_year[1] if not index and first_of_year[0] else None
+        daily = period_comparison(snapshot, previous[0], positions, previous[1], rollover_positions=daily_roll,
+                                  account_value=account.get("net_pnl"))
+        annual = period_comparison(snapshot, end_of_year[0] if first_of_year[0] else None, positions, end_of_year[1],
+                                   rollover_positions=first_of_year[1] if first_of_year[0] else None,
+                                   account_value=account.get("ytd_net_pnl"))
+        for label, section, anchor_day, anchor, rollover in (
+            ("当日", daily, previous_day, previous[0], first_of_year[0] if not index else None),
+            ("年内累计", annual, year_anchor, end_of_year[0], first_of_year[0]),
+        ):
+            section.update(anchor_date=anchor_day, anchor=anchor, rollover=rollover)
+            if anchor is None:
+                section["notes"].append(f"{label}缺场外基准日报 {anchor_day}。" if anchor_day else f"{label}场外基准日待核。")
+            if section["pnl"]["on_exchange_hedge"] is None:
+                section["notes"].append(f"{day} 5524 的{label}净盈亏缺项。")
+        if not first_of_year[0] and days:
+            annual["notes"].append(f"年内累计缺开年首个交易日估值日报 {days[0]}。")
+        timeline.append({"date": day, "daily": daily["pnl"], "ytd": annual["pnl"],
+                         "daily_notes": daily["notes"], "ytd_notes": annual["notes"]})
+        if snapshot and snapshot["totals"]["otc_hedge"] is not None and any(
+            decimal_value(account.get(key)) is not None for key in ("net_pnl", "ytd_net_pnl")
+        ):
+            comparison = {"date": day, "daily": daily, "ytd": annual}
+            common_otc = snapshot
+        previous_day, previous = day, current
 
     def account_values(day):
-        row = rows[day]
-        return {"date": day, **{field: row[field] for field in ("net_pnl", "ytd_net_pnl", "pnl_source", "status")}}
+        return {"date": day, **{field: rows[day][field] for field in ("net_pnl", "ytd_net_pnl", "pnl_source", "status")}}
 
-    def anchor_snapshot(day):
-        if day is None:
-            return None
-        if day not in snapshots:
-            try:
-                source = check_swap(repo, day, local_only=local_only, eligible_days={day})
-            except (OSError, ValueError) as exc:
-                notes.append(f"{day} 对账基准日报检查失败：{exc}")
-                snapshots[day] = None
-            else:
-                snapshots[day] = read_checked(source)
-                if snapshots[day] is None:
-                    notes.extend(source["notes"])
-        return snapshots[day]
-
-    comparison = None
-    if common:
-        day_order = [day for day in calendar_days if day <= common]
-        prior = max((day for day in day_order if day < common), default=None)
-        year_start = min((day for day in day_order if day[:4] == common[:4]), default=common)
-        year_anchor = max((day for day in day_order if day < year_start), default=None)
-        comparison = {"date": common}
-        for period, anchor_day, account_field in (("daily", prior, "net_pnl"), ("ytd", year_anchor, "ytd_net_pnl")):
-            anchor = anchor_snapshot(anchor_day)
-            crossing = anchor_day and anchor_day[:4] != common[:4]
-            new_year = anchor_snapshot(year_start) if anchor and crossing else None
-            usable_anchor = anchor if not crossing or new_year else None
-            section = period_comparison(snapshots[common], usable_anchor, positions[common],
-                                        positions.get(anchor_day, {}),
-                                        rollover_positions=positions.get(year_start) if crossing else None,
-                                        account_value=rows[common][account_field])
-            if usable_anchor is None:
-                missing = year_start if anchor and crossing else anchor_day
-                section["notes"].append(f"缺可用的场外基准日报 {missing or '或基准交易日'}。")
-            section.update(anchor_date=anchor_day, anchor=anchor, rollover=new_year)
-            comparison[period] = section
-            notes.extend(section["notes"])
-
-    report = {"schema_version": 2, "requested_date": swap.get("requested_date"),
+    common = comparison["date"] if comparison else None
+    if comparison:
+        notes.extend(comparison["daily"]["notes"] + comparison["ytd"]["notes"])
+    coverage = {"year": year, "year_anchor": year_anchor, "first_trading_date": days[0] if days else None,
+                "missing_reports": sorted(set(needed) - verified.keys()), "unreadable_reports": sorted(unreadable),
+                "daily_total_days": sum(row["daily"]["business_total"] is not None for row in timeline),
+                "ytd_total_days": sum(row["ytd"]["business_total"] is not None for row in timeline)}
+    report = {"schema_version": 3, "requested_date": swap.get("requested_date"),
               "valuation_date": swap["date"], "source_date": swap.get("source_date"), "currency": "CNY",
               "source": None if not swap["date"] else {"path": swap["path"], "sheet": VALUATION_SHEET,
                                                         "date": swap["date"], "sha256": swap["sha256"]},
               "earnings_columns": EARNINGS_COLUMNS, "deduplication_key": KEY_FIELDS,
-              "customer_indexes": CUSTOMER_INDEXES, "otc": latest, "common_otc": snapshots.get(common),
-              "comparison": comparison,
+              "customer_indexes": CUSTOMER_INDEXES, "otc": latest, "common_otc": common_otc,
+              "comparison": comparison, "timeline": timeline, "history_sources": verified, "coverage": coverage,
               "account": {"id": ACCOUNT_ID, "file": str(path.resolve()), "sha256": fingerprint, "through": through,
                           "latest": account_values(through), "last_available_date": max(usable, default=None),
                           "same_day": account_values(common) if common else None}, "notes": notes}
@@ -274,5 +312,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), local_on
     atomic_json(outputs / REPORT_NAME, report)
     for note in notes[len(swap["notes"]):][-3:]:
         print(f"指数增强数据检查：{note}", flush=True)
+    print(f"指数增强历史日报缺 {len(coverage['missing_reports'])} 日；"
+          f"总收益可画当日 {coverage['daily_total_days']} 日、年内累计 {coverage['ytd_total_days']} 日。", flush=True)
     print(f"指数增强收益图：{chart}，估值日 {swap['date'] or '待补'}，共同交易日 {common or '待补'}。", flush=True)
     return report
