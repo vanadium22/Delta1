@@ -13,9 +13,11 @@ from shared_data.io import atomic_json
 from shared_data.paths import DataPaths
 
 from .baseline import ACCOUNTS, BASE_DAY
+from .daily_cache import CACHE_FILENAME, CACHE_VERSION
+from .ledger import POSITIONS
 from .series import SERIES_FILENAME
 from .strategy_pnl import DESK, FIELDS, GROUPS, SETTLED_FIELDS, latest_report, source_reports, summarize
-from .strategy_reconciliation import BOOK_NAME, publish_strategy, reconcile
+from .strategy_reconciliation import BOOK_NAME, CHART_NAME, publish_strategy, reconcile
 
 
 def make_report(folder, day, rows):
@@ -185,7 +187,32 @@ class StrategyPnlTests(unittest.TestCase):
                         for day, (daily, annual, history) in zip(days, account_amounts)
                         for account in (*ACCOUNTS, "total")
                     ]})
-        self.assertEqual(publish_strategy(self.root, root, outputs, days, source_dir=source), days[-1])
+        def position(day, account, code, pnl):
+            fields = {"交易日": day, "账户": account, "标的": code, "单日盈亏": pnl}
+            return [fields.get(label) for label in POSITIONS]
+
+        detail = {
+            days[1]: [position(days[1], "5526", "IF2601.CFE", 12)],
+            days[2]: [position(days[2], "5526", "IF2601.CFE", -5),
+                      position(days[2], "5524", "IF2601.CFE", 100),
+                      position(days[2], "5526", "IF2603.CFE", 200)],
+        }
+        atomic_json(root / CACHE_FILENAME, {"version": CACHE_VERSION, "days": {
+            day: {"valuation": {"detail": detail.get(day, [])}} for day in days
+        }})
+        with patch("account_daily_pnl.charts.write_strategy_chart") as render:
+            self.assertEqual(publish_strategy(self.root, root, outputs, days, source_dir=source,
+                                              exclude_contract="IF2601.CFE"), days[-1])
+        official, scenario = render.call_args_list
+        self.assertEqual(official.args[0].name, CHART_NAME)
+        self.assertEqual(scenario.args[0].name, "策略台PnL试算_剔除5526_IF2601.CFE.png")
+        self.assertEqual(scenario.kwargs["excluded_contract"], "IF2601.CFE")
+        self.assertEqual(official.args[1][0]["daily_total"], 21)
+        self.assertEqual(scenario.args[1][0]["daily_total"], 26)
+        self.assertEqual(scenario.kwargs["latest"]["daily"], official.kwargs["latest"]["daily"])
+        self.assertEqual(scenario.kwargs["latest"]["annual"]["replacement"], 32)
+        self.assertEqual(scenario.kwargs["latest"]["annual"]["excel_total"],
+                         official.kwargs["latest"]["annual"]["excel_total"])
         with (outputs / BOOK_NAME).open("rb") as file:
             book = load_workbook(file, read_only=True, data_only=True)
             try:

@@ -1,6 +1,6 @@
 {
   "module": "account_daily_pnl",
-  "release_date": "2026-11-30",
+  "release_date": "2026-12-01",
   "release_stage": "company-acceptance",
   "performance_outputs": ["逐交易日统计.xlsx", "历史至今_账户收益.png", "目标年_账户收益.png"],
   "baseline": "2025-12-29",
@@ -18,7 +18,9 @@
   "strategy_contract_series": {"entry": "python -m account_daily_pnl.strategy_pnl", "file": "strategy_contract_pnl_YYYY-MM-DD.json", "schema_version": 2},
   "strategy_reconciliation_outputs": ["策略台PnL对账.xlsx", "策略台PnL对账.png"],
   "strategy_reconciliation_chart": "actual total daily bars and year-to-date line above the year-to-date 5526-minus-Excel futures difference",
+  "strategy_reconciliation_bar_colors": {"profit": "red", "loss": "green"},
   "strategy_reconciliation_chart_metrics": ["5526 账户收益", "Excel 股指期货", "差额（5526 − Excel 股指期货）", "实际总收益（替换后合计）", "Excel 原口径总收益"],
+  "strategy_contract_exclusion": {"option": "--strategy-exclude-contract", "account": "5526", "output": "策略台PnL试算_剔除5526_{contract}.png"},
   "strategy_reconciliation_history": ["历史累计", "ETF跨年核对"],
   "account_date_policy": "latest-valued-day-with-continuous-flows-on-automatic-runs",
   "strategy_report_date_policy": "latest-readable-with-same-day-5526-pnl-through-account-cutoff",
