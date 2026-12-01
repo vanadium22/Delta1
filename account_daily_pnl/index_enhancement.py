@@ -1,5 +1,6 @@
 """Read OTC index-enhancement balances and match the 5524 account by trading day."""
 
+from datetime import date
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from unicodedata import normalize
 
 from openpyxl import load_workbook
 
+from script_making.downloads import report_day
 from shared_data.io import atomic_json, sha256
 
 from .ledger import ZERO, rounded, total
@@ -27,6 +29,12 @@ GROUPS = ("customer", "otc_hedge")
 PNL_METRICS = {"customer": "指增空头", "otc_hedge": "场外对冲", "on_exchange_hedge": "5524 场内对冲",
                "all_hedges": "所有对冲", "business_total": "指数增强合计"}
 KEY_FIELDS = ("业务日", "合约编号", "标的物代码")
+REVISION_IDENTITY = ("交易确认书编号", "交易对手名称", "交易簿", "交易货币")
+REVISION_TERMS = (*POSITION_COLUMNS, "期初名义数量", "期初名义本金额", "标的乘数", "标的期初价格")
+REVISION_ZERO = (*EARNINGS_COLUMNS[:2], "当日平仓/结算数量", "当日平仓名义本金额")
+REVISION_COLUMNS = ("合约编号", "标的物代码", *REVISION_IDENTITY, *REVISION_TERMS, *REVISION_ZERO,
+                    "交易达成日", "起始日", "期末观察日", "我方资产方向", "我方利率方向", "标的估值价格",
+                    "当日利率收益", *EARNINGS_COLUMNS[2:])
 
 
 def decimal_value(value):
@@ -141,31 +149,193 @@ def read_snapshot(report):
     return snapshot, positions
 
 
+def read_revision_rows(snapshot, keys):
+    path = Path(snapshot["path"])
+    if sha256(path) != snapshot["sha256"]:
+        raise ReportError("方向更正核对期间日报发生变化。")
+    matches = {}
+    repeated = set()
+    book = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    try:
+        sheet = book[VALUATION_SHEET]
+        sheet.reset_dimensions()
+        rows = sheet.iter_rows(min_row=2, values_only=True)
+        header = tuple(label(value) for value in next(rows, ()))
+        if any(header.count(field) != 1 for field in REVISION_COLUMNS):
+            rows.close()
+            return {}
+        columns = {field: header.index(field) for field in REVISION_COLUMNS}
+        contract_col, code_col = (columns[field] for field in ("合约编号", "标的物代码"))
+        for number, row in enumerate(rows, 3):
+            if len(row) <= max(contract_col, code_col):
+                continue
+            key = label(row[contract_col]), label(row[code_col]).upper()
+            if key in keys:
+                if key in matches:
+                    repeated.add(key)
+                else:
+                    values = {field: row[i] if i < len(row) else None for field, i in columns.items()}
+                    matches[key] = (number, {field: report_day(value).isoformat() if isinstance(value, date) else value
+                                             for field, value in values.items()})
+    finally:
+        book.close()
+    if sha256(path) != snapshot["sha256"]:
+        raise ReportError("方向更正核对期间日报发生变化。")
+    return {key: value for key, value in matches.items() if key not in repeated}
+
+
+def revision_rows(snapshot, keys, cache_root):
+    cache = cache_root / "direction_evidence" / f"{snapshot['date']}.json" if cache_root else None
+    checked, matches = set(), {}
+    if cache and cache.is_file():
+        try:
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            if saved["version"] == 1 and saved["sha256"] == snapshot["sha256"]:
+                checked = {tuple(key) for key in saved["checked"]}
+                matches = {(contract, code): (number, row) for contract, code, number, row in saved["rows"]}
+        except (OSError, KeyError, TypeError, ValueError):
+            checked, matches = set(), {}
+    missing = keys - checked
+    if missing:
+        matches.update(read_revision_rows(snapshot, missing))
+        if cache:
+            try:
+                atomic_json(cache, {"version": 1, "sha256": snapshot["sha256"], "checked": sorted(checked | missing),
+                                    "rows": [[*key, *matches[key]] for key in sorted(matches)]})
+            except OSError:
+                pass
+    return {key: matches[key] for key in keys if key in matches}
+
+
+def swap_direction(row):
+    return label(row["我方资产方向"]), label(row["我方利率方向"])
+
+
+def comparable_revision_row(row, reference):
+    if label(row["交易货币"]).upper() != "CNY" or any(
+        not label(row[field]) or label(row[field]) != label(reference[field]) for field in REVISION_IDENTITY
+    ):
+        return False
+    start = report_day(reference["起始日"])
+    expiry = report_day(reference["期末观察日"])
+    if not start or not expiry or expiry <= start or report_day(row["起始日"]) != start:
+        return False
+    if report_day(row["交易达成日"]) != report_day(reference["交易达成日"]) or report_day(row["期末观察日"]) != expiry:
+        return False
+    if any(decimal_value(row[field]) != ZERO for field in REVISION_ZERO):
+        return False
+    terms = {field: decimal_value(row[field]) for field in REVISION_TERMS}
+    if any(value is None or value <= ZERO or value != decimal_value(reference[field]) for field, value in terms.items()):
+        return False
+    price = decimal_value(row["标的估值价格"])
+    asset, rate = (decimal_value(row[field]) for field in EARNINGS_COLUMNS[2:])
+    if price is None or price <= ZERO or asset is None or rate is None:
+        return False
+    sign = 1 if swap_direction(row)[0] == "多头" else -1
+    modeled_asset = (price - terms["标的期初价格"]) * terms["标的名义数量"] * terms["标的乘数"] * sign
+    return abs(asset - modeled_asset) <= Decimal("0.01")
+
+
+def direction_correction_start(day, earlier, later):
+    if {swap_direction(earlier), swap_direction(later)} != {("多头", "收取"), ("空头", "支付")}:
+        return None
+    if not comparable_revision_row(earlier, later) or not comparable_revision_row(later, later):
+        return None
+    start = report_day(later["起始日"])
+    if report_day(later["交易达成日"]) is None or start > date.fromisoformat(day):
+        return None
+    old_rate, new_rate = (decimal_value(row[EARNINGS_COLUMNS[3]]) for row in (earlier, later))
+    old_coupon, new_coupon = (decimal_value(row["当日利率收益"]) for row in (earlier, later))
+    if old_rate == ZERO or old_coupon is None or new_coupon is None:
+        return None
+    cent = Decimal("0.01")
+    if start.isoformat() == day and abs(old_rate - old_coupon) > cent:
+        return None
+    # The new balance must carry the previous balance with its sign reversed.
+    return start.isoformat() if abs(new_rate - (new_coupon - old_rate)) <= cent else None
+
+
+def direction_corrections(current, following, cache_root):
+    snapshot, positions = current
+    next_snapshot, next_positions = following
+    if snapshot is None or next_snapshot is None:
+        return {}
+    candidates = {key for key, (group, _, _) in positions.items()
+                  if key in next_positions and group != next_positions[key][0]}
+    if not candidates:
+        return {}
+    earlier = revision_rows(snapshot, candidates, cache_root)
+    later = revision_rows(next_snapshot, candidates, cache_root)
+    corrections = {}
+    for key in sorted(earlier.keys() & later.keys()):
+        _, old = earlier[key]
+        new_row, new = later[key]
+        start = direction_correction_start(snapshot["date"], old, new)
+        if start:
+            corrections[key] = (start, next_snapshot["date"], new_row, next_positions[key][0], new)
+    return corrections
+
+
+def revision_plan(sources, rules, notes, cache_root):
+    plan = {}
+    for key, (start, corrected, correction_row, group, reference) in rules.items():
+        pending = []
+        try:
+            for day, source in sorted(sources.items()):
+                if not start <= day < corrected:
+                    continue
+                evidence = revision_rows(source, {key}, cache_root).get(key)
+                if not evidence or not comparable_revision_row(evidence[1], reference):
+                    raise ReportError(f"{day} 的估值记录缺失或经济条款不一致。")
+                number, row = evidence
+                side = swap_direction(row)
+                if side == swap_direction(reference):
+                    continue
+                if {side, swap_direction(reference)} != {("多头", "收取"), ("空头", "支付")}:
+                    raise ReportError(f"{day} 的历史方向待核。")
+                amounts = tuple(-decimal_value(row[field]) for field in EARNINGS_COLUMNS)
+                audit = {"date": day, "correction_date": corrected, "contract": key[0], "instrument": key[1],
+                         "row": number, "correction_row": correction_row, "to_group": group,
+                         "source_direction": side, "corrected_direction": swap_direction(reference),
+                         "corrected_amounts": [str(value) for value in amounts]}
+                pending.append((day, ((group, False, amounts if group else ()), audit)))
+        except WORKBOOK_ERRORS as exc:
+            notes.append(f"合约 {key[0]} / {key[1]} 的历史方向更正待核：{exc}")
+        else:
+            # Apply a contract's restatement only after every available historical row is verified.
+            for day, entry in pending:
+                plan.setdefault(day, {})[key] = entry
+    return plan
+
+
 def otc_changes(current_positions, anchor_positions, *, rollover_positions=None):
     changes = {group: None for group in GROUPS}
     notes = {}
     adjustments = {group: ZERO for group in GROUPS}
-    blocked = set()
+    blocked = {group: [] for group in GROUPS}
     retired = dict.fromkeys(GROUPS, 0)
     for key, (group, settled, values) in anchor_positions.items():
         if key in current_positions:
             close_group = current_positions[key][0]
             if close_group != group:
-                blocked.update((group, close_group))
+                for changed_group in (group, close_group):
+                    if changed_group:
+                        blocked[changed_group].append(key)
         elif rollover_positions is not None and key not in rollover_positions and group and settled:
             realized = total(list(values[:2]))
             if realized is not None:
                 adjustments[group] += realized
                 retired[group] += 1
             else:
-                blocked.add(group)
+                blocked[group].append(key)
         elif group and not (settled and all(value == ZERO for value in values)):
-            blocked.add(group)
+            blocked[group].append(key)
     for group in GROUPS:
         start = total([total(list(values)) for leg, _, values in anchor_positions.values() if leg == group])
         end = total([total(list(values)) for leg, _, values in current_positions.values() if leg == group])
-        if group in blocked:
-            notes[group] = f"{PNL_METRICS[group]}有退出或改归属的合约待核。"
+        if blocked[group]:
+            sample = "、".join(f"{contract} / {code}" for contract, code in blocked[group][:3])
+            notes[group] = f"{PNL_METRICS[group]}有 {len(blocked[group])} 个退出或改归属的合约待核（{sample}）。"
         elif start is None or end is None:
             notes[group] = f"{PNL_METRICS[group]}在期间端点缺少收益字段。"
         else:
@@ -274,11 +444,12 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     notes = list(swap["notes"])
     cutoff = min(through, swap["date"]) if swap["date"] else through
     year = cutoff[:4]
-    history_days = {day for day in calendar_days if HISTORY_START <= day <= cutoff}
-    days = sorted(day for day in history_days if day[:4] == year)
+    history_days = {day for day in calendar_days if HISTORY_START <= day <= (swap["date"] or through)}
+    days = sorted(day for day in history_days if day[:4] == year and day <= cutoff)
+    later_swap_days = sorted(day for day in history_days if day > cutoff)
     first_trading_day = min((day for day in calendar_days if day[:4] == year and day <= cutoff), default=None)
     year_anchor = max((day for day in calendar_days if day[:4] < year), default=None)
-    needed = [day for day in (year_anchor, *days[:1], *reversed(days[1:])) if day in history_days]
+    needed = [day for day in (year_anchor, *days[:1], *reversed(days[1:] + later_swap_days)) if day in history_days]
     try:
         last_report = json.loads((outputs / REPORT_NAME).read_text(encoding="utf-8"))
         retry_days = last_report.get("coverage", {}).get("unreadable_reports", [])
@@ -294,21 +465,23 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     unreadable = set()
 
     def read_day(day):
-        if not day:
+        if not day or day in unreadable:
             return None, {}
         latest_day = day == swap["date"]
         path = swap["path"] if latest_day else sources.get(day)
         if path is None:
             return None, {}
+        expected = swap["sha256"] if latest_day else verified.get(day, {}).get("sha256")
         try:
-            snapshot, positions = read_archived_snapshot(path, day, cache_root,
-                                                         expected_sha=swap["sha256"] if latest_day else None)
+            snapshot, positions = read_archived_snapshot(path, day, cache_root, expected_sha=expected)
         except WORKBOOK_ERRORS as exc:
             unreadable.add(day)
+            verified.pop(day, None)
             notes.append(f"{day} 指数增强估值检查失败：{exc}")
             return None, {}
+        if day not in verified:
+            notes.extend(f"{day} {issue}" for issue in snapshot["issues"][:3])
         verified[day] = {key: snapshot[key] for key in ("path", "date", "sheet", "sha256")}
-        notes.extend(f"{day} {issue}" for issue in snapshot["issues"][:3])
         return snapshot, positions
 
     latest, latest_positions = read_day(swap["date"])
@@ -316,6 +489,28 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     first_of_year = None, {}
     if first_trading_day in history_days:
         first_of_year = (latest, latest_positions) if first_trading_day == swap["date"] else read_day(first_trading_day)
+
+    def timeline_day(day):
+        if day == swap["date"]:
+            return latest, latest_positions
+        if day == first_trading_day:
+            return first_of_year
+        return read_day(day)
+
+    rules = {}
+    previous_raw = end_of_year if days and days[0] == first_trading_day else (None, {})
+    for day in days + later_swap_days:
+        raw = timeline_day(day)
+        try:
+            rules.update(direction_corrections(previous_raw, raw, cache_root))
+        except WORKBOOK_ERRORS as exc:
+            notes.append(f"{day} 方向更正证据读取待核：{exc}")
+        previous_raw = raw
+    plan = revision_plan(verified, rules, notes, cache_root)
+    if year_anchor in plan:
+        snapshot, positions = end_of_year
+        end_of_year = snapshot, positions | {key: entry[0] for key, entry in plan[year_anchor].items()}
+
     use_interval = not (end_of_year[0] and end_of_year[0]["totals"]["otc_total"] is not None and first_of_year[0])
     interval_baseline = None
     interval_anchors = {}
@@ -325,14 +520,14 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     previous = end_of_year if previous_day == year_anchor else (None, {})
     comparison = common_otc = None
     timeline = []
+    direction_revisions = [entry[1] for entry in plan.get(year_anchor, {}).values()]
     for index, day in enumerate(days):
-        if day == swap["date"]:
-            current = latest, latest_positions
-        elif day == first_trading_day:
-            current = first_of_year
-        else:
-            current = read_day(day)
-        snapshot, positions = current
+        snapshot, positions = timeline_day(day)
+        revisions = plan.get(day, {}) if snapshot else {}
+        if revisions:
+            positions = positions | {key: entry[0] for key, entry in revisions.items()}
+            direction_revisions.extend(entry[1] for entry in revisions.values())
+        current = snapshot, positions
         account = rows.get(day, {})
         account_ready = any(decimal_value(account.get(key)) is not None for key in ("net_pnl", "ytd_net_pnl"))
         interval = None
@@ -356,6 +551,9 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         daily_roll = first_of_year[1] if not index and first_of_year[0] else None
         daily = period_comparison(snapshot, previous[0], positions, previous[1], rollover_positions=daily_roll,
                                   account_value=account.get("net_pnl"), verified_steps=verified_steps)
+        if revisions:
+            correction_days = "、".join(sorted({entry[1]["correction_date"] for entry in revisions.values()}))
+            daily["notes"].append(f"按 {correction_days} 日报回修 {len(revisions)} 条历史方向记录。")
         annual = period_comparison(snapshot, end_of_year[0] if first_of_year[0] else None, positions, end_of_year[1],
                                    rollover_positions=first_of_year[1] if first_of_year[0] else None,
                                    account_value=account.get("ytd_net_pnl"))
@@ -398,14 +596,15 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                 "ytd_total_days": sum(row["ytd"]["business_total"] is not None for row in timeline),
                 "interval_total_days": sum(row["interval"] is not None and row["interval"]["business_total"] is not None
                                            for row in timeline), "history_start": HISTORY_START}
-    report = {"schema_version": 5, "requested_date": swap.get("requested_date"),
+    report = {"schema_version": 6, "requested_date": swap.get("requested_date"),
               "valuation_date": swap["date"], "source_date": swap.get("source_date"), "currency": "CNY",
               "source": None if not swap["date"] else {"path": swap["path"], "sheet": VALUATION_SHEET,
                                                         "date": swap["date"], "sha256": swap["sha256"]},
               "earnings_columns": EARNINGS_COLUMNS, "deduplication_key": KEY_FIELDS,
               "customer_indexes": CUSTOMER_INDEXES, "otc": latest, "common_otc": common_otc,
               "comparison": comparison, "interval_baseline": interval_baseline,
-              "timeline": timeline, "history_sources": verified, "coverage": coverage,
+              "timeline": timeline, "history_sources": verified, "direction_revisions": direction_revisions,
+              "coverage": coverage,
               "account": {"id": ACCOUNT_ID, "file": str(path.resolve()), "sha256": fingerprint, "through": through,
                           "latest": account_values(through), "last_available_date": max(usable, default=None),
                           "same_day": account_values(common) if common else None}, "notes": notes}
@@ -413,6 +612,8 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     write_index_enhancement_chart(chart, report)
     report["chart_sha256"] = sha256(chart)
     atomic_json(outputs / REPORT_NAME, report)
+    if direction_revisions:
+        print(f"指数增强按最新有效方向回修 {len(direction_revisions)} 条历史估值记录，详见本机 JSON。", flush=True)
     for note in notes[len(swap["notes"]):][-3:]:
         print(f"指数增强数据检查：{note}", flush=True)
     print(f"指数增强历史日报缺 {len(coverage['missing_reports'])} 日；"

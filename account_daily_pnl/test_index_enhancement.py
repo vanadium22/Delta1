@@ -6,9 +6,9 @@ from unittest.mock import patch
 from shared_data.io import atomic_json, sha256
 
 from .baseline import BASE_DAY
-from .index_enhancement import CHART_NAME, period_comparison, publish_index_enhancement, read_snapshot
+from .index_enhancement import CHART_NAME, REVISION_COLUMNS, period_comparison, publish_index_enhancement, read_snapshot
 from .series import SERIES_FILENAME
-from .swap_report import EARNINGS_COLUMNS, ReportError
+from .swap_report import EARNINGS_COLUMNS, VALUATION_COLUMNS, ReportError
 from .test_swap_report import make_swap
 
 
@@ -25,8 +25,8 @@ class IndexEnhancementTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def report(self, day, rows):
-        path = make_swap(self.root, day, rows=rows)
+    def report(self, day, rows, *, columns=VALUATION_COLUMNS):
+        path = make_swap(self.root, day, rows=rows, columns=columns)
         return {"date": day, "requested_date": day, "source_date": day, "path": str(path),
                 "sha256": sha256(path), "notes": []}
 
@@ -190,3 +190,78 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(report["comparison"]["interval"]["pnl"]["customer"], "40.00")
         self.assertIsNone(report["comparison"]["interval"]["pnl"]["business_total"])
         self.assertIn("合约待核", report["comparison"]["interval"]["notes"][0])
+
+    def direction_history(self, *, changes=None, account_through=None):
+        days = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26"]
+        columns = tuple(dict.fromkeys((*VALUATION_COLUMNS, *REVISION_COLUMNS)))
+        base = row("BASE", "000905.SH", values=(0, 0, 100, 0))
+        sources = [self.report(days[0], [base], columns=columns)]
+        for day, side, rate, price, coupon, accrual in (
+            (days[1], "多头", "收取", 100.1, 10, 10),
+            (days[2], "多头", "收取", 101, 10, 20),
+            (days[3], "空头", "支付", 99, -10, -30),
+            (days[4], "空头", "支付", 98, -10, -40),
+        ):
+            asset = round((price - 100) * (10 if side == "多头" else -10), 2)
+            trade = row("RESTATED", "000852.SH", side, rate, values=(0, 0, asset, accrual))
+            trade.update({"交易确认书编号": "CONFIRM-1", "交易簿": "BOOK", "交易达成日": days[1], "起始日": days[1],
+                          "期末观察日": "2027-11-23", "期初名义数量": 10, "期初名义本金额": 1000, "标的乘数": 1,
+                          "标的期初价格": 100, "标的估值价格": price, "当日平仓/结算数量": 0,
+                          "当日平仓名义本金额": 0, "当日利率收益": coupon})
+            trade.update((changes or {}).get(day, {}))
+            sources.append(self.report(day, [base, trade], columns=columns))
+        through = account_through or days[-1]
+        rows = [{"trading_date": day, "account_id": account, "net_pnl": "5.00", "ytd_net_pnl": None,
+                 "pnl_source": "成交估值", "status": ""} for day in days if day <= through
+                for account in ("2602", "5526", "5524", "total")]
+        atomic_json(self.root / SERIES_FILENAME, {"schema_version": 1, "baseline_date": BASE_DAY,
+                                                 "currency": "CNY", "through": through, "rows": rows})
+        paths = {day: Path(source["path"]) for day, source in zip(days, sources)}
+        return days, sources, paths
+
+    def test_direction_correction_restates_each_historical_day_and_reuses_cached_evidence(self):
+        days, sources, paths = self.direction_history()
+        cache = self.root / "cache"
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache)
+            with patch("account_daily_pnl.index_enhancement.read_revision_rows") as read:
+                rerun = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache)
+            read.assert_not_called()
+        self.assertEqual([entry["daily"]["customer"] for entry in report["timeline"]],
+                         [None, "-11.00", "-19.00", "10.00", "0.00"])
+        self.assertEqual([entry["interval"]["business_total"] for entry in report["timeline"]],
+                         ["0.00", "-6.00", "-20.00", "-5.00", "0.00"])
+        self.assertEqual(rerun["direction_revisions"], report["direction_revisions"])
+        self.assertEqual(rerun["comparison"], report["comparison"])
+        self.assertEqual([(item["date"], item["correction_date"], item["row"], item["correction_row"])
+                          for item in report["direction_revisions"]], [(day, days[3], 4, 4) for day in days[1:3]])
+        self.assertEqual(report["history_sources"][days[1]]["sha256"], sha256(paths[days[1]]))
+
+    def test_multiple_direction_corrections_use_the_latest_confirmed_direction(self):
+        final = {"我方资产方向": "多头", "我方利率方向": "收取", "当日利率收益": 10,
+                 EARNINGS_COLUMNS[2]: -20, EARNINGS_COLUMNS[3]: 40}
+        days, sources, paths = self.direction_history(changes={"2026-11-26": final})
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days)
+        self.assertEqual([entry["daily"]["customer"] for entry in report["timeline"]],
+                         [None, "0.00", "0.00", "0.00", "0.00"])
+        self.assertEqual([(item["date"], item["correction_date"], item["to_group"])
+                          for item in report["direction_revisions"]], [(days[3], days[4], None)])
+
+    def test_newer_swap_can_restate_history_when_account_has_lagged(self):
+        days, sources, paths = self.direction_history(account_through="2026-11-24")
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days)
+        self.assertEqual(report["comparison"]["date"], days[2])
+        self.assertEqual(report["comparison"]["daily"]["pnl"]["customer"], "-19.00")
+        self.assertEqual(report["timeline"][-1]["date"], days[2])
+        self.assertEqual([item["correction_date"] for item in report["direction_revisions"]], [days[3], days[3]])
+
+    def test_direction_correction_stays_pending_when_economic_terms_changed_in_history(self):
+        days, sources, paths = self.direction_history(changes={"2026-11-23": {"当日平仓/结算数量": 1}})
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days)
+        self.assertEqual(report["direction_revisions"], [])
+        self.assertIsNone(report["timeline"][3]["daily"]["customer"])
+        self.assertIsNone(report["comparison"]["interval"]["pnl"]["customer"])
+        self.assertTrue(any("RESTATED / 000852.SH 的历史方向更正待核" in note for note in report["notes"]))

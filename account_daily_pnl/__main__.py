@@ -289,6 +289,7 @@ def run(args, root, outputs, now):
     if target not in days:
         raise ValueError(f"{target} 必须是基准日之后、运行日前已完成的交易日。")
     days = [day for day in days if day <= target]
+    report_calendar = [BASE_DAY, *days]
     automatic = not (args.date or args.only_day or args.prepare or args.make_seed)
     print(f"本次检查截至 {target}，自基准日共 {len(days)} 个交易日。", flush=True)
 
@@ -366,7 +367,7 @@ def run(args, root, outputs, now):
     if not (args.only_day or args.skip_strategy):
         from .index_enhancement import publish_index_enhancement
 
-        publish_index_enhancement(REPO, outputs, swap, calendar_days=[BASE_DAY, *days],
+        publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
                                   cache_root=root / "index_enhancement_cache",
                                   local_only=args.no_download or not swap.get("source_date"))
     if not account_day and (automatic or company_run or getattr(args, "scheduled", False)

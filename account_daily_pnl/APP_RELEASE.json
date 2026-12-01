@@ -25,7 +25,7 @@
   "strategy_report_date_policy": "latest-readable-with-same-day-5526-pnl-through-account-cutoff",
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",
   "swap_history_sync": {"status": "data/reports/swap/_index_enhancement_sync.json", "source_scan_seconds": 30, "file_seconds": 40, "run_seconds": 180},
-  "index_enhancement": {"account": "5524", "source_sheet": "存续合约估值", "outputs": ["指数增强收益.png", "index_enhancement_pnl.json"], "all_hedges": "same-period OTC hedge PnL + 5524 net PnL", "history_start": "2026-03-04", "history_policy": "cache verified daily snapshots and fetch only new, missing or invalid dates", "cumulative_fallback": "chain comparable OTC closes from the first verified joint close", "fixed_history": "pending-source-workbook"},
+  "index_enhancement": {"account": "5524", "source_sheet": "存续合约估值", "outputs": ["指数增强收益.png", "index_enhancement_pnl.json"], "schema_version": 6, "all_hedges": "same-period OTC hedge PnL + 5524 net PnL", "history_start": "2026-03-04", "history_policy": "cache verified daily snapshots and fetch only new, missing or invalid dates", "direction_corrections": "restate verified contract history using the latest confirmed direction and record source rows", "cumulative_fallback": "chain comparable OTC closes from the first verified joint close", "fixed_history": "pending-source-workbook"},
   "daily_checkpoint": {"file": "daily_cache.json", "schema_version": 1},
   "wind_log_detail_option": "--wind-log-detail",
   "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 策略台收益.png + 指数增强收益.png", "subject": "业务收益分拆 汇总-YYYY-MM-DD"},
