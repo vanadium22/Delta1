@@ -108,7 +108,7 @@ class StrategyPnlTests(unittest.TestCase):
         file = make_report(archive / "2026-11-18", "2026-11-18", [])
         as_of = date(2026, 11, 20)
         with patch.dict(os.environ, {"SCRIPT_MAKING_DATA": str(paths.reports)}), \
-                patch("account_daily_pnl.strategy_pnl.sync_download", side_effect=ReportError("公盘不可访问")):
+                patch("account_daily_pnl.strategy_pnl.check_strategy_download", side_effect=ReportError("公盘不可访问")):
             path, _, report = latest_report(paths, as_of)
         self.assertEqual(path, file)
         self.assertEqual(report["report_date"], "2026-11-18")

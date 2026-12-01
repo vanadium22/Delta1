@@ -190,6 +190,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
             pass
 
     digest = expected_sha or sha256(path)
+    print(f"指数增强历史估值：解析 {day} 的本地日报。", flush=True)
     if expected_sha is None:
         validate_swap(path, day)
     snapshot, positions = read_snapshot({"path": path, "date": day, "sha256": digest})

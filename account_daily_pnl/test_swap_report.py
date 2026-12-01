@@ -3,22 +3,23 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from .swap_report import VALUATION_COLUMNS, VALUATION_SHEET, check_swap, check_swap_history, sync_swap
+from .swap_report import HISTORY_STATUS, VALUATION_COLUMNS, VALUATION_SHEET, check_swap, check_swap_history, sync_swap
 from script_making.storage import filename
 from shared_data.io import sha256
 
 
-def make_swap(root, day, value=None, *, rows=None, columns=VALUATION_COLUMNS):
+def make_swap(root, day, value=None, *, rows=None, columns=VALUATION_COLUMNS, legacy=False):
     folder = root / day
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / filename("swap", day)
     book = Workbook()
-    book.active.title = "收益总览"
-    book.active["K5"] = value if value is not None else datetime.fromisoformat(day)
+    book.active.title = "总表" if legacy else "收益总览"
+    book.active["J5" if legacy else "K5"] = value if value is not None else datetime.fromisoformat(day)
     sheet = book.create_sheet(VALUATION_SHEET)
     sheet.append(("估值",))
     sheet.append(columns)
@@ -41,19 +42,104 @@ class SwapReportTests(unittest.TestCase):
             with patch("account_daily_pnl.swap_report.Settings") as settings, \
                     patch("account_daily_pnl.swap_report.subprocess.run") as worker:
                 settings.return_value.data_path.return_value = base
-                worker.return_value.returncode = 0
-                worker.return_value.stdout = json.dumps({"ok": True, "warnings": []})
-                def complete(*_args, **_kwargs):
-                    make_swap(base, "2026-11-20")
-                    return worker.return_value
+                def complete(command, **kwargs):
+                    if "--history-scan" in command:
+                        pending = json.loads(kwargs["input"])
+                        self.assertEqual(pending, ["2026-11-19", "2026-11-20"])
+                        payload = {"candidates": {day: [f"share/{day}.xlsx"] for day in pending}, "warnings": []}
+                    else:
+                        make_swap(base, command[-1])
+                        payload = {}
+                    return CompletedProcess(command, 0, json.dumps({"ok": True, **payload}))
                 worker.side_effect = complete
                 discovered, _ = check_swap_history(base, days, retry_days={"2026-11-19"})
-                self.assertEqual(json.loads(worker.call_args.kwargs["input"]), ["2026-11-19", "2026-11-20"])
                 self.assertEqual(discovered["2026-11-18"], existing)
                 self.assertEqual(discovered["2026-11-19"], retry)
                 self.assertEqual(set(discovered), set(days))
                 check_swap_history(base, days)
-                worker.assert_called_once()
+                self.assertEqual(worker.call_count, 3)
+
+    def test_history_continues_past_slow_day_and_distinguishes_unlisted_dates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            days = ["2026-02-24", "2026-03-03", "2026-03-04"]
+            slow, unlisted, good = days
+            candidates = {day: [f"share/{day}.xlsx"] for day in (slow, good)}
+
+            def run_worker(_repo, args, _payload, timeout):
+                if args == ["--history-scan"]:
+                    return {"candidates": candidates, "warnings": []}
+                if args[-1] == slow:
+                    raise TimeoutExpired(args, timeout)
+                make_swap(base, good)
+                return {}
+
+            with patch("account_daily_pnl.swap_report.Settings") as settings, \
+                    patch("account_daily_pnl.swap_report.history_worker", side_effect=run_worker) as worker:
+                settings.return_value.data_path.return_value = base
+                paths, notes = check_swap_history(base, days)
+                self.assertEqual(set(paths), {good})
+                self.assertIn("单日文件读取超时", notes[0])
+                self.assertEqual(worker.call_args.args[1][-1], good)
+                status = json.loads((base / HISTORY_STATUS).read_text(encoding="utf-8"))
+                self.assertEqual(status["timed_out"], [slow])
+                self.assertEqual(status["source_unlisted"], [unlisted])
+
+    def test_latest_and_history_discover_legacy_dated_partitions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "share"
+            legacy = make_swap(source / "2026" / "02", "2026-02-24", "2026年2月24日", legacy=True)
+            newest = make_swap(source, "2026-03-04")
+            book = make_swap(source, "2026-03-03")
+            flat = source / book.name
+            book.replace(flat)
+
+            class FakeSettings:
+                def get(self):
+                    return {"source_root": str(source)}
+                def data_path(self):
+                    return root / "archive"
+
+            for path, day in ((legacy, "2026-02-24"), (flat, "2026-03-03"), (newest, "2026-03-04")):
+                result = sync_swap(FakeSettings(), "2026-03-04", eligible_days={day})
+                self.assertEqual(result["date"], day)
+                self.assertEqual(result["files"]["swap"]["sha256"], sha256(path))
+
+            original_iterdir = Path.iterdir
+
+            def inaccessible(path):
+                if path == source / "2026-03-04":
+                    raise PermissionError("dated share folder is inaccessible")
+                return original_iterdir(path)
+
+            with patch.object(Path, "iterdir", inaccessible):
+                result = sync_swap(FakeSettings(), "2026-03-04")
+            self.assertEqual(result["date"], "2026-03-03")
+            self.assertIn("2026-03-04 无法列出", result["warnings"][0])
+
+    def test_history_budget_preserves_partial_archive_for_resume(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            days = ["2026-02-24", "2026-03-04"]
+
+            def mock_worker(_repo, args, _payload, timeout):
+                if args == ["--history-scan"]:
+                    return {"candidates": {day: [f"{day}.xlsx"] for day in days}, "warnings": []}
+                self.assertEqual(timeout, 5)
+                make_swap(base, args[-1])
+                return {}
+
+            with (patch("account_daily_pnl.swap_report.Settings") as settings,
+                  patch("account_daily_pnl.swap_report.history_worker", side_effect=mock_worker) as worker,
+                  patch("account_daily_pnl.swap_report.monotonic", side_effect=[0, 175, 181])):
+                settings.return_value.data_path.return_value = base
+                paths, notes = check_swap_history(base, days)
+            self.assertEqual(set(paths), {days[0]})
+            self.assertEqual(worker.call_count, 2)
+            self.assertIn("留待续跑", notes[-1])
+            state = json.loads((base / HISTORY_STATUS).read_text(encoding="utf-8"))
+            self.assertEqual(state["remaining"], [days[1]])
 
     def test_sync_latest_fallback_and_date_validation(self):
         with tempfile.TemporaryDirectory() as temporary:

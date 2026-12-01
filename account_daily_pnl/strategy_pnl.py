@@ -5,8 +5,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import unicodedata
 from zipfile import BadZipFile
@@ -15,7 +17,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 from dashboard.marketdata.trading_calendar import trading_days
-from script_making.downloads import archive_path, discover, file_date, local_files, sync_download, validate_report
+from script_making.downloads import archive_path, discover, file_date, local_files, validate_report
 from script_making.storage import ReportError, Settings, today
 from shared_data.io import atomic_json, sha256
 from shared_data.paths import DataPaths
@@ -185,6 +187,21 @@ def summarize(path, *, include_rollover=False):
     return summary
 
 
+def check_strategy_download(root, cutoff, days):
+    command = [sys.executable, "-X", "utf8", "-m", "script_making.sync_worker", "--root", str(root),
+               "--kind", "strategy", "--as-of", cutoff.isoformat(), "--report-dates"]
+    try:
+        result = subprocess.run(command, cwd=REPO, input=json.dumps(days), stdout=subprocess.PIPE, text=True,
+                                encoding="utf-8", timeout=120,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as exc:
+        raise ReportError("策略台公盘检查超过 120 秒，本次复用已经归档的日报。") from exc
+    response = json.loads(result.stdout)
+    if result.returncode or not response.get("ok"):
+        raise ReportError(response.get("error", "策略台同步子进程未完成。"))
+    return response["result"]
+
+
 def source_reports(repo, days, source_dir, local_only, *, backfill=True):
     target = days[-1]
     cutoff = date.fromisoformat(target) + timedelta(days=1)
@@ -200,8 +217,7 @@ def source_reports(repo, days, source_dir, local_only, *, backfill=True):
     archive = archive_path(settings, "strategy")
     if not local_only:
         try:
-            required = map(date.fromisoformat, days) if backfill else ()
-            status = sync_download(settings, "strategy", cutoff, required_dates=required)
+            status = check_strategy_download(settings.root, cutoff, days if backfill else ())
             confirmed = status["saved"] + status["reused"] + status["updated"]
             notes.extend((target, error) for error in status["errors"])
             if target not in confirmed:

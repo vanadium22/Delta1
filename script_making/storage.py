@@ -202,8 +202,8 @@ def _save_files(data_dir: Path, sources: dict[str, Path], day: str, origin: str,
             target = staged / filename(kind, day)
             destination = folder / target.name
             before = source.stat()
-            source_hash = sha256(source)
-            same = destination.is_file() and sha256(destination) == source_hash
+            same = (destination.is_file() and destination.stat().st_size == before.st_size
+                    and sha256(destination) == sha256(source))
             if not same:
                 shutil.copyfile(source, target)
             checked = destination if same else target
@@ -214,7 +214,11 @@ def _save_files(data_dir: Path, sources: dict[str, Path], day: str, origin: str,
                 raise ReportError("文件复制不完整，请重试。")
             validator(checked, kind)
             digest = sha256(checked)
-            if sha256(source) != digest:
+            source_digest = sha256(source)
+            final = source.stat()
+            if (before.st_size, before.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
+                raise ReportError("来源文件仍在生成，请稍后重试。")
+            if source_digest != digest:
                 raise ReportError("来源与本地文件校验不一致，请重试。")
             if destination.exists() and not same and not replace_existing:
                 raise ReportError(f"{day} 已有内容不同的同名文件，已保留原文件。可更换保存目录后重新下载。")

@@ -79,6 +79,19 @@ def local_files(base: Path, kind: str) -> list[dict]:
     return sorted(result, key=lambda item: (item["date"], item["name"]), reverse=True)
 
 
+def report_day(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, str):
+        text = value.strip().replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-")
+        match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
+        try:
+            return date(*map(int, match.groups())) if match else None
+        except ValueError:
+            return None
+    return value if isinstance(value, date) else None
+
+
 def validate_report(path: Path, kind: str, day: date) -> None:
     try:
         if not 0 < path.stat().st_size <= 150 * 1024 * 1024:
@@ -91,14 +104,7 @@ def validate_report(path: Path, kind: str, day: date) -> None:
         try:
             if spec["sheet"] not in book.sheetnames:
                 raise ReportError(f"缺少日期核验工作表「{spec['sheet']}」。")
-            value = book[spec["sheet"]][spec["cell"]].value
-            if isinstance(value, datetime):
-                value = value.date()
-            if isinstance(value, str):
-                text = value.strip().replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-")
-                match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
-                value = date(*map(int, match.groups())) if match else None
-            if value != day:
+            if report_day(book[spec["sheet"]][spec["cell"]].value) != day:
                 raise ReportError(f"{path.name} 的表内报表日期与文件名不一致或无法识别。")
         finally:
             book.close()
@@ -129,27 +135,50 @@ def _folder_parts(name: str, parent: tuple[int, ...]) -> tuple[int, ...] | None:
 
 
 def discover(root: Path, kind: str, start: date, cutoff: date) -> tuple[dict, list[str]]:
+    return discover_dated(root, start, cutoff, lambda name: file_date(name, kind))
+
+
+def discover_dated(root, start, cutoff, date_from_name, *, required_dates=None):
+    """Find dated workbooks in flat or date-partitioned sources."""
     candidates, errors = {}, []
+    prefixes = None
+    if required_dates is not None:
+        prefixes = {(day.year, day.month, day.day)[:length] for day in required_dates for length in range(1, 4)}
+
     def visit(folder, parts=()):
-        for path in sorted(folder.iterdir()):
-            day = file_date(path.name, kind)
-            if day and start <= day < cutoff and path.is_file():
-                if parts and (day.year, day.month, day.day)[:len(parts)] != parts:
-                    errors.append(f"{path.name} 与来源日期目录不一致，未下载。")
-                    continue
-                candidates.setdefault(day, []).append(path)
-            elif len(parts) < 3:
-                child_parts = _folder_parts(path.name, parts)
-                if child_parts and path.is_dir():
+        try:
+            paths = sorted(folder.iterdir())
+        except OSError as exc:
+            if not parts:
+                raise
+            errors.append(f"日期目录 {folder.name} 无法列出（{type(exc).__name__}）。")
+            return
+        for path in paths:
+            try:
+                day = date_from_name(path.name)
+                if day:
+                    if not (start <= day < cutoff) or (required_dates is not None and day not in required_dates):
+                        continue
+                    if parts and (day.year, day.month, day.day)[:len(parts)] != parts:
+                        errors.append(f"{path.name} 与来源日期目录不一致，未下载。")
+                    elif path.is_file():
+                        candidates.setdefault(day, []).append(path)
+                elif len(parts) < 3:
+                    child_parts = _folder_parts(path.name, parts)
+                    if not child_parts or (prefixes is not None and child_parts not in prefixes):
+                        continue
                     lo = (start.year, start.month, start.day)[:len(child_parts)]
                     hi = (cutoff.year, cutoff.month, cutoff.day)[:len(child_parts)]
-                    if lo <= child_parts <= hi:
+                    if lo <= child_parts <= hi and path.is_dir():
                         visit(path, child_parts)
+            except OSError as exc:
+                errors.append(f"来源条目 {path.name} 无法访问（{type(exc).__name__}）。")
     visit(root)
     return candidates, errors
 
 
-def sync_download(settings, kind: str, as_of: date | None = None, *, required_dates=()) -> dict:
+def sync_download(settings, kind: str, as_of: date | None = None, *, required_dates=(), latest_first=False,
+                  progress=None) -> dict:
     cutoff = as_of or today()
     root = source_path(settings.get(), kind)
     base = archive_path(settings, kind)
@@ -200,7 +229,10 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
             manifest["pending_dates"] = sorted(day.isoformat() for day in pending)
             atomic_json(base / "manifest.json", manifest)
             saved, reused, updated = [], [], []
-            for day, sources in sorted(candidates.items()):
+            ordered = sorted(candidates.items(), reverse=latest_first)
+            for index, (day, sources) in enumerate(ordered, 1):
+                if progress is not None:
+                    progress(f"{DOWNLOADS[kind]['label']} [{index}/{len(ordered)}] {day} 复制并核验。")
                 try:
                     with tempfile.TemporaryDirectory(prefix=".incoming-", dir=base) as temporary:
                         # Root/year partitions can retain older editions. Prefer
@@ -212,7 +244,8 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
                         staged = Path(temporary) / source.name
                         before = source.stat()
                         destination = base / day.isoformat() / staged.name
-                        if destination.is_file() and sha256(destination) == sha256(source):
+                        if (destination.is_file() and destination.stat().st_size == before.st_size
+                                and sha256(destination) == sha256(source)):
                             checked = destination
                         else:
                             shutil.copyfile(source, staged)
@@ -255,7 +288,7 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
                     errors.append(f"{day}: {exc}")
             for day in sorted(pending - candidates.keys()):
                 errors.append(f"{day}: 待补文件在来源检查范围内尚未找到，将继续重试。")
-            result = {"saved": saved, "reused": reused, "updated": updated, "errors": errors,
+            result = {"saved": sorted(saved), "reused": sorted(reused), "updated": sorted(updated), "errors": errors,
                       "source_latest": max(candidates).isoformat() if candidates else None,
                       "checked_at": timestamp(), "window_start": start.isoformat(),
                       "message": "检查完成" if candidates else "检查范围内没有可下载的日报；已保留本地文件。"}
