@@ -6,6 +6,8 @@ import subprocess
 import sys
 import unittest
 from datetime import date, timedelta
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ from script_making.daily_job import run_once
 from script_making.downloads import archive_path, sync_download
 from script_making.inspect_automation import inspect_project
 from script_making.statistics_charts import chart_image
+from script_making.statistics_export import render_pages
 from script_making.storage import ReportError, filename, sha256, sync_reports
 from script_making.tests import test_statistics as sample_tests
 from script_making.tests.test_statistics import pnl_book, risk_book
@@ -21,9 +24,12 @@ from script_making.tests.test_reports import fixture
 
 
 class RevisionTests(unittest.TestCase):
-    setUp = sample_tests.StatisticsTests.setUp
     tearDown = sample_tests.StatisticsTests.tearDown
     snapshot = sample_tests.StatisticsTests.snapshot
+
+    def setUp(self):
+        sample_tests.StatisticsTests.setUp(self)
+        sample_tests.option_book(self.option_path)
 
     @classmethod
     def setUpClass(cls):
@@ -152,16 +158,29 @@ class RevisionTests(unittest.TestCase):
             self.assertEqual(code, 0, result)
             self.assertEqual(result["state"], "success")
             directory = Path(result["export_directory"])
-            self.assertEqual({p.name for p in directory.glob("*.png")}, {"pnl1.png", "risk.png", "swap_stocks.png"})
+            self.assertEqual({p.name for p in directory.glob("*.png")},
+                             {"pnl1.png", "risk.png", "swap_stocks.png", "option_exposure.png"})
+            draft = BytesParser(policy=policy.default).parsebytes((directory / "邮件草稿.eml").read_bytes())
+            html = draft.get_body(("html",)).get_content()
+            self.assertLess(html.index("cid:swap-stocks@daily-report"), html.index("cid:option-exposure@daily-report"))
+            self.assertEqual(list(draft.iter_attachments())[-1].get_filename(), "option_exposure.xlsx")
+            snap = json.loads((directory / "统计记录.json").read_text(encoding="utf-8"))
+            self.assertEqual([row["kind"] for row in snap["risk_totals"]], ["swap", "strategy", "option"])
+            self.assertEqual(snap["risk_totals"][-1]["count"], 1)
+            self.assertEqual(snap["risk_grand_total"], {"count": 7, "total": "1235", "daily": "45", "net": "1100000"})
+            first, _ = render_pages(snap)
+            summary = first.split("<h2>风险观察 · 分日报汇总</h2>", 1)[1].split("</table>", 1)[0]
+            self.assertEqual(summary.count('bgcolor="#ffe4a3"'), 4 * 7)
+            self.assertLess(summary.index("期权台日报"), summary.index("三份日报合计"))
+            self.assertLess(first.index("pnl1 · 组汇总及重点明细"), first.index("风险观察 · 分日报汇总"))
             code, repeated = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
             self.assertEqual(repeated["state"], "reused")
             self.assertEqual(repeated["export_directory"], str(directory))
             # A complete old renderer cache must not be reused by this renderer.
             import hashlib
             from script_making.storage import atomic_json
-            snap = json.loads((directory / "统计记录.json").read_text(encoding="utf-8"))
             identity = {key: value for key, value in snap.items() if key not in ("id", "created_at")}
-            old_key = hashlib.sha256(json.dumps({"version": 9, "snapshot": identity}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            old_key = hashlib.sha256(json.dumps({"version": 10, "snapshot": identity}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             completed = self.service.settings.data_path() / "statistics/daily_runs/completed"
             current_index = completed / (result["fingerprint"] + ".json")
             atomic_json(completed / (old_key + ".json"), json.loads(current_index.read_text(encoding="utf-8")))
@@ -190,13 +209,22 @@ class RevisionTests(unittest.TestCase):
         with patch("script_making.daily_job.sync_once", return_value={"errors": ["synthetic failure"]}) as sync:
             code, result = run_once(self.service.settings.root, date(2026, 10, 21))
             self.assertEqual(code, 2)
-            self.assertEqual(sync.call_count, 3)
+            self.assertEqual(sync.call_count, 4)
             self.assertNotIn("export_directory", result)
         self.previous_path.unlink()
         code, result = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
         self.assertEqual(code, 2)
         self.assertFalse(result["send_email"])
         self.assertTrue((self.service.settings.data_path() / "statistics" / "daily_runs" / "latest.json").exists())
+
+    def test_missing_option_stops_daily_mail(self):
+        self.option_path.unlink()
+        code, result = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
+        self.assertEqual(code, 2, result)
+        self.assertNotIn("export_directory", result)
+        snap = json.loads(Path(result["statistics_record"]).read_text(encoding="utf-8"))
+        self.assertIn("option", snap["errors"])
+        self.assertNotIn("risk_grand_total", snap)
 
     def test_render_failure_returns_one_without_sendable_draft(self):
         with patch("script_making.statistics_export.save_image", side_effect=OSError("synthetic render failure")):
@@ -217,7 +245,7 @@ class RevisionTests(unittest.TestCase):
         with patch("script_making.daily_job.sync_once", side_effect=fake_sync) as sync:
             code, result = run_once(self.service.settings.root, date(2026, 10, 21))
             self.assertEqual(code, 0, result)
-            self.assertEqual([call.args[2] for call in sync.call_args_list], ["pair", "pnl", "strategy"])
+            self.assertEqual([call.args[2] for call in sync.call_args_list], ["pair", "pnl", "strategy", "option"])
         import threading
         ready, release = threading.Event(), threading.Event()
         def hold():
@@ -248,18 +276,20 @@ class RevisionTests(unittest.TestCase):
         self.assertNotIn("export_directory", result)
 
     def test_cli_runs_real_children_against_synthetic_local_sources(self):
-        sources = {kind: self.root / "synthetic-share" / kind for kind in ("pair", "pnl", "strategy")}
+        sources = {kind: self.root / "synthetic-share" / kind for kind in ("pair", "pnl", "strategy", "option")}
         copies = [(self.swap_path, sources["pair"] / "2026-10-14" / self.swap_path.name),
                   (self.pnl_path, sources["pnl"] / "2026" / self.pnl_path.name),
                   (self.previous_path, sources["pnl"] / "2026" / self.previous_path.name),
-                  (self.strategy_path, sources["strategy"] / "2026" / self.strategy_path.name)]
+                  (self.strategy_path, sources["strategy"] / "2026" / self.strategy_path.name),
+                  (self.option_path, sources["option"] / "2026-10-19" / self.option_path.name)]
         for source, target in copies:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
         fixture(sources["pair"] / "2026-10-14" / filename("review", "2026-10-14"), sheet="簿记要素")
         target = self.root / "empty-downloads"
         self.service.update_settings({"source_root": str(sources["pair"]), "pnl_source": str(sources["pnl"]),
-                                      "strategy_source": str(sources["strategy"]), "data_dir": str(target)})
+                                      "strategy_source": str(sources["strategy"]), "option_source": str(sources["option"]),
+                                      "data_dir": str(target)})
         environment = os.environ.copy()
         for name in ("SCRIPT_MAKING_SOURCE", "SCRIPT_MAKING_DATA", "DELTA1_DATA_ROOT", "DELTA1_OUTPUTS_ROOT"):
             environment.pop(name, None)
@@ -270,8 +300,8 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         output = json.loads(result.stdout)
         self.assertEqual(output["state"], "success")
-        self.assertEqual(len(list(Path(output["export_directory"]).glob("*.png"))), 3)
+        self.assertEqual(len(list(Path(output["export_directory"]).glob("*.png"))), 4)
         record = json.loads((target / "statistics" / "daily_runs" / "latest.json").read_text(encoding="utf-8"))
-        self.assertEqual(record["report_dates"], self.selections)
+        self.assertEqual(record["report_dates"], {**self.selections, "option": "2026-10-19"})
         self.assertTrue(all(item["state"] == "success" for item in record["sync"].values()))
-        self.assertEqual(len(list(target.rglob("*.xlsx"))), 5)
+        self.assertEqual(len(list(target.rglob("*.xlsx"))), 7)

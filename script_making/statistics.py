@@ -229,12 +229,16 @@ def risk_statistics(path, day, kind, config):
             "source_count": len(seen)}
 
 
+def sum_risk_rows(rows):
+    return {"count": sum(row["count"] for row in rows),
+            **{key: str(sum((Decimal(row[key]) for row in rows), Decimal(0)))
+               for key in ("total", "daily", "net")}}
+
+
 def combined_risks(risks):
-    """Totals within each source; never combine different reports."""
+    """One total per source for the original risk report groups."""
     return [{"kind": kind, "name": "观察项合计", "date": risk["date"],
-             "count": sum(g["count"] for g in risk["groups"]),
-             **{key: str(sum((Decimal(g[key]) for g in risk["groups"]), Decimal(0)))
-                for key in ("total", "daily", "net")}}
+             **sum_risk_rows(risk["groups"])}
             for kind, risk in risks.items()]
 
 
@@ -258,7 +262,8 @@ def build_snapshot(service, selections, values):
                                     "sha256": sha256(path)}
         return path
 
-    for kind in ("pnl", "swap", "strategy"):
+    kinds = ("pnl", "swap", "strategy", "option") if "option" in selections else ("pnl", "swap", "strategy")
+    for kind in kinds:
         day = selections.get(kind)
         if not day:
             snapshot["errors"][kind] = "尚未选择本地报表。"
@@ -269,11 +274,19 @@ def build_snapshot(service, selections, values):
                 prior_day = selections.get("previous")
                 prior = (capture("previous", kind, prior_day), prior_day) if prior_day else None
                 snapshot["pnl"] = pnl_statistics(path, day, prior)
+            elif kind == "option":
+                from .option_exposure import read_exposure
+                snapshot["option_exposure"] = read_exposure(path, day)
             else:
                 snapshot["risks"][kind] = risk_statistics(path, day, kind, config)
         except (OSError, ValueError, KeyError, BadZipFile, ParseError) as exc:
             snapshot["errors"][kind] = str(exc)
     snapshot["risk_totals"] = combined_risks(snapshot["risks"])
+    if option := snapshot.get("option_exposure"):
+        snapshot["risk_totals"].append({"kind": "option", "name": "观察项合计", "date": option["date"],
+                                        **sum_risk_rows([option])})
+        if len(snapshot["risk_totals"]) == 3:
+            snapshot["risk_grand_total"] = sum_risk_rows(snapshot["risk_totals"])
     snapshot["swap_stocks"] = stock_subset(snapshot["risks"]["swap"]) if "swap" in snapshot["risks"] else None
     catalog = service.query_catalog()
     year = date.fromisoformat(selections["pnl"]).year if selections.get("pnl") else today().year

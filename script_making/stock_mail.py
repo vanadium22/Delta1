@@ -10,8 +10,8 @@ import json
 import os
 from pathlib import Path
 
-from .option_exposure import HEADERS, PNG_NAME, TITLE, XLSX_NAME, XLSX_SUBTYPE, save_exposure_table
-from .statistics_export import detail_table, document, money, save_image, stocks_page
+from .option_exposure import PNG_NAME, TITLE, XLSX_NAME, XLSX_SUBTYPE, save_exposure_table
+from .statistics_export import money, option_page, save_image, stocks_page
 from .storage import ReportError, atomic_json
 
 CONFIG = 'stock_mail.local.json'
@@ -89,10 +89,7 @@ def export(base, snapshot, values):
     try:
         save_image(stocks_page(snapshot), folder / 'swap_stocks.png')
         option = snapshot['option_exposure']
-        body_html = (f"<p>场外期权 Linear 日报 · {option['date']} · 金额单位：元</p>"
-                     f"<p>|Delta风险敞口| &gt; {money(option['threshold'])} 元，且总Delta ≠ 0。总Delta沿用原表单位。</p>"
-                     + detail_table(option, HEADERS))
-        save_image(document(TITLE, body_html, snapshot), folder / PNG_NAME)
+        save_image(option_page(snapshot), folder / PNG_NAME)
         save_exposure_table(option, folder / XLSX_NAME)
         subject, body = content(snapshot, values)
         message = EmailMessage(policy=policy.SMTP)

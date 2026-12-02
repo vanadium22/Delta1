@@ -13,14 +13,18 @@ from pathlib import Path
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QFont, QImage, QPainter, QTextDocument
 
-from .statistics import FIELDS, DEFAULT_TEMPLATE, LEGACY_DEFAULT_TEMPLATES, combined_risks
+from .option_exposure import (HEADERS as OPTION_HEADERS, PNG_NAME, TITLE as OPTION_TITLE,
+                              XLSX_NAME, XLSX_SUBTYPE, save_exposure_table)
+from .statistics import FIELDS, DEFAULT_TEMPLATE, LEGACY_DEFAULT_TEMPLATES
 from .storage import ReportError, atomic_json
 from .query import number
 
-LABELS = {"swap": "收益互换日报", "strategy": "D1策略台日报", "pnl": "盈亏统计"}
+LABELS = {"swap": "收益互换日报", "strategy": "D1策略台日报", "pnl": "盈亏统计", "option": "期权台日报"}
+GRAND_TOTAL_LABEL = "三份日报合计"
 INLINE_IMAGES = (("pnl1.png", "pnl1@daily-report", "组内收益 · pnl1"),
                  ("risk.png", "risk@daily-report", "风险观察 · 分日报明细"),
                  ("swap_stocks.png", "swap-stocks@daily-report", "收益互换 · 纯个股敞口"))
+OPTION_IMAGE = (PNG_NAME, "option-exposure@daily-report", OPTION_TITLE)
 
 
 def display(value):
@@ -47,7 +51,7 @@ def table(headers, rows, highlight=None, *, summary=False, related=(), totals=()
             if summary and position >= 4:
                 amount = Decimal(str(value).replace(",", ""))
                 foreground = "#b84641" if amount > 0 else "#147b6d" if amount < 0 else "#536678"
-            background = ("#e9f2fb" if index < 2 else "#e7f4ef" if index < 4 else "#ffe4a3") if summary else color
+            background = ("#e9f2fb" if index < 2 else "#e7f4ef") if summary and index not in totals else color
             content = escape(display(value))
             bold = summary or index == highlight or index in related or index in totals
             size = ' size="4"' if index == highlight else ''
@@ -85,28 +89,35 @@ def pnl_text(snapshot):
 
 def risk_text(snapshot):
     config = snapshot["config"]
-    lines = [f"观察：|{config['metric']}| ≥ {money(config['threshold'])}"]
+    lines = [f"互换与策略台观察：|{config['metric']}| ≥ {money(config['threshold'])}"]
     for kind in ("swap", "strategy"):
         result = snapshot["risks"].get(kind)
         if result is None:
             lines.append(f"{LABELS[kind]}：未生成，{snapshot['errors'].get(kind, '无数据')}")
             continue
         lines.append(f"{LABELS[kind]}：{result['date']}")
-    for group in combined_risks(snapshot["risks"]):
+    if option := snapshot.get("option_exposure"):
+        lines.append(f"期权观察：|Delta风险敞口| > {money(option['threshold'])} 元，且总Delta ≠ 0")
+    for group in snapshot["risk_totals"]:
         lines.append(f"• {LABELS[group['kind']]} {group['date']} 观察项合计：总盈亏 {money(group['total'])}；"
                      f"当日盈亏 {money(group['daily'])}；净敞口 {money(group['net'])} 元")
-    lines.append("各日报内部两类观察项合计；非未经筛选的全台合计。")
+    if grand := snapshot.get("risk_grand_total"):
+        lines.append(f"• {GRAND_TOTAL_LABEL}共 {grand['count']} 项，总盈亏 {money(grand['total'])} 元，"
+                     f"当日盈亏 {money(grand['daily'])} 元，净敞口 {money(grand['net'])} 元。")
+    lines.append("统计范围为各日报筛选后的观察项。")
     return "\n".join(lines)
 
 
 def risk_conditions(snapshot):
     config = snapshot["config"]
-    return (f"<p>观察条件：<b>|{escape(config['metric'])}| ≥ {money(config['threshold'])}</b></p>"
+    return (f"<p>互换与策略台观察条件：<b>|{escape(config['metric'])}| ≥ {money(config['threshold'])}</b></p>"
             "<p>金额单位：元。仅含达到绝对值阈值且未剔除的标的，敞口保留正负号。Delta 数量只在明细展示，不跨标的相加。</p>")
 
 
 def risk_summary(snapshot):
     body = "<h2>风险观察 · 分日报汇总</h2>" + risk_conditions(snapshot)
+    if option := snapshot.get("option_exposure"):
+        body += f"<p>期权观察条件：<b>|Delta风险敞口| &gt; {money(option['threshold'])} 元，且总Delta ≠ 0</b></p>"
     summary = []
     for kind in ("swap", "strategy"):
         risk = snapshot["risks"].get(kind)
@@ -116,11 +127,19 @@ def risk_summary(snapshot):
         for group in risk["groups"]:
             summary.append([LABELS[kind], risk["date"], group["name"], str(group["count"]),
                             *[money(group[key]) for key in ("total", "daily", "net")]])
-    for group in combined_risks(snapshot["risks"]):
+    first_total = len(summary)
+    for group in snapshot["risk_totals"]:
         summary.append([LABELS[group["kind"]], group["date"], "观察项合计", str(group["count"]),
                         *[money(group[key]) for key in ("total", "daily", "net")]])
-    body += table(["日报", "日期", "分组", "观察数", "总盈亏", "当日盈亏", "净敞口金额 Σx"], summary, summary=True)
-    return body + '<p class="note">观察项合计仅加总同一日报内部的两类别，各自使用来源日期；来源读取失败不显示该来源合计。净敞口按原始正负值累加，不展示绝对敞口合计。</p>'
+    if grand := snapshot.get("risk_grand_total"):
+        dates = {group["date"] for group in snapshot["risk_totals"]}
+        summary.append([GRAND_TOTAL_LABEL, dates.pop() if len(dates) == 1 else "—", "观察项总计",
+                        str(grand["count"]), *[money(grand[key]) for key in ("total", "daily", "net")]])
+    body += table(["日报", "日期", "分组", "观察数", "总盈亏", "当日盈亏", "净敞口金额 Σx"], summary,
+                  summary=True, totals=range(first_total, len(summary)))
+    if snapshot.get("risk_grand_total"):
+        body += '<p class="note">三份日报合计直接相加上方三个来源的观察项合计。各来源日期见各行，净敞口保留正负号。</p>'
+    return body
 
 
 def render_pages(snapshot):
@@ -132,7 +151,6 @@ def render_pages(snapshot):
         if snapshot.get("history", {}).get("pnl"):
             from .statistics_charts import chart_html
             body += chart_html(snapshot)
-        body += risk_summary(snapshot)
         body += "<h2>pnl1 · 组汇总及重点明细</h2>"
         view = pnl["presentation"]
         sources = view.get("row_sources", [[line] for line in view["rows"]])
@@ -151,7 +169,7 @@ def render_pages(snapshot):
 
     else:
         body = '<p class="error">' + escape(pnl_text(snapshot)) + "</p>"
-        body += risk_summary(snapshot)
+    body += risk_summary(snapshot)
     first = document("组内收益 · pnl1", body, snapshot)
     config = snapshot["config"]
     body = risk_conditions(snapshot)
@@ -187,6 +205,14 @@ def stocks_page(snapshot):
     return document("收益互换 · 筛选后纯个股", body, snapshot)
 
 
+def option_page(snapshot):
+    option = snapshot["option_exposure"]
+    body = (f"<p>场外期权 Linear 日报 · {option['date']} · 金额单位：元</p>"
+            f"<p>|Delta风险敞口| &gt; {money(option['threshold'])} 元，且总Delta ≠ 0。总Delta沿用原表单位。</p>"
+            + detail_table(option, OPTION_HEADERS))
+    return document(OPTION_TITLE, body, snapshot)
+
+
 def mail_content(snapshot, values):
     dates = " / ".join(dict.fromkeys(item["date"] for key, item in snapshot["sources"].items() if key in LABELS))
     replacements = {"{{pnl1}}": pnl_text(snapshot), "{{risk}}": risk_text(snapshot), "{{dates}}": dates}
@@ -198,8 +224,14 @@ def mail_content(snapshot, values):
                 "附件为 pnl1 完整统计图片（含当年最近30份报表的收益图）及风险观察汇总图片。"):
         body = body.replace(old, "详情见附件 pnl1.png（含当年收益图）和 risk.png。")
     body = body.replace("顺颂商祺。", "顺颂\n  时祺")
+    notes = []
     if "swap_stocks.png" not in body:
-        body = body.replace("\n\n顺颂", "\n\n另附 swap_stocks.png：本次筛选后纯个股明细。\n\n顺颂") if "\n\n顺颂" in body else body + "\n\n另附 swap_stocks.png：本次筛选后纯个股明细。"
+        notes.append("另附 swap_stocks.png：本次筛选后纯个股明细。")
+    if snapshot.get("option_exposure"):
+        notes.append(f"期权台敞口明细见正文末尾及附件 {XLSX_NAME}。")
+    if notes:
+        note = "\n\n" + "\n".join(notes)
+        body = body.replace("\n\n顺颂", note + "\n\n顺颂") if "\n\n顺颂" in body else body + note
     subject = values.get("subject") or "日报统计 {{dates}}"
     for key, value in replacements.items():
         body, subject = body.replace(key, value), subject.replace(key, value)
@@ -227,7 +259,7 @@ def save_image(html, path, width=1600):
     return width, height
 
 
-def mail_html(body):
+def mail_html(body, images=INLINE_IMAGES):
     """Static email HTML; all user text is escaped and images are local MIME CIDs."""
     paragraphs = []
     for paragraph in body.split("\n\n"):
@@ -238,7 +270,7 @@ def mail_html(body):
         f'<h2 style="font-size:18px;color:#185b59">{title}</h2>'
         f'<img src="cid:{cid}" alt="{title}" width="1100" '
         'style="display:block;width:100%;max-width:1600px;height:auto;border:1px solid #d9e1ea">'
-        for _, cid, title in INLINE_IMAGES)
+        for _, cid, title in images)
     return ('<!doctype html><html><body style="margin:24px;color:#18324c;'
             'font-family:Microsoft YaHei,Arial,sans-serif;font-size:14px">'
             + ''.join(paragraphs) + pictures + '</body></html>')
@@ -272,6 +304,13 @@ def export_bundle(base, snapshot, pages, values):
         stock_file = folder / "swap_stocks.png"
         save_image(stocks_page(snapshot), stock_file)
         files.append(stock_file)
+        images = INLINE_IMAGES
+        option = snapshot.get("option_exposure")
+        if option is not None:
+            files.append(folder / PNG_NAME)
+            save_image(option_page(snapshot), files[-1])
+            save_exposure_table(option, folder / XLSX_NAME)
+            images += (OPTION_IMAGE,)
         subject, body = mail_content(snapshot, values)
         message = EmailMessage(policy=SMTP)
         message["Subject"] = subject
@@ -281,18 +320,21 @@ def export_bundle(base, snapshot, pages, values):
         message["X-Unsent"] = "1"
         alternatives = EmailMessage(policy=SMTP)
         alternatives.set_content(body)
-        alternatives.add_alternative(mail_html(body), subtype="html")
+        alternatives.add_alternative(mail_html(body, images), subtype="html")
         # CID resources render in the body. Separate attachment parts keep the
         # original PNG files visible in clients that hide inline resources.
         message.make_related()
         message["MIME-Version"] = "1.0"
         message.set_param("type", "multipart/alternative")
         message.attach(alternatives)
-        for path, (_, cid, _) in zip(files, INLINE_IMAGES):
+        for path, (_, cid, _) in zip(files, images):
             message.add_related(path.read_bytes(), maintype="image", subtype="png",
                                 filename=path.name, cid=f"<{cid}>", disposition="inline")
         for path in files:
             message.add_attachment(path.read_bytes(), maintype="image", subtype="png", filename=path.name)
+        if option is not None:
+            message.add_attachment((folder / XLSX_NAME).read_bytes(), maintype="application",
+                                   subtype=XLSX_SUBTYPE, filename=XLSX_NAME)
         (folder / "邮件草稿.eml").write_bytes(message.as_bytes())
         (folder / "邮件正文.txt").write_text(subject + "\n\n" + body, encoding="utf-8")
         atomic_json(folder / "统计记录.json", snapshot)

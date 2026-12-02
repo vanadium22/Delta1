@@ -91,6 +91,20 @@ def risk_book(path, day, rows=None, reorder=False):
                            "存续合约估值": [[], ["编号", "数值", "名称"], ["TEST", 1, "样例"]]})
 
 
+def option_book(path):
+    return workbook(path, {
+        "风险监控": [[]] * 5 + [
+            ["标的代码", "标的", "交易簿", "总Delta", "Delta风险敞口"],
+            ["600002.SH", "示例期权标的", "合成簿", -15, -700000],
+            ["600003.SH", "零Delta对冲", "合成簿", 0, 900000],
+        ],
+        "盈亏统计": [[]] * 5 + [
+            ["标的", "交易簿", "总盈亏", "当日总盈亏"],
+            ["示例期权标的", "合成簿", 35, -5],
+        ],
+    })
+
+
 class StatisticsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -110,6 +124,8 @@ class StatisticsTests(unittest.TestCase):
         risk_book(self.swap_path, "2026-10-14")
         self.strategy_path = archive_path(self.service.settings, "strategy") / "2026-10-19" / "D1策略台日报_2026-10-19.xlsx"
         risk_book(self.strategy_path, "2026-10-19", reorder=True)
+        self.option_path = (archive_path(self.service.settings, "option") / "2026-10-19"
+                            / "场外期权业务日报(2026-10-19)_D1_linear_real.xlsx")
         self.selections = {"pnl": "2026-10-19", "previous": "2026-10-16", "swap": "2026-10-14", "strategy": "2026-10-19"}
 
     def tearDown(self):
@@ -287,6 +303,7 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(dialog.snapshot["config"]["threshold"], "900000")
         self.assertEqual(load_config(self.service.settings.root)["threshold"], "900000")
         from script_making.daily_job import run_once
+        option_book(self.option_path)
         code, result = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
         self.assertEqual(code, 0, result)
         cli = json.loads(Path(result["statistics_record"]).read_text(encoding="utf-8"))

@@ -38,8 +38,9 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(view['values'][2],[None,None,None])
         snap=self.snapshot(); html, risk_html=render_pages(snap)
         summary_title = '<h2>风险观察 · 分日报汇总</h2>'
-        self.assertLess(html.index('alt="pnl1 当年累计报表收益图"'), html.index(summary_title))
-        self.assertLess(html.index(summary_title), html.index('<h2>pnl1 · 组汇总及重点明细</h2>'))
+        group_title = '<h2>pnl1 · 组汇总及重点明细</h2>'
+        self.assertLess(html.index('alt="pnl1 当年累计报表收益图"'), html.index(group_title))
+        self.assertLess(html.index(group_title), html.index(summary_title))
         summary_table = html.split(summary_title, 1)[1].split('</table>', 1)[0]
         self.assertEqual(summary_table.count('<tr>'), 7)  # Header plus the original six summary rows.
         self.assertEqual(summary_table.count('观察项合计'), 2)

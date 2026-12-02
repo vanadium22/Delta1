@@ -37,6 +37,7 @@ def sync_once(root, as_of, kind):
 
 def run_once(root, as_of, *, local_only=False):
     from shared_data.io import file_lock
+    from .option_exposure import PNG_NAME, XLSX_NAME
     from .service import ReportService
     from .statistics import build_snapshot, load_config
     from .storage import Settings, atomic_json, sha256, timestamp
@@ -70,7 +71,7 @@ def run_once(root, as_of, *, local_only=False):
                     with tempfile.TemporaryDirectory(dir=cache) as temporary:
                         frozen_root = Path(temporary)
                         atomic_json(frozen_root / "config.local.json", {**values, "data_dir": str(base)})
-                        for kind in ("pair", "pnl", "strategy"):
+                        for kind in ("pair", "pnl", "strategy", "option"):
                             try:
                                 result = sync_once(frozen_root, as_of, kind)
                                 record["sync"][kind] = {"state": "partial" if result.get("errors") else "success", "result": result}
@@ -85,11 +86,12 @@ def run_once(root, as_of, *, local_only=False):
                 catalog = service.query_catalog()
                 selections = {kind: next((entry["date"] for entry in catalog["dates"]
                                          if kind in entry["files"] and entry["date"] < as_of.isoformat()), None)
-                              for kind in ("pnl", "swap", "strategy")}
+                              for kind in ("pnl", "swap", "strategy", "option")}
                 if not local_only:
                     selections = {"swap": record["sync"]["pair"]["result"].get("date"),
                                   "pnl": record["sync"]["pnl"]["result"].get("source_latest"),
-                                  "strategy": record["sync"]["strategy"]["result"].get("source_latest")}
+                                  "strategy": record["sync"]["strategy"]["result"].get("source_latest"),
+                                  "option": record["sync"]["option"]["result"].get("source_latest")}
                     if not all(selections.values()):
                         record.update(state="incomplete", reason="本次未发现完整的公盘来源日期，不用旧本地文件代替。")
                         return 2, record
@@ -105,13 +107,13 @@ def run_once(root, as_of, *, local_only=False):
                     record.update(state="incomplete", reason="统计或上期数值不完整；已记录诊断，本次不生成可发送草稿。")
                     return 2, record
                 identity = {key: value for key, value in snapshot.items() if key not in ("id", "created_at")}
-                fingerprint = hashlib.sha256(json.dumps({"version": 10, "snapshot": identity}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                fingerprint = hashlib.sha256(json.dumps({"version": 11, "snapshot": identity}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
                 completed = runs / "completed" / (fingerprint + ".json")
                 if completed.exists():
                     try:
                         previous = json.loads(completed.read_text(encoding="utf-8"))
                         folder = Path(previous["export_directory"])
-                        required = {"pnl1.png", "risk.png", "swap_stocks.png",
+                        required = {"pnl1.png", "risk.png", "swap_stocks.png", PNG_NAME, XLSX_NAME,
                                     "邮件草稿.eml", "邮件正文.txt", "统计记录.json", "邮件设置.json"}
                         files = previous["files"]
                         if (isinstance(files, dict) and required.issubset(files)

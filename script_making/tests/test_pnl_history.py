@@ -163,6 +163,7 @@ class PnlHistoryTests(unittest.TestCase):
     def test_mismatched_sectors_do_not_block_either_task_and_keep_scopes_separate(self):
         from script_making.daily_job import run_once as daily_once
         self.prepare()
+        samples.option_book(self.option_path)
         sector_book(self.previous_path, '2026-10-16', 1, option_value=999)
         sector_book(self.pnl_path, '2026-10-19', 2, option_value=999)
         view = pnl_statistics(self.pnl_path, '2026-10-19')['presentation']

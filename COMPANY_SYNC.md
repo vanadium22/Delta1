@@ -19,6 +19,8 @@
 
 ## 最近发布
 
+- 2026-12-02 D1 日报统计将期权 linear 敞口图和 Excel 加入邮件末尾。首图中 pnl1 组汇总置于风险观察前，风险表增加期权行和三份日报合计。[日报交接](script_making/PROJECT_HANDOFF.md)。
+
 - 2026-12-02 同封敞口邮件的期权 linear 明细增加「总Delta」非零条件。12 月 1 日真实样表由 20 条筛至 7 条。[敞口说明](script_making/STOCK_EXPOSURE_AUTOMATION.md)。
 
 - 2026-12-02 D1 linear 年末盈亏文件可从次年年度目录或其中的日期分区回补。文件名和 Excel 业务日期均需校验通过。[回补说明](script_making/PNL_HISTORY_AUTOMATION.md)。
