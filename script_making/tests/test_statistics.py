@@ -102,8 +102,8 @@ class StatisticsTests(unittest.TestCase):
         self.service = ReportService(self.root / "module")
         self.service.update_settings({"data_dir": str(self.root / "data")})
         self.config = validated_config(DEFAULT_CONFIG)
-        self.pnl_path = archive_path(self.service.settings, "pnl") / "2026-10-19" / "盈亏统计_2026-10-19_new_adjust.xlsx"
-        self.previous_path = archive_path(self.service.settings, "pnl") / "2026-10-16" / "盈亏统计_2026-10-16_new_adjust.xlsx"
+        self.pnl_path = archive_path(self.service.settings, "pnl") / "2026-10-19" / "盈亏统计_2026-10-19_linear_real.xlsx"
+        self.previous_path = archive_path(self.service.settings, "pnl") / "2026-10-16" / "盈亏统计_2026-10-16_linear_real.xlsx"
         pnl_book(self.pnl_path, "2026-10-19")
         pnl_book(self.previous_path, "2026-10-16", 1000)
         self.swap_path = self.service.settings.data_path() / "2026-10-14" / filename("swap", "2026-10-14")

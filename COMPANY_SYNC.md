@@ -19,6 +19,8 @@
 
 ## 最近发布
 
+- 2026-12-02 D1 盈亏统计改用 linear，从最新日期倒序回补到上年 12 月 31 日。原纯个股敞口邮件增加场外期权 linear 敞口 Excel 和图片。[日报交接](script_making/PROJECT_HANDOFF.md)。
+
 - 2026-12-01 指数增强按最新有效的互换方向更正回修历史，重算日收益和累计。用 11 月 24 至 26 日的日报验证，本机 JSON 可追溯更正前后的源行。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
 
 - 2026-12-01 指数增强区间累计改用可核验的逐段估值变化，早期合约归零退出后后续区间可继续计算。图右侧增加当日及累计总收益。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。

@@ -14,9 +14,13 @@ from openpyxl import load_workbook
 from shared_data.io import file_lock
 from .storage import ReportError, atomic_json, backup_revision, sha256, timestamp, today
 
+COMPANY_SOURCE = "//192.168.91.230/FTPServer/jrcx/for_jrcx"
+OPTION_SHEETS = ("风险监控", "盈亏统计")
 DOWNLOADS = {
-    "pnl": {"label": "盈亏统计", "pattern": r"盈亏统计_(\d{4}-\d{2}-\d{2})_new_adjust\.xlsx",
-            "relative": "OTC-Quant/pybct/TZQ/盈亏统计_new", "sheet": "累积盈亏统计", "cell": "B3"},
+    "pnl": {"label": "盈亏统计", "pattern": r"盈亏统计_(\d{4}-\d{2}-\d{2})_linear_real\.xlsx",
+            "relative": "OTC-Quant/pybct/TZQ/盈亏统计_linear", "sheet": "累积盈亏统计", "cell": "B3"},
+    "option": {"label": "场外期权日报", "pattern": r"场外期权业务日报\((\d{4}-\d{2}-\d{2})\)_D1_linear_real\.xlsx",
+               "relative": "OTC-Quant/pybct/mtc/output", "sheet": OPTION_SHEETS[0]},
     "strategy": {"label": "D1策略台日报", "pattern": r"D1策略台日报_(\d{4}-\d{2}-\d{2})\.xlsx",
                  "relative": "OTC-Quant/pybct/LH/D1策略台日报/report", "sheet": "总表", "cell": "J5"},
 }
@@ -28,10 +32,17 @@ def source_path(values: dict, kind: str) -> Path:
     if explicit:
         root = Path(explicit)
         # Accept a pasted year directory, but keep year rollover automatic.
-        return root.parent if re.fullmatch(r"20\d{2}", root.name) else root
+        if kind == "option" and re.fullmatch(r"20\d{2}-\d{2}-\d{2}", root.name):
+            return root.parent
+        root = root.parent if re.fullmatch(r"20\d{2}", root.name) else root
+        if kind == "pnl" and root.name == "盈亏统计_new":
+            return root.with_name("盈亏统计_linear")
+        return root
     existing = str(values.get("source_root", "")).replace("\\", "/")
     match = re.match(r"(?i)^(.*?/for_jrcx)(?:/|$)", existing)
     if not match:
+        if kind in ("pnl", "option"):
+            return Path(COMPANY_SOURCE) / spec["relative"]
         raise ReportError("无法从原日报来源推导服务器前缀。请在「数据与同步」填写该日报来源根目录。")
     return Path(match[1]) / spec["relative"]
 
@@ -39,7 +50,7 @@ def source_path(values: dict, kind: str) -> Path:
 def archive_path(settings, kind: str) -> Path:
     if kind not in DOWNLOADS:
         raise ReportError("未知下载来源。")
-    return settings.data_path() / "downloads" / kind
+    return settings.data_path() / "downloads" / ("pnl_linear" if kind == "pnl" else kind)
 
 
 def file_date(name: str, kind: str) -> date | None:
@@ -102,6 +113,10 @@ def validate_report(path: Path, kind: str, day: date) -> None:
         spec = DOWNLOADS[kind]
         book = load_workbook(path, read_only=True, data_only=True, keep_links=False)
         try:
+            if kind == "option":
+                if file_date(path.name, kind) != day or not all(sheet in book.sheetnames for sheet in OPTION_SHEETS):
+                    raise ReportError(f"{path.name} 的日期或场外期权工作表不完整。")
+                return
             if spec["sheet"] not in book.sheetnames:
                 raise ReportError(f"缺少日期核验工作表「{spec['sheet']}」。")
             if report_day(book[spec["sheet"]][spec["cell"]].value) != day:
@@ -188,7 +203,7 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
             manifest = read_manifest(base)
             # Advance only from verified local files; a failed/empty first check
             # never marks initialization complete or skips its seven-day window.
-            verified = []
+            verified = {}
             damaged = []
             for name, entry in manifest["files"].items():
                 day = file_date(name, kind)
@@ -196,7 +211,7 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
                     continue
                 path = base / day.isoformat() / name
                 if path.is_file() and sha256(path) == entry.get("sha256"):
-                    verified.append(day)
+                    verified[day] = name
                 else:
                     damaged.append(day)
             pending = set()
@@ -210,18 +225,20 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
             recent = cutoff - timedelta(days=7)
             start = min([recent, *damaged, *pending, *([max(verified)] if verified else [])])
             if kind == "pnl":
-                start = min(start, date(cutoff.year, 1, 1))
+                start = min(start, date(cutoff.year - 1, 12, 31))
+            elif kind == "option":
+                start = recent
             backfill = {day for day in required_dates if day < cutoff} - set(verified)
             candidates, errors = discover(root, kind, min([start, *backfill]), cutoff)
             if kind == "pnl":
-                # Grow the chart from the first available report of this year.
-                # Keep old archives and the existing pending/repair rules.
-                history_days = [day for day in candidates if day.year == cutoff.year]
-                keep = set(history_days) | pending | set(damaged)
-                keep.update(day for day in candidates if recent <= day < date(cutoff.year, 1, 1))
-                if verified:
-                    keep.add(max(verified))
+                keep = {day for day in candidates if day >= date(cutoff.year - 1, 12, 31)}
+                keep.update(pending | set(damaged))
                 candidates = {day: paths for day, paths in candidates.items() if day in keep or day in backfill}
+            elif kind == "option":
+                latest = max(candidates, default=None)
+                candidates = {latest: candidates[latest]} if latest else {}
+                pending = {day for day in pending if day == latest}
+                damaged = [day for day in damaged if day == latest]
             elif backfill:
                 candidates = {day: paths for day, paths in candidates.items() if day >= start or day in backfill}
             pending.update(candidates)
@@ -229,7 +246,7 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
             manifest["pending_dates"] = sorted(day.isoformat() for day in pending)
             atomic_json(base / "manifest.json", manifest)
             saved, reused, updated = [], [], []
-            ordered = sorted(candidates.items(), reverse=latest_first)
+            ordered = sorted(candidates.items(), reverse=latest_first or kind == "pnl")
             for index, (day, sources) in enumerate(ordered, 1):
                 if progress is not None:
                     progress(f"{DOWNLOADS[kind]['label']} [{index}/{len(ordered)}] {day} 复制并核验。")
@@ -244,6 +261,14 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
                         staged = Path(temporary) / source.name
                         before = source.stat()
                         destination = base / day.isoformat() / staged.name
+                        previous = manifest["files"].get(destination.name, {})
+                        if (kind == "pnl" and day < recent and verified.get(day) == destination.name
+                                and len(latest) == 1 and previous.get("source") == str(source)
+                                and previous.get("source_mtime_ns") == before.st_mtime_ns
+                                and previous.get("size") == before.st_size):
+                            pending.discard(day)
+                            reused.append(day.isoformat())
+                            continue
                         if (destination.is_file() and destination.stat().st_size == before.st_size
                                 and sha256(destination) == sha256(source)):
                             checked = destination
@@ -271,10 +296,10 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
                             os.replace(staged, destination)
                         if sha256(destination) != digest:
                             raise ReportError("保存后文件哈希核验失败。")
-                        previous = manifest["files"].get(destination.name, {})
                         manifest["files"][destination.name] = {
                             "date": day.isoformat(), "path": f"{day.isoformat()}/{destination.name}",
                             "source": str(source), "size": destination.stat().st_size, "sha256": digest,
+                            "source_mtime_ns": after.st_mtime_ns,
                             "saved_at": previous.get("saved_at", timestamp()), "checked_at": timestamp()}
                         if backup:
                             manifest["files"][destination.name]["previous_version"] = backup.relative_to(base).as_posix()
@@ -292,6 +317,11 @@ def sync_download(settings, kind: str, as_of: date | None = None, *, required_da
                       "source_latest": max(candidates).isoformat() if candidates else None,
                       "checked_at": timestamp(), "window_start": start.isoformat(),
                       "message": "检查完成" if candidates else "检查范围内没有可下载的日报；已保留本地文件。"}
+            if kind == "pnl":
+                year_end = date(cutoff.year - 1, 12, 31)
+                result["year_end_date"] = year_end.isoformat()
+                result["year_end_available"] = result["year_end_date"] in saved + reused + updated
+            manifest["pending_dates"] = sorted(day.isoformat() for day in pending)
             manifest["last_check"] = result
             atomic_json(base / "manifest.json", manifest)
             return result

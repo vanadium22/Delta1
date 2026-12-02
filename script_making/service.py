@@ -142,7 +142,7 @@ class ReportService:
                  "--root", str(self.settings.root), *(["--only-missing"] if only_missing else []),
                  *(["--kind", kind] if kind else [])],
                 cwd=Path(__file__).parent.parent, capture_output=True,
-                text=True, encoding="utf-8", timeout=120 if kind else 45,
+                text=True, encoding="utf-8", timeout=600 if kind == "pnl" else 120 if kind else 45,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             result = json.loads(completed.stdout)

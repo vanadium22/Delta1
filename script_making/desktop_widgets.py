@@ -382,7 +382,8 @@ class SettingsDialog(QDialog):
                 form.addRow("", label(f"由环境变量 {env_key} 覆盖。移除覆盖后可修改。", "muted", True))
         form.addRow("默认数值容差 ε", self.epsilon)
         self.download_sources = {}
-        for key, caption in (("pnl_source", "盈亏统计来源"), ("strategy_source", "策略台日报来源")):
+        for key, caption in (("pnl_source", "盈亏统计来源"), ("strategy_source", "策略台日报来源"),
+                             ("option_source", "场外期权日报来源")):
             field = QLineEdit(values.get(key, ""))
             field.setPlaceholderText("留空：沿用上方来源的服务器前缀（自动识别年份）")
             self.download_sources[key] = field

@@ -104,7 +104,7 @@ class PnlHistoryTests(unittest.TestCase):
         self.prepare()
         for i in range(40):
             day = (date(2026, 1, 1) + timedelta(days=i)).isoformat()
-            sector_book(archive_path(self.service.settings, 'pnl') / day / f'盈亏统计_{day}_new_adjust.xlsx', day)
+            sector_book(archive_path(self.service.settings, 'pnl') / day / f'盈亏统计_{day}_linear_real.xlsx', day)
         snap = build_history(self.service, '2026-10-19', {'to': 'self@example.invalid'})
         self.assertEqual(len(snap['otc']), 42)
         self.assertEqual(snap['otc'][-1]['current'], '274')
@@ -120,15 +120,34 @@ class PnlHistoryTests(unittest.TestCase):
         self.assertIsNone(broken['otc'][-2]['current'])
         self.assertIsNone(broken['otc'][-1]['change'])
         for day in ('2027-01-04', '2027-01-05'):
-            sector_book(archive_path(self.service.settings, 'pnl') / day / f'盈亏统计_{day}_new_adjust.xlsx', day)
+            sector_book(archive_path(self.service.settings, 'pnl') / day / f'盈亏统计_{day}_linear_real.xlsx', day)
         with patch('script_making.pnl_history.today', return_value=date(2027, 1, 6)):
             new = build_history(self.service, '2027-01-05', {'to': 'self@example.invalid'})
         self.assertEqual([p['date'] for p in new['otc']], ['2027-01-04', '2027-01-05'])
         self.assertIsNone(new['otc'][0]['change'])
 
+    def test_backfill_replays_linear_with_year_end_and_no_mail(self):
+        source = self.root / 'linear-source'
+        self.service.update_settings({'pnl_source': str(source)})
+        for day, scale in (('2025-12-31', 5), ('2026-01-02', 1), ('2026-01-05', 3),
+                           ('2026-01-06', 4)):
+            sector_book(source / day[:4] / f'盈亏统计_{day}_linear_real.xlsx', day, scale)
+        code, record = run_once(self.service.settings.root, date(2026, 1, 6), backfill=True)
+        self.assertEqual(code, 0, record)
+        self.assertEqual(record['state'], 'backfilled')
+        self.assertTrue(record['year_end_available'])
+        self.assertNotIn('export_directory', record)
+        data = json.loads(Path(record['statistics_record']).read_text(encoding='utf-8'))
+        self.assertEqual([(point['date'], point['change']) for point in data['otc']],
+                         [('2025-12-31', None), ('2026-01-02', None), ('2026-01-05', '274')])
+        code, daily = run_once(self.service.settings.root, date(2026, 1, 7), backfill=True)
+        self.assertEqual(code, 0, daily)
+        self.assertEqual(daily['sync']['saved'], ['2026-01-06'])
+        self.assertEqual(len(daily['sync']['reused']), 3)
+
     def test_missing_group_is_not_zero_or_bridged(self):
         self.prepare()
-        middle = archive_path(self.service.settings, 'pnl') / '2026-10-18/盈亏统计_2026-10-18_new_adjust.xlsx'
+        middle = archive_path(self.service.settings, 'pnl') / '2026-10-18/盈亏统计_2026-10-18_linear_real.xlsx'
         sector_book(middle, '2026-10-18')
         book = load_workbook(middle)
         ws = book.active
@@ -224,7 +243,7 @@ class PnlHistoryTests(unittest.TestCase):
                 atomic_json(cached, [])
         code, revised = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
         self.assertEqual(code, 0, revised)
-        self.assertEqual(histories.VERSION, 2)
+        self.assertEqual(histories.VERSION, 3)
         self.assertEqual(revised['state'], 'success')
         self.assertNotEqual(first['export_directory'], revised['export_directory'])
         self.assertTrue((Path(first['export_directory']) / '邮件草稿.eml').is_file())
@@ -323,7 +342,7 @@ class PnlHistoryTests(unittest.TestCase):
         self.prepare()
         sector_book(self.previous_path, '2026-10-16', 0)
         sector_book(self.pnl_path, '2026-10-19', 0)
-        later = archive_path(self.service.settings, 'pnl') / '2026-10-20/盈亏统计_2026-10-20_new_adjust.xlsx'
+        later = archive_path(self.service.settings, 'pnl') / '2026-10-20/盈亏统计_2026-10-20_linear_real.xlsx'
         sector_book(later, '2026-10-20', 9)
         def sync(root, as_of, kind):
             self.assertEqual(kind, 'pnl')

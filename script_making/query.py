@@ -21,7 +21,7 @@ REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 HEADER_ROWS = {"存续合约估值": 2, "合约交易记录": 2, "场内交易流水": 2,
                "风险盈亏统计": 6, "风险盈亏统计汇总": 6, "DMA盈亏统计": 6,
                "簿记要素": 1, "汇总": 1, "累积盈亏统计": 5,
-               "每日盈亏统计": 2, "合约信息": 2}
+               "每日盈亏统计": 2, "合约信息": 2, "风险监控": 6, "盈亏统计": 6}
 
 
 def normalized(value) -> str:

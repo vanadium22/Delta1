@@ -89,7 +89,7 @@ class RevisionTests(unittest.TestCase):
 
 
     def pnl_history_path(self, day):
-        return archive_path(self.service.settings, "pnl") / day / f"盈亏统计_{day}_new_adjust.xlsx"
+        return archive_path(self.service.settings, "pnl") / day / f"盈亏统计_{day}_linear_real.xlsx"
 
     def test_pnl_history_differences_bad_points_and_revision_cache(self):
         pnl_book(self.pnl_history_path("2025-12-31"), "2025-12-31", 999999)

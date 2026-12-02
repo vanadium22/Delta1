@@ -53,7 +53,7 @@ def history_diagnostics(snapshot):
     return diagnostics, reason
 
 
-def run_once(root, as_of, *, local_only=False):
+def run_once(root, as_of, *, local_only=False, backfill=False):
     from shared_data.io import file_lock
     from script_making.daily_job import sync_once
     from script_making.pnl_history import (VERSION, REQUIRED, build_history, export_history,
@@ -65,7 +65,7 @@ def run_once(root, as_of, *, local_only=False):
     started = time.monotonic()
     try:
         root = Path(root).resolve()
-        config = load_self_config(root)  # Never inherit the main daily report's recipients.
+        config = None if backfill else load_self_config(root)
         settings = Settings(root)
         values = settings.get()
         base = settings.data_path(values)
@@ -97,7 +97,8 @@ def run_once(root, as_of, *, local_only=False):
                         record['sync'] = result
                         through = result.get('source_latest')
                         if result.get('errors') or not through:
-                            record.update(state='incomplete', reason='本次盈亏统计同步不完整，不使用旧本地来源冒充。')
+                            record.update(state='incomplete', reason='本次盈亏统计同步不完整。',
+                                          source_errors=result.get('errors', []))
                             return 2, record
                     service = ReportService(root)
                     service.settings = FrozenSettings()
@@ -115,6 +116,16 @@ def run_once(root, as_of, *, local_only=False):
                     path = base / 'statistics/pnl_history_records' / (snapshot['id'] + '.json')
                     atomic_json(path, snapshot)
                     record['statistics_record'] = str(path)
+                    if backfill:
+                        opening = f'{as_of.year - 1}-12-31'
+                        record.update(through=through, reports=len(snapshot['reports']),
+                                      year_end_date=opening, year_end_available=opening in snapshot['sources'])
+                        if snapshot['errors'] or not record['year_end_available']:
+                            record.update(state='incomplete', reason='历史回算仍有异常或缺少上年 12 月 31 日 linear 报表。',
+                                          source_errors=snapshot['errors'])
+                            return 2, record
+                        record['state'] = 'backfilled'
+                        return 0, record
                     if snapshot['errors'] or snapshot['otc'][-1]['change'] is None:
                         diagnostics, reason = history_diagnostics(snapshot)
                         record.update(state='incomplete', diagnostics=diagnostics, reason=reason)
@@ -172,6 +183,7 @@ def main(argv=None):
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parent)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--run', action='store_true')
+    mode.add_argument('--backfill', action='store_true', help='回补 linear 并重算历史，只生成统计记录')
     mode.add_argument('--inspect', action='store_true')
     mode.add_argument('--diagnose-record', type=Path, metavar='JSON',
                       help='只读诊断已有收益历史统计记录，不同步、不运行任务、不修改设置')
@@ -180,8 +192,9 @@ def main(argv=None):
     parser.add_argument('--local-only', action='store_true')
     parser.add_argument('--wa-output', type=Path)
     args = parser.parse_args(argv)
-    if (args.local_only or args.wa_output or args.as_of) and not args.run:
-        parser.error('--local-only、--as-of、--wa-output 只可与 --run 合用')
+    if ((args.local_only or args.as_of) and not (args.run or args.backfill)
+            or args.wa_output and not args.run):
+        parser.error('--local-only、--as-of 用于 --run 或 --backfill，--wa-output 仅用于 --run')
     from script_making.pnl_history import CONFIG_NAME, load_self_config, mail_manifest, self_config
     from script_making.storage import atomic_json, today
     try:
@@ -195,8 +208,8 @@ def main(argv=None):
             config = self_config({'to': args.set_self_email})
             atomic_json(args.root / CONFIG_NAME, config)
             result, code = {'state': 'configured', 'send_email': False}, 0
-        elif args.run:
-            code, result = run_once(args.root, args.as_of or today(), local_only=args.local_only)
+        elif args.run or args.backfill:
+            code, result = run_once(args.root, args.as_of or today(), local_only=args.local_only, backfill=args.backfill)
             if code == 0 and args.wa_output:
                 atomic_json(args.wa_output, mail_manifest(result['export_directory']))
         else:

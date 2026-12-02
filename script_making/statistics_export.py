@@ -169,10 +169,10 @@ def render_pages(snapshot):
     return first, document("风险观察 · 分日报明细", body, snapshot)
 
 
-def detail_table(group):
+def detail_table(group, headers=FIELDS):
     rows = [[*row[:2], *[money(v) for v in row[2:]]] for row in group["rows"]]
     rows.append(["观察项合计", str(group["count"]) + " 项", money(group["total"]), money(group["daily"]), "—", money(group["net"])])
-    return ("<p>无达到阈值的标的。</p>" if not group["rows"] else "") + table(FIELDS, rows, totals={len(rows)-1})
+    return ("<p>无达到阈值的标的。</p>" if not group["rows"] else "") + table(headers, rows, totals={len(rows)-1})
 
 
 def stocks_page(snapshot):

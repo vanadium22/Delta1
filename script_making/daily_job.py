@@ -27,7 +27,7 @@ def sync_once(root, as_of, kind):
     for name in ("SCRIPT_MAKING_SOURCE", "SCRIPT_MAKING_DATA", "DELTA1_DATA_ROOT", "DELTA1_OUTPUTS_ROOT"):
         environment.pop(name, None)
     result = subprocess.run(command, cwd=Path(__file__).parent.parent, capture_output=True, text=True,
-                            encoding="utf-8", timeout=45 if kind == "pair" else 120, env=environment,
+                            encoding="utf-8", timeout={"pair": 45, "pnl": 600}.get(kind, 120), env=environment,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     value = json.loads(result.stdout)
     if result.returncode or not value.get("ok"):

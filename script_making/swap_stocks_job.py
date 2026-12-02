@@ -18,6 +18,7 @@ if __package__ in (None, ''):
 def run_once(root, as_of, *, local_only=False):
     from shared_data.io import file_lock
     from script_making.daily_job import sync_once
+    from script_making.option_exposure import read_exposure
     from script_making.service import ReportService
     from script_making.statistics import load_config, risk_statistics, stock_subset
     from script_making.stock_mail import VERSION, REQUIRED, export, load_profile, mail_manifest
@@ -42,43 +43,49 @@ def run_once(root, as_of, *, local_only=False):
         runs = base / 'statistics/swap_stock_runs'
         with file_lock(base / 'statistics/.daily_job.lock', timeout=0):
             try:
-                day = None
+                dates = {}
                 if not local_only:
                     cache = root / 'cache/swap_stock_jobs'
                     cache.mkdir(parents=True, exist_ok=True)
                     with tempfile.TemporaryDirectory(dir=cache) as temporary:
                         frozen = Path(temporary)
                         atomic_json(frozen / 'config.local.json', {**values, 'data_dir': str(base)})
-                        try:
-                            synced = sync_once(frozen, as_of, 'pair')
-                        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                            raise ReportError('本次收益互换来源同步未完成：' + str(exc)) from exc
-                    record['sync'] = synced
-                    if synced.get('errors'):
-                        raise ReportError('本次来源同步不完整，不使用旧本地数据代替。')
-                    day = synced.get('date')
+                        record['sync'] = {}
+                        for kind, label, date_key in (('pair', '收益互换', 'date'), ('option', '场外期权', 'source_latest')):
+                            try:
+                                synced = sync_once(frozen, as_of, kind)
+                            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                                raise ReportError(f'本次{label}来源同步未完成：{exc}') from exc
+                            record['sync'][kind] = synced
+                            if synced.get('errors'):
+                                raise ReportError(f'本次{label}来源同步不完整：' + '；'.join(synced['errors']))
+                            dates['swap' if kind == 'pair' else kind] = synced.get(date_key)
                 service = ReportService(root)
                 service.settings = FrozenSettings()
                 catalog = service.query_catalog()
-                if local_only:
-                    day = next((entry['date'] for entry in catalog['dates']
-                                if 'swap' in entry['files'] and entry['date'] < as_of.isoformat()), None)
-                if not day or day >= as_of.isoformat():
-                    raise ReportError('没有早于截止日的本次收益互换来源。')
-                entry = next((entry for entry in catalog['dates'] if entry['date'] == day and 'swap' in entry['files']), None)
-                if entry is None:
-                    raise ReportError('本次收益互换来源日期未取得，不退回旧日期。')
-                path = Path(entry['files']['swap']['path'])
-                digest = sha256(path)
-                risk = risk_statistics(path, day, 'swap', filters)
+                sources = {}
+                for kind, label in (('swap', '收益互换'), ('option', '场外期权')):
+                    day = dates.get(kind)
+                    entry = next((entry for entry in catalog['dates']
+                                  if kind in entry['files'] and entry['date'] < as_of.isoformat()
+                                  and (local_only or entry['date'] == day)), None)
+                    if entry is None:
+                        raise ReportError(f'未取得早于截止日的本次{label}来源。')
+                    path = Path(entry['files'][kind]['path'])
+                    sources[kind] = {'date': entry['date'], 'path': str(path), 'sha256': sha256(path)}
+                swap, option = sources['swap'], sources['option']
+                risk = risk_statistics(Path(swap['path']), swap['date'], 'swap', filters)
+                exposure = read_exposure(Path(option['path']), option['date'])
                 snapshot = {'id': uuid4().hex, 'created_at': timestamp(), 'kind': 'swap_stock_exposure',
-                            'config': filters, 'sources': {'swap': {'date': day, 'path': str(path), 'sha256': digest}},
-                            'swap_stocks': stock_subset(risk), 'errors': {}}
-                if sha256(path) != digest:
-                    raise ReportError('读取期间来源发生变化，请重新生成。')
+                            'config': filters, 'sources': sources, 'swap_stocks': stock_subset(risk),
+                            'option_exposure': exposure, 'errors': {}}
+                for source in sources.values():
+                    if sha256(Path(source['path'])) != source['sha256']:
+                        raise ReportError('读取期间来源发生变化，请重新生成。')
                 statistics_record = base / 'statistics/swap_stock_records' / (snapshot['id'] + '.json')
                 atomic_json(statistics_record, snapshot)
-                record.update(statistics_record=str(statistics_record), report_date=day)
+                record.update(statistics_record=str(statistics_record), report_date=swap['date'],
+                              option_report_date=option['date'])
                 identity = {key: value for key, value in snapshot.items() if key not in ('id', 'created_at')}
                 fingerprint = hashlib.sha256(json.dumps({'version': VERSION, 'snapshot': identity, 'mail': mail},
                                                        ensure_ascii=False, sort_keys=True).encode()).hexdigest()

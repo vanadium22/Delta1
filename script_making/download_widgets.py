@@ -39,7 +39,7 @@ class DownloadsDialog(QDialog):
         self.resize(880, 570)
         layout = QVBoxLayout(self)
         layout.addWidget(label("日报下载", "dialogTitle"))
-        layout.addWidget(label("全部已保存日报集中查看。互换/复核表配对同步；盈亏/策略台首次补近 7 天，之后增量补齐。", "muted", True))
+        layout.addWidget(label("互换与复核表配对同步。盈亏统计回补至上年 12 月 31 日。场外期权同步最近一期 linear 日报。", "muted", True))
         tabs = QTabWidget()
         layout.addWidget(tabs, 1)
         for kind, spec in ALL_REPORTS.items():

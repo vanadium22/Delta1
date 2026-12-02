@@ -14,9 +14,12 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from openpyxl import load_workbook
 from PySide6.QtWidgets import QDialog
 from shared_data.io import file_lock
+from script_making.downloads import archive_path
 from script_making.independent_mail_widgets import IndependentMailDialog
+from script_making.option_exposure import PNG_NAME, XLSX_NAME
 from script_making.pnl_history import load_self_config
 from script_making.statistics import save_config
 from script_making.stock_mail import CONFIG, IMAGE_CID, load_profile, mail_manifest, profile
@@ -35,6 +38,21 @@ class StockMailTests(unittest.TestCase):
     def configure(self):
         save_config(self.service.settings.root, {**self.config, 'to': 'daily@example.invalid', 'cc': 'daily-copy@example.invalid'})
         atomic_json(self.service.settings.root / CONFIG, profile({'to': 'stock@example.invalid', 'cc': 'risk@example.invalid'}))
+        self.option_path = (archive_path(self.service.settings, 'option') / '2026-10-20'
+                            / '场外期权业务日报(2026-10-20)_D1_linear_real.xlsx')
+        samples.workbook(self.option_path, {
+            '风险监控': [[]] * 5 + [
+                ['标的代码', '标的', '交易簿', '总Delta', 'Delta风险敞口'],
+                ['600001.SH', '样例标的', '主簿', -11, -500001],
+                ['600002.SH', '等于边界', '主簿', 40, 500000],
+                ['600003.SH', '负边界', '主簿', -40, -500000],
+            ],
+            '盈亏统计': [[]] * 5 + [
+                ['标的', '交易簿', '当日总盈亏', '总盈亏'],
+                ['样例标的', '另一个簿', 8, 99],
+                ['样例标的', '主簿', -2, 43],
+            ],
+        })
 
     def test_frontend_profiles_are_separate_and_next_run_uses_saved_addresses(self):
         self.configure()
@@ -77,20 +95,29 @@ class StockMailTests(unittest.TestCase):
         self.assertEqual(set(snapshot['config']), {'metric', 'threshold', 'exclusions'})
         msg = BytesParser(policy=policy.default).parsebytes((folder / '邮件草稿.eml').read_bytes())
         parts = [part for part in msg.walk() if part.get_filename()]
-        self.assertEqual(len(parts), 2)
-        self.assertEqual(parts[0].get_filename(), 'swap_stocks.png')
+        self.assertEqual(len(parts), 5)
+        swap_parts = [part for part in parts if part.get_filename() == 'swap_stocks.png']
+        self.assertEqual(len(swap_parts), 2)
+        inline, attached = swap_parts
         self.assertEqual(msg.get_content_type(), 'multipart/mixed')
-        self.assertEqual(parts[0].get_content_disposition(), 'inline')
-        self.assertEqual(str(parts[0].get('Content-ID')), f'<{IMAGE_CID}>')
-        self.assertEqual(parts[1].get_filename(), 'swap_stocks.png')
-        self.assertEqual(parts[1].get_content_disposition(), 'attachment')
-        self.assertIsNone(parts[1].get('Content-ID'))
-        self.assertEqual(parts[1].get_payload(decode=True), (folder / 'swap_stocks.png').read_bytes())
+        self.assertEqual(inline.get_content_disposition(), 'inline')
+        self.assertEqual(str(inline.get('Content-ID')), f'<{IMAGE_CID}>')
+        self.assertEqual(attached.get_content_disposition(), 'attachment')
+        self.assertIsNone(attached.get('Content-ID'))
+        self.assertEqual(attached.get_payload(decode=True), (folder / 'swap_stocks.png').read_bytes())
         self.assertIn(f'src="cid:{IMAGE_CID}"', msg.get_body(('html',)).get_content())
-        self.assertEqual(parts[0].get_payload(decode=True), (folder / 'swap_stocks.png').read_bytes())
+        self.assertEqual(inline.get_payload(decode=True), (folder / 'swap_stocks.png').read_bytes())
+        self.assertEqual(snapshot['option_exposure']['rows'],
+                         [['600001.SH', '样例标的', '43', '-2', '-11', '-500001']])
+        book = load_workbook(folder / XLSX_NAME, read_only=True, data_only=True)
+        try:
+            self.assertEqual([c.value for c in book.active[4]], ['600001.SH', '样例标的', 43, -2, -11, -500001])
+        finally:
+            book.close()
         mail = mail_manifest(folder)['mail']
         self.assertEqual(set(mail['attachments'][0]), {'path', 'size', 'sha256', 'content_id', 'content_type', 'also_attach'})
         self.assertIs(mail['attachments'][0]['also_attach'], True)
+        self.assertEqual({Path(a['path']).name for a in mail['attachments']}, {'swap_stocks.png', PNG_NAME, XLSX_NAME})
         self.assertIn('带符号Delta总敞口金额', mail['body'])
         self.assertIn('不同标的的Delta数量不相加', mail['body'])
         self.assertIsNotNone(msg.get_body(('html',)))
@@ -103,6 +130,8 @@ class StockMailTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotEqual(changed['export_directory'], str(folder))
         self.assertTrue((folder / '邮件草稿.eml').is_file())
+        self.option_path.unlink()
+        self.assertEqual(run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)[0], 2)
 
     def test_negative_boundary_excludes_etfs_and_empty_success_is_distinct_from_read_failure(self):
         self.configure()
@@ -130,6 +159,19 @@ class StockMailTests(unittest.TestCase):
         self.assertNotIn('export_directory', json.loads(stdout.getvalue()))
         self.assertFalse(output.exists())
         self.assertTrue((Path(empty['export_directory']) / '邮件草稿.eml').is_file())
+
+    def test_option_requires_unique_pnl_match(self):
+        self.configure()
+        book = load_workbook(self.option_path)
+        try:
+            book['盈亏统计'].append(['样例标的', '主簿', 3, 4])
+            book.save(self.option_path)
+        finally:
+            book.close()
+        code, record = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
+        self.assertEqual(code, 2, record)
+        self.assertIn('找到 2 个', record['reason'])
+        self.assertNotIn('export_directory', record)
 
     def test_legacy_attachment_cache_is_preserved_but_not_reused_and_bad_cid_is_rejected(self):
         self.configure()
@@ -170,16 +212,18 @@ class StockMailTests(unittest.TestCase):
         with self.assertRaises(ReportError):
             mail_manifest(fresh)
 
-    def test_only_pair_sync_frozen_settings_no_stale_fallback_and_source_change(self):
+    def test_pair_and_option_sync_frozen_settings_no_stale_fallback_and_source_change(self):
         self.configure()
+        kinds = []
         def sync(root, as_of, kind):
-            self.assertEqual(kind, 'pair')
+            kinds.append(kind)
             values = json.loads((root / 'config.local.json').read_text(encoding='utf-8'))
             self.assertEqual(Path(values['data_dir']), self.service.settings.data_path())
-            return {'date': '2026-10-14', 'errors': []}
+            return {'date': '2026-10-14', 'source_latest': '2026-10-20', 'errors': []}
         with patch('script_making.daily_job.sync_once', side_effect=sync):
             code, record = run_once(self.service.settings.root, date(2026, 10, 21))
         self.assertEqual(code, 0, record)
+        self.assertEqual(kinds, ['pair', 'option'])
         with patch('script_making.daily_job.sync_once', return_value={'date': '2026-10-20', 'errors': []}):
             code, record = run_once(self.service.settings.root, date(2026, 10, 21))
         self.assertEqual(code, 2)
@@ -187,7 +231,7 @@ class StockMailTests(unittest.TestCase):
         with patch('script_making.daily_job.sync_once', side_effect=OSError('synthetic offline')):
             self.assertEqual(run_once(self.service.settings.root, date(2026, 10, 21))[0], 2)
         digest = sha256(self.swap_path)
-        with patch('script_making.storage.sha256', side_effect=[digest, 'changed']):
+        with patch('script_making.storage.sha256', side_effect=[digest, sha256(self.option_path), 'changed']):
             code, record = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
         self.assertEqual(code, 2)
         self.assertNotIn('export_directory', record)
@@ -214,7 +258,7 @@ class StockMailTests(unittest.TestCase):
                                  str(self.service.settings.root), '--run', '--local-only', '--as-of',
                                  '2026-10-21', '--wa-output', str(output)], capture_output=True, text=True, encoding='utf-8')
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(len(json.loads(output.read_text(encoding='utf-8'))['mail']['attachments']), 1)
+        self.assertEqual(len(json.loads(output.read_text(encoding='utf-8'))['mail']['attachments']), 3)
         fresh = self.root / 'never-created'
         with redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(main(['--root', str(fresh), '--task-definition']), 0)

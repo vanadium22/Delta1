@@ -137,7 +137,7 @@ class DesktopTests(unittest.TestCase):
     def test_startup_checks_once_and_refresh_does_not_repeat_sync(self):
         self.window._auto_sync_pending = True
         with patch.object(self.service, "start_sync", return_value={"state": "running"}) as start, \
-             patch.object(self.service, "start_download", wraps=self.service.start_download) as download:
+             patch.object(self.service, "start_download", return_value={"state": "idle"}) as download:
             self.window.refresh_catalog()
             deadline = time.monotonic() + 10
             while not start.called and time.monotonic() < deadline:
@@ -150,7 +150,7 @@ class DesktopTests(unittest.TestCase):
             self.window.refresh_catalog()
             self.wait_idle()
             start.assert_called_once()
-            self.assertEqual([call.args[0] for call in download.call_args_list], ["pnl", "strategy"])
+        self.assertEqual([call.args[0] for call in download.call_args_list], ["pnl", "option", "strategy"])
         self.assertIsNotNone(self.window.result)
 
     @classmethod

@@ -276,7 +276,7 @@ def build_snapshot(service, selections, values):
     snapshot["risk_totals"] = combined_risks(snapshot["risks"])
     snapshot["swap_stocks"] = stock_subset(snapshot["risks"]["swap"]) if "swap" in snapshot["risks"] else None
     catalog = service.query_catalog()
-    year = today().year
+    year = date.fromisoformat(selections["pnl"]).year if selections.get("pnl") else today().year
     cache = service.settings.data_path() / "statistics" / "history_cache"
     history = {"year": year, "through": selections.get("pnl"), "limit": None, "points": [], "errors": {}}
     snapshot["history"]["pnl"] = history

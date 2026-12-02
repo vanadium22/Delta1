@@ -25,7 +25,7 @@ def inspect_project(root):
     files = [] if network_data or not base.is_dir() else [str(p.relative_to(base)) for p in base.glob("*/manifest.json")]
     evidence = {}
     if not network_data:
-        for key, status_path in (("pnl", base / "downloads/pnl/status.json"),
+        for key, status_path in (("pnl", base / "downloads/pnl_linear/status.json"),
                                  ("strategy", base / "downloads/strategy/status.json"),
                                  ("daily_job", base / "statistics/daily_runs/latest.json")):
             if status_path.is_file():
@@ -42,7 +42,7 @@ def inspect_project(root):
         "company_interpreter": "待在公司执行本检查确认；源码候选为 D:\\conda\\envs\\swhy_delta1\\python.exe",
         "local_config_present": path.is_file(),
         "sources_configured": {key: bool(os.environ.get("SCRIPT_MAKING_SOURCE", values.get(key)) if key == "source_root" else values.get(key))
-                               for key in ("source_root", "pnl_source", "strategy_source")},
+                               for key in ("source_root", "pnl_source", "strategy_source", "option_source")},
         "data_directory": str(base), "network_data_enumeration_skipped": network_data,
         "local_pair_manifest_count": len(files),
         "observed_execution_metadata": evidence,

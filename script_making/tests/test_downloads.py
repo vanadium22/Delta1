@@ -17,7 +17,7 @@ from script_making.tests.test_reports import fixture
 
 
 def sample(folder, kind, day, body_date=None):
-    name = f"盈亏统计_{day}_new_adjust.xlsx" if kind == "pnl" else f"D1策略台日报_{day}.xlsx"
+    name = f"盈亏统计_{day}_linear_real.xlsx" if kind == "pnl" else f"D1策略台日报_{day}.xlsx"
     if kind == "pnl":
         return fixture(folder / name, "累积盈亏统计", headers=[None, "日期"],
                        rows=[[None, None], [None, body_date or day]])
@@ -42,10 +42,12 @@ class DownloadTests(unittest.TestCase):
     def test_server_prefix_and_annual_override(self):
         values = {"source_root": r"\\example-server\share\jrcx\for_jrcx\OTC-Quant\pybct\mtc\output"}
         path = str(source_path(values, "pnl")).replace("\\", "/")
-        self.assertEqual(path, "//example-server/share/jrcx/for_jrcx/OTC-Quant/pybct/TZQ/盈亏统计_new")
+        self.assertEqual(path, "//example-server/share/jrcx/for_jrcx/OTC-Quant/pybct/TZQ/盈亏统计_linear")
+        legacy = self.source / "盈亏统计_new" / "2026"
+        self.assertEqual(source_path({"pnl_source": str(legacy)}, "pnl"), self.source / "盈亏统计_linear")
         self.assertEqual(source_path({"strategy_source": str(self.source / "2025")}, "strategy"), self.source)
         with self.assertRaisesRegex(ReportError, "服务器前缀"):
-            source_path({}, "pnl")
+            source_path({}, "strategy")
 
     def test_pnl_extended_history_delayed_latest_and_repeated_sync(self):
         for day in ("2026-10-13", "2026-10-14", "2026-10-16", "2026-10-19", "2026-10-21", "2026-10-22"):
@@ -70,15 +72,19 @@ class DownloadTests(unittest.TestCase):
             sample(self.source / "2026", "pnl", day)
         sample(self.source / "2025", "pnl", "2025-12-31")
         sample(self.source / "2026", "pnl", "2026-10-21")
-        result = sync_download(self.settings, "pnl", date(2026, 10, 21))
-        self.assertEqual(result["saved"], days)
+        progress = []
+        result = sync_download(self.settings, "pnl", date(2026, 10, 21), progress=progress.append)
+        self.assertEqual(result["saved"], ["2025-12-31", *days])
+        self.assertTrue(result["year_end_available"])
+        self.assertIn(days[-1], progress[0])
+        self.assertIn("2025-12-31", progress[-1])
         sample(self.source / "2026", "strategy", "2026-09-01")
         sample(self.source / "2026", "strategy", "2026-10-19")
         self.assertEqual(sync_download(self.settings, "strategy", date(2026, 10, 21))["saved"], ["2026-10-19"])
         sample(self.source / "2027", "pnl", "2027-01-04")
         result = sync_download(self.settings, "pnl", date(2027, 1, 5))
         self.assertEqual(result["saved"], ["2027-01-04"])
-        self.assertEqual(len(local_files(archive_path(self.settings, "pnl"), "pnl")), 41)
+        self.assertEqual(len(local_files(archive_path(self.settings, "pnl"), "pnl")), 42)
 
     def test_long_gap_backfill_and_recent_late_arrival(self):
         sample(self.source, "strategy", "2026-10-19")

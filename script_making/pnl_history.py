@@ -1,6 +1,6 @@
 """Independent OTC/group history snapshots and self-addressed mail artifacts."""
 from copy import deepcopy
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from email import policy
 from email.message import EmailMessage
@@ -20,7 +20,8 @@ from .pnl_sectors import amount
 from .storage import ReportError, atomic_json, sha256, timestamp, today
 
 CONFIG_NAME = 'pnl_history.local.json'
-VERSION = 2
+VERSION = 3
+GROUP_CACHE_VERSION = 2
 GROUP_SELECTION = 'original_bold'
 IMAGES = (('otc_pnl.png', 'otc-pnl@self-report', '场外业务合计 · 收益历史'),
           ('groups_pnl.png', 'groups-pnl@self-report', '各组 · 收益历史'))
@@ -47,13 +48,14 @@ def load_self_config(root):
 
 
 def build_history(service, through, config):
-    year = today().year
+    year = date.fromisoformat(through).year
+    start = f'{year - 1}-12-31'
     snapshot = {'id': uuid4().hex, 'created_at': timestamp(), 'kind': 'otc_group_history',
-                'config': self_config(config), 'year': year, 'through': through,
+                'config': self_config(config) if config is not None else None, 'year': year, 'through': through,
                 'group_selection': GROUP_SELECTION,
                 'sources': {}, 'reports': [], 'errors': {}, 'otc': [], 'groups': []}
     entries = sorted((entry for entry in service.query_catalog()['dates']
-                      if 'pnl' in entry['files'] and f'{year}-01-01' <= entry['date'] <= through),
+                      if 'pnl' in entry['files'] and start <= entry['date'] <= through),
                      key=lambda e: e['date'])
     if not entries:
         raise ReportError('截至本次来源日期，没有当年的盈亏统计报表。')
@@ -69,7 +71,7 @@ def build_history(service, through, config):
             path = Path(entry['files']['pnl']['path'])
             digest = sha256(path)
             snapshot['sources'][day] = {'date': day, 'path': str(path), 'sha256': digest}
-            key = hashlib.sha256(f'otc-groups-{VERSION}|{day}|{digest}'.encode()).hexdigest()
+            key = hashlib.sha256(f'otc-groups-{GROUP_CACHE_VERSION}|{day}|{digest}'.encode()).hexdigest()
             cached = cache / (key + '.json')
             data = None
             if cached.is_file():
@@ -113,7 +115,7 @@ def build_history(service, through, config):
             if raw:
                 point.update(current=str(amount(raw['value'], '历史净利润')),
                              source_rows=raw.get('source_rows', [raw['row']]))
-                if previous:
+                if previous and previous['date'][:4] == point['date'][:4]:
                     point.update(change=str(Decimal(point['current']) - Decimal(previous['current'])),
                                  previous_date=previous['date'])
                 previous = point
@@ -136,7 +138,8 @@ def render_history(snapshot):
     from .statistics_export import document, metric_cards
     def panel(points, title):
         latest = points[-1]
-        history = {'year': snapshot['year'], 'through': snapshot['through'], 'points': points, 'errors': snapshot['errors']}
+        current_year = [point for point in points if point['date'].startswith(str(snapshot['year']))]
+        history = {'year': snapshot['year'], 'through': snapshot['through'], 'points': current_year, 'errors': snapshot['errors']}
         body = metric_cards(latest)
         body += chart_html({'history': {'pnl': history}}, title=title,
                            precise_ticks=True,

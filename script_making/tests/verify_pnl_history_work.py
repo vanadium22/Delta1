@@ -58,7 +58,7 @@ def main():
     service.update_settings({'data_dir': str(output / 'synthetic-data'), 'source_root': '', 'pnl_source': '', 'strategy_source': ''})
     for i in range(292):
         day = (date(2026, 1, 1) + timedelta(days=i)).isoformat()
-        sector_book(archive_path(service.settings, 'pnl') / day / f'盈亏统计_{day}_new_adjust.xlsx',
+        sector_book(archive_path(service.settings, 'pnl') / day / f'盈亏统计_{day}_linear_real.xlsx',
                     day, i - 160, option_value=79)  # Deliberately differs from the five industries.
     for kind, day in (('swap', '2026-10-14'), ('strategy', '2026-10-19')):
         path = (service.settings.data_path() / day / filename('swap', day) if kind == 'swap' else
