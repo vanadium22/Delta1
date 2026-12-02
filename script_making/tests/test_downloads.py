@@ -97,6 +97,23 @@ class DownloadTests(unittest.TestCase):
         result = sync_download(self.settings, "strategy", date(2026, 11, 3))
         self.assertIn("2026-10-28", result["saved"])
 
+    def test_pnl_year_end_in_next_year_still_requires_the_workbook_date(self):
+        folder = self.source / "2026" / "12" / "02"
+        sample(folder, "pnl", "2025-12-31", body_date="2026-12-02")
+        cutoff = date(2026, 12, 2)
+        result = sync_download(self.settings, "pnl", cutoff)
+        self.assertFalse(result["year_end_available"])
+        self.assertIn("表内报表日期与文件名不一致", result["errors"][0])
+        sample(folder, "pnl", "2025-12-31")
+        sample(folder, "pnl", "2025-12-30")
+        candidates, errors = discover(self.source, "pnl", date(2025, 12, 30), cutoff)
+        self.assertEqual(list(candidates), [date(2025, 12, 31)])
+        self.assertIn("2025-12-30", errors[0])
+        result = sync_download(self.settings, "pnl", cutoff)
+        self.assertEqual(result["saved"], ["2025-12-31"])
+        self.assertTrue(result["year_end_available"])
+        self.assertFalse(result["errors"])
+
     def test_root_year_month_day_layout_cross_year_and_directory_mismatch(self):
         sample(self.source / "2025" / "12" / "31", "strategy", "2025-12-31")
         sample(self.source / "2026" / "202601" / "20260102", "strategy", "2026-01-02")

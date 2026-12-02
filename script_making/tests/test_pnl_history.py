@@ -131,7 +131,7 @@ class PnlHistoryTests(unittest.TestCase):
         self.service.update_settings({'pnl_source': str(source)})
         for day, scale in (('2025-12-31', 5), ('2026-01-02', 1), ('2026-01-05', 3),
                            ('2026-01-06', 4)):
-            sector_book(source / day[:4] / f'盈亏统计_{day}_linear_real.xlsx', day, scale)
+            sector_book(source / '2026' / f'盈亏统计_{day}_linear_real.xlsx', day, scale)
         code, record = run_once(self.service.settings.root, date(2026, 1, 6), backfill=True)
         self.assertEqual(code, 0, record)
         self.assertEqual(record['state'], 'backfilled')

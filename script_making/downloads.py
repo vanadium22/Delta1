@@ -150,10 +150,12 @@ def _folder_parts(name: str, parent: tuple[int, ...]) -> tuple[int, ...] | None:
 
 
 def discover(root: Path, kind: str, start: date, cutoff: date) -> tuple[dict, list[str]]:
-    return discover_dated(root, start, cutoff, lambda name: file_date(name, kind))
+    return discover_dated(root, start, cutoff, lambda name: file_date(name, kind),
+                          allow_year_end_in_next_year=kind == "pnl")
 
 
-def discover_dated(root, start, cutoff, date_from_name, *, required_dates=None):
+def discover_dated(root, start, cutoff, date_from_name, *, required_dates=None,
+                   allow_year_end_in_next_year=False):
     """Find dated workbooks in flat or date-partitioned sources."""
     candidates, errors = {}, []
     prefixes = None
@@ -174,7 +176,10 @@ def discover_dated(root, start, cutoff, date_from_name, *, required_dates=None):
                 if day:
                     if not (start <= day < cutoff) or (required_dates is not None and day not in required_dates):
                         continue
-                    if parts and (day.year, day.month, day.day)[:len(parts)] != parts:
+                    # The new linear year-end workbook can be filed in its publication year.
+                    year_end_in_next_year = (allow_year_end_in_next_year and (day.month, day.day) == (12, 31)
+                                             and parts[:1] == (day.year + 1,))
+                    if parts and (day.year, day.month, day.day)[:len(parts)] != parts and not year_end_in_next_year:
                         errors.append(f"{path.name} 与来源日期目录不一致，未下载。")
                     elif path.is_file():
                         candidates.setdefault(day, []).append(path)

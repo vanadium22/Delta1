@@ -19,6 +19,8 @@
 
 ## 最近发布
 
+- 2026-12-02 D1 linear 年末盈亏文件可从次年年度目录或其中的日期分区回补。文件名和 Excel 业务日期均需校验通过。[回补说明](script_making/PNL_HISTORY_AUTOMATION.md)。
+
 - 2026-12-02 D1 盈亏统计改用 linear，从最新日期倒序回补到上年 12 月 31 日。原纯个股敞口邮件增加场外期权 linear 敞口 Excel 和图片。[日报交接](script_making/PROJECT_HANDOFF.md)。
 
 - 2026-12-01 指数增强按最新有效的互换方向更正回修历史，重算日收益和累计。用 11 月 24 至 26 日的日报验证，本机 JSON 可追溯更正前后的源行。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
