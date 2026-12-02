@@ -15,7 +15,7 @@ from .statistics_export import detail_table, document, money, save_image, stocks
 from .storage import ReportError, atomic_json
 
 CONFIG = 'stock_mail.local.json'
-VERSION = 3
+VERSION = 4
 IMAGE_CID = 'swap-stocks@stock-report'
 IMAGES = (('swap_stocks.png', IMAGE_CID, '收益互换 · 纯个股敞口'),
           (PNG_NAME, 'option-exposure@stock-report', TITLE))
@@ -71,7 +71,7 @@ def content(snapshot, values):
     if not group['count']:
         body += '\n本次没有达到筛选条件的股票，金额合计为零；来源已成功读取。'
     body += (f"\n\n场外期权 Linear 日报 {option['date']}｜筛选后敞口\n"
-             f"|Delta风险敞口| > {money(option['threshold'])} 元，共 {option['count']} 项。"
+             f"|Delta风险敞口| > {money(option['threshold'])} 元，且总Delta ≠ 0。共 {option['count']} 项。"
              f"带符号敞口合计 {money(option['net'])} 元。\n"
              f"总盈亏合计 {money(option['total'])} 元；当日总盈亏合计 {money(option['daily'])} 元。\n"
              f"总Delta沿用原表单位，明细见正文图片及附件 {XLSX_NAME}。")
@@ -90,7 +90,7 @@ def export(base, snapshot, values):
         save_image(stocks_page(snapshot), folder / 'swap_stocks.png')
         option = snapshot['option_exposure']
         body_html = (f"<p>场外期权 Linear 日报 · {option['date']} · 金额单位：元</p>"
-                     f"<p>|Delta风险敞口| &gt; {money(option['threshold'])}。总Delta沿用原表单位。</p>"
+                     f"<p>|Delta风险敞口| &gt; {money(option['threshold'])} 元，且总Delta ≠ 0。总Delta沿用原表单位。</p>"
                      + detail_table(option, HEADERS))
         save_image(document(TITLE, body_html, snapshot), folder / PNG_NAME)
         save_exposure_table(option, folder / XLSX_NAME)

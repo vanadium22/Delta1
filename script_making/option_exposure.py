@@ -50,6 +50,9 @@ def read_exposure(path, day):
             exposure = decimal_value(raw_exposure, f"场外期权风险监控第 {line} 行 Delta风险敞口")
             if abs(exposure) <= THRESHOLD:
                 continue
+            delta = decimal_value(raw_delta, f"场外期权风险监控第 {line} 行总Delta")
+            if delta == 0:
+                continue
             code = normalize_code(raw_code)
             if not code or not normalized(name) or code in codes:
                 raise ReportError(f"场外期权风险监控第 {line} 行标的代码重复或标识缺失。")
@@ -60,7 +63,6 @@ def read_exposure(path, day):
             pnl_line, raw_total, raw_daily = matches[0]
             total = decimal_value(raw_total, f"场外期权盈亏统计第 {pnl_line} 行总盈亏")
             daily = decimal_value(raw_daily, f"场外期权盈亏统计第 {pnl_line} 行当日总盈亏")
-            delta = decimal_value(raw_delta, f"场外期权风险监控第 {line} 行总Delta")
             selected.append((code, str(name).strip(), total, daily, delta, exposure))
     finally:
         workbook.close()
@@ -84,7 +86,7 @@ def save_exposure_table(exposure, path):
     sheet["A1"].fill = PatternFill("solid", fgColor="185B59")
     sheet.row_dimensions[1].height = 25
     sheet.merge_cells("A2:F2")
-    sheet["A2"] = "绝对 Delta 风险敞口大于 500,000 元。金额以元计，总Delta 沿用源单位。"
+    sheet["A2"] = f"|Delta风险敞口| > {THRESHOLD:,.0f} 元，且总Delta ≠ 0。总Delta 沿用源单位。"
     sheet.append(HEADERS)
     for row in exposure["rows"]:
         sheet.append([*row[:2], *(Decimal(value) for value in row[2:])])

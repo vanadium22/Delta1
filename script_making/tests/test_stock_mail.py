@@ -46,6 +46,8 @@ class StockMailTests(unittest.TestCase):
                 ['600001.SH', '样例标的', '主簿', -11, -500001],
                 ['600002.SH', '等于边界', '主簿', 40, 500000],
                 ['600003.SH', '负边界', '主簿', -40, -500000],
+                ['600004.SH', '零Delta正敞口', '主簿', 0, 900000],
+                ['600005.SH', '零Delta负敞口', '主簿', '0.00', -900000],
             ],
             '盈亏统计': [[]] * 5 + [
                 ['标的', '交易簿', '当日总盈亏', '总盈亏'],
@@ -112,6 +114,7 @@ class StockMailTests(unittest.TestCase):
         book = load_workbook(folder / XLSX_NAME, read_only=True, data_only=True)
         try:
             self.assertEqual([c.value for c in book.active[4]], ['600001.SH', '样例标的', 43, -2, -11, -500001])
+            self.assertIn('总Delta ≠ 0', book.active['A2'].value)
         finally:
             book.close()
         mail = mail_manifest(folder)['mail']
@@ -120,6 +123,7 @@ class StockMailTests(unittest.TestCase):
         self.assertEqual({Path(a['path']).name for a in mail['attachments']}, {'swap_stocks.png', PNG_NAME, XLSX_NAME})
         self.assertIn('带符号Delta总敞口金额', mail['body'])
         self.assertIn('不同标的的Delta数量不相加', mail['body'])
+        self.assertIn('总Delta ≠ 0', mail['body'])
         self.assertIsNotNone(msg.get_body(('html',)))
         code, reused = run_once(self.service.settings.root, date(2026, 10, 21), local_only=True)
         self.assertEqual(code, 0)
