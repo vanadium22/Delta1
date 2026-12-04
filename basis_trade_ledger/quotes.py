@@ -151,7 +151,7 @@ class MarketQuotes:
             self.client = None
 
     def refresh(self, codes, *, force=False, on_cached=None, saved_closes=None, cache_only=False, allow_wind=True,
-                subscribe=True):
+                subscribe=True, subscription_codes=None):
         from dashboard.marketdata.quote_quality import quote_quality
         from dashboard.session_clock import market_phase
         from index_strategy.instant_dld.reader import RealtimeReader
@@ -161,8 +161,16 @@ class MarketQuotes:
         phase = (self.phase or market_phase)(at)
         continuous = phase['continuous']
         codes = tuple(sorted({c for c in codes if supported(c)}))
-        registered = self.subscription.publish(root, codes, at) if continuous and subscribe else False
         if not continuous or not subscribe:
+            subscription_codes = ()
+        elif subscription_codes is None:
+            subscription_codes = codes
+        else:
+            subscription_codes = tuple(code for code in codes if code in subscription_codes)
+        registered = False
+        if subscription_codes:
+            registered = self.subscription.publish(root, subscription_codes, at)
+        else:
             self.subscription.close()
         if not codes:
             return QuoteUpdate({}, {}, [], '请填写带交易所后缀的实际标的代码')
@@ -215,7 +223,7 @@ class MarketQuotes:
             missing = [s for s in codes if s not in live]
             if missing:
                 reason = self.retry_message if not cache_only and self.retry_at > monotonic() else ''
-                subscription_status = '已登记看板订阅' if registered else '订阅目录不可写' if subscribe else ''
+                subscription_status = '已登记看板订阅' if registered else '订阅目录不可写' if subscription_codes else ''
                 labels = []
                 for symbol in missing[:4]:
                     raw = rows.get(symbol)

@@ -1,10 +1,11 @@
 {
   "module": "basis_trade_ledger",
-  "release_date": "2026-11-27",
+  "release_date": "2026-12-04",
   "release_stage": "local-validation",
   "excel_exchange_version": 1,
   "realtime_poll_seconds": 3,
   "automatic_market_default": true,
+  "automatic_market_active_groups_only": true,
   "dashboard_consumer_subscriptions": true,
   "portfolio_position_details": true,
   "portfolio_etf_borrow_limits": true,

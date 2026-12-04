@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
@@ -16,7 +17,7 @@ from .excel import workbook_preview
 from .excel_exchange import export_exchange
 from .hedge import hedge_size, projected_borrow
 from .model import SHANGHAI, calculate, group_config, now, revalue, trade_data
-from .portfolio import borrow_capacity, daily_trades, daily_trades_text, filtered, group_rollup, index_section, portfolio_values
+from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, daily_trades_text, filtered, group_rollup, index_section, portfolio_values
 from .quotes import MarketQuotes, compatible_marks, local_closes
 from .store import Ledger, data_paths
 from .wind_close import WIND_CLOSE, download_closes
@@ -677,3 +678,111 @@ w = Wind()
             values, error = download_closes(self.CODES, '2026-11-24', {'overview_wind_python': sys.executable}, sdk.parent)
         self.assertFalse(error)
         self.assertEqual(values, {self.CODES[1]: 108})
+
+
+class DesktopQuoteScopeTest(unittest.TestCase):
+    def setUp(self):
+        from index_strategy.instant_dld.consumer_quotes import requested_codes
+
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        env = patch.dict('os.environ', QT_QPA_PLATFORM='offscreen', SWHY_DASHBOARD_LOCAL_ROOT=str(root / 'profile'))
+        env.start()
+        self.addCleanup(env.stop)
+
+        from .desktop import LedgerWindow, application
+
+        self.app = application()
+        self.paths = DataPaths.for_repo(root)
+        self.ledger = Ledger(root / 'ledger.sqlite')
+        self.group = self.ledger.create(CONFIG)
+        self.ledger.save_trade(self.group, fills('买基差'), 'posted')
+        self.window = LedgerWindow(self.ledger, self.paths)
+        self.addCleanup(self.close_window)
+        clock = RealtimeTest.CLOCK
+        subscription_root = self.paths.root / 'market' / 'index_futures' / 'dashboard' / 'realtime'
+        self.subscribed = lambda: set(requested_codes(subscription_root, clock))
+        for market in (self.window.market, self.window.portfolio_market):
+            client = Mock()
+            client.fetch.return_value = {'status': 'timeout'}
+            market.clock = lambda at=clock: at
+            market.phase = lambda _: {'continuous': True}
+            market.client_factory = Mock(return_value=client)
+            market.refresh = Mock(wraps=market.refresh)
+
+    def drain_quotes(self):
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            self.app.processEvents()
+            if self.window.quote_job is None and self.window.portfolio_job is None:
+                return
+            sleep(0.01)
+        self.fail('后台行情请求未结束')
+
+    def close_window(self):
+        self.window.close()
+        self.drain_quotes()
+
+    def test_detail_unsubscribes_on_full_close_and_resumes_with_a_draft(self):
+        window = self.window
+        window.select_group(self.group)
+        self.drain_quotes()
+        codes = {CONFIG[key] for key in ('etf', 'futures', 'index')}
+        self.assertEqual(self.subscribed(), codes)
+
+        window.editor.direction.setCurrentText('卖基差')
+        for field, value in dict(shares='100', etf_price='4', lots='2', futures_price='112').items():
+            window.editor.fields[field].setText(value)
+        window.market.refresh.reset_mock()
+        window.refresh_quotes()
+        window.refresh_quotes()
+        window.editor.post.click()
+        self.drain_quotes()
+        window.market.refresh.assert_called_once()
+        self.assertEqual(self.subscribed(), set())
+        self.assertEqual(len(window.rows), 2)
+        window.market.refresh.reset_mock()
+        window.poll_market()
+        window.tabs.setCurrentWidget(window.hedge_scroll)
+        self.drain_quotes()
+        window.market.refresh.assert_not_called()
+
+        window.refresh_button.click()
+        self.drain_quotes()
+        self.assertTrue(window.market.refresh.call_args.kwargs['force'])
+        self.assertEqual(self.subscribed(), set())
+
+        window.editor.draft.click()
+        window.poll_market()
+        self.drain_quotes()
+        self.assertEqual(self.subscribed(), codes)
+
+    def test_portfolio_excludes_closed_reference_and_keeps_shared_code(self):
+        closed_etf, closed_index = '510500.SH', '000905.SH'
+        closed = self.ledger.create(dict(CONFIG, name='已平仓', etf=closed_etf, index=closed_index))
+        self.ledger.save_trade(closed, fills('买基差'), 'posted')
+        self.ledger.save_trade(closed, fills('卖基差'), 'posted')
+        window = self.window
+        window.populate_groups()
+        window.show_portfolio(ALL_GROUPS)
+        self.drain_quotes()
+
+        page = window.portfolio_page
+        page.tabs.setCurrentWidget(page.borrow_page)
+        page.hedge_etf.setCurrentIndex(page.hedge_etf.findData(closed_etf))
+        self.drain_quotes()
+        self.assertEqual(window.portfolio_hedge_selection(), (closed, closed_etf))
+        codes = {CONFIG['etf'], CONFIG['futures']}
+        self.assertEqual(window.portfolio_market.refresh.call_args.args[0], codes)
+        self.assertEqual(self.subscribed(), codes)
+
+        page.hedge_refresh.click()
+        self.drain_quotes()
+        self.assertEqual(window.portfolio_market.refresh.call_args.args[0], codes | {closed_etf, closed_index})
+        self.assertEqual(self.subscribed(), codes)
+
+        window.filter_status = 'closed'
+        window.poll_market()
+        self.drain_quotes()
+        self.assertEqual(self.subscribed(), set())

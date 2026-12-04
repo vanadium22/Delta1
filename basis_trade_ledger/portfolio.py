@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from dashboard.native.instruments import UNDERLYINGS
 
-from .model import DIRECTIONS, LEGS, ZERO, calculate, now, revalue
+from .model import DIRECTIONS, LEGS, ZERO, calculate, group_is_active, now, revalue
 from .quotes import effective_marks
 from .wind_close import WIND_CLOSE, WIND_LOCAL_CLOSE
 
@@ -28,8 +28,7 @@ def group_rollup(config, trades, quotes, closes):
     result = calculate(config, trades, {})
     result.pop('rows')
     posted = sum(trade['status'] == 'posted' for trade in trades)
-    draft = len(trades) - posted
-    active = bool(result['etf'].quantity or result['futures'].quantity or draft or not posted)
+    active = group_is_active(result, posted=posted, drafts=len(trades) - posted)
     days = set()
     daily = defaultdict(lambda: dict(count=0, etf=ZERO, futures=ZERO, turnover=ZERO, fills={}))
     undated = 0

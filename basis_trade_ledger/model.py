@@ -194,6 +194,10 @@ def calculate(config, trades, quotes):
                    basis={key: total / weight if weight else None for key, (total, weight) in basis_totals.items()}), quotes)
 
 
+def group_is_active(result, *, posted, drafts):
+    return bool(result['etf'].quantity or result['futures'].quantity or drafts or not posted)
+
+
 def revalue(config, result, quotes):
     etf, futures = result['etf'], result['futures']
     multiplier = Decimal(config['multiplier'])

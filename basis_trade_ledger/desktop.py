@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QGridLayout, 
 from script_making.desktop_theme import STYLE
 
 from .hedge_widget import HedgePage
-from .model import LEGS, calculate, date_time, now, number, revalue
+from .model import LEGS, calculate, date_time, group_is_active, now, number, revalue
 from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, filtered, index_section, portfolio_values, section_title
 from .portfolio_widget import DailyTradesPage, PortfolioFilters, PortfolioPage
 from .quotes import POLL_MS, MarketQuotes, compatible_marks, effective_marks, newer_closes
@@ -93,6 +93,7 @@ class LedgerWindow(QMainWindow):
         super().__init__()
         self.ledger, self.paths = ledger, paths
         self.group_id = None
+        self.group_active = False
         self.config = self.audit = None
         self.rows = []
         self.job = None
@@ -104,6 +105,7 @@ class LedgerWindow(QMainWindow):
         self.portfolio_scope = None
         self.portfolio_records = None
         self.portfolio_update = None
+        self.portfolio_hedge_update = None
         self.portfolio_limits = {}
         self.portfolio_capacity = {}
         self.portfolio_generation = 0
@@ -409,6 +411,8 @@ class LedgerWindow(QMainWindow):
             return
         refresh = self.group_id != group_id
         self.portfolio_scope = None
+        if not self.portfolio_job:
+            self.portfolio_market.subscription.close()
         if not refresh:
             self.edit_group_button.setEnabled(True)
             self.delete_group_button.setEnabled(True)
@@ -421,7 +425,10 @@ class LedgerWindow(QMainWindow):
                 self.refresh_quotes(force=False)
             return
         self.group_id = group_id
+        self.group_active = False
+        self.refresh_pending = False
         self.market_update = self.market_by_group.get(self.group_id)
+        self.quote_status.setToolTip('')
         self.editor.reset()
         self.editor_error.hide()
         self.tabs.setCurrentIndex(0)
@@ -456,7 +463,9 @@ class LedgerWindow(QMainWindow):
     def show_portfolio(self, section):
         if self.portfolio_scope != section:
             self.portfolio_page.show_hedge_choices([], [], refresh=False)
+            self.portfolio_hedge_update = None
         self.portfolio_scope = section
+        self.release_detail_subscription()
         self.portfolio_update = None
         daily = section == TODAY_TRADES
         if daily:
@@ -506,18 +515,24 @@ class LedgerWindow(QMainWindow):
             codes = {row['config'][leg] for row in selected for leg in LEGS[:2] if row['result'][leg].quantity}
             reference = next((row for row in current if hedge and row['config']['id'] == hedge[0]), None)
             priced = selected
-            if reference:
+            subscription_codes = None
+            if reference and (reference['active'] or force):
                 cfg = reference['config']
-                codes.update(filter(None, (hedge[1], cfg['futures'], index_section(cfg))))
+                if not reference['active']:
+                    subscription_codes = codes
+                codes = codes.union(filter(None, (hedge[1], cfg['futures'], index_section(cfg))))
                 priced = [*selected, reference]
+            if not codes:
+                self.portfolio_market.subscription.close()
+                return current, None, limits
             stored = {}
             for row in priced:
                 for mark in newer_closes(list(row['closes'].values()), stored):
                     stored[mark['code']] = mark
-            quotes = (self.portfolio_market.refresh(codes, force=force, saved_closes=stored, cache_only=not automatic,
-                                                    allow_wind=automatic, subscribe=automatic) if codes else None)
-            if quotes:
-                quotes.closes = [*stored.values(), *quotes.closes]
+            quotes = self.portfolio_market.refresh(codes, force=force, saved_closes=stored, cache_only=not automatic,
+                                                   allow_wind=automatic, subscribe=automatic,
+                                                   subscription_codes=subscription_codes)
+            quotes.closes = [*stored.values(), *quotes.closes]
             return current, quotes, limits
 
         task = self.portfolio_job = Task(load, self)
@@ -534,6 +549,8 @@ class LedgerWindow(QMainWindow):
             if self.closing:
                 self.close()
                 return
+            if self.portfolio_scope is None:
+                self.portfolio_market.subscription.close()
             scope_changed = (scope, status, period) != (self.portfolio_scope, self.filter_status, self.filter_period)
             outdated = generation != self.portfolio_generation or scope_changed
             if task.error:
@@ -547,6 +564,10 @@ class LedgerWindow(QMainWindow):
             if not outdated:
                 rebuild_sidebar = self.portfolio_records is None
                 self.portfolio_records, self.portfolio_update, self.portfolio_limits = task.result
+                if force and hedge and self.portfolio_update and any(
+                    row['config']['id'] == hedge[0] and not row['active'] for row in self.portfolio_records
+                ):
+                    self.portfolio_hedge_update = hedge, self.portfolio_update
                 if rebuild_sidebar:
                     self.render_group_list()
                 self.render_portfolio()
@@ -612,13 +633,18 @@ class LedgerWindow(QMainWindow):
         if not same_etf:
             quotes.pop('etf', None)
             config['base_shares'] = None
-        for update in (self.market_by_group.get(cfg['id']), self.portfolio_update):
-            quotes = effective_marks(config, quotes, update, now())
+        manual = None
+        if not record['active'] and self.portfolio_hedge_update and self.portfolio_hedge_update[0] == selection:
+            manual = self.portfolio_hedge_update[1]
+        at = now()
+        for update in (self.market_by_group.get(cfg['id']), manual, self.portfolio_update):
+            quotes = effective_marks(config, quotes, update, at)
         page.hedge_empty.setText('沿用参考组的期货合约和乘数，按计划数量换算。')
         page.hedge_empty.setVisible(not same_etf)
         capacity = self.portfolio_capacity.get(etf, {'used': 0, 'limit': None})
         page.hedge.set_context(selection, config, record['result'] if same_etf else None, quotes, capacity)
-        page.hedge.status.setToolTip(self.portfolio_update.message if self.portfolio_update else '')
+        update = manual or self.portfolio_update
+        page.hedge.status.setToolTip(update.message if update else '')
 
     def detail_hedge_active(self):
         return self.portfolio_scope is None and self.group_id is not None and self.tabs.currentWidget() == self.hedge_scroll
@@ -627,7 +653,8 @@ class LedgerWindow(QMainWindow):
         if self.detail_hedge_active():
             self.update_detail_borrow()
             self.request_portfolio()
-            self.refresh_quotes()
+            if self.group_active:
+                self.refresh_quotes()
 
     def update_detail_borrow(self):
         if self.detail_hedge_active():
@@ -672,7 +699,21 @@ class LedgerWindow(QMainWindow):
         self.config, trades, self.base_quotes, self.audit = self.ledger.open_group(self.group_id)
         self.saved_closes = self.ledger.closing_marks(self.group_id)
         self.quotes = self.effective_quotes()
-        self.result = result = calculate(self.config, trades, self.quotes)
+        result = calculate(self.config, trades, self.quotes)
+        posted = sum(row['status'] == 'posted' for row in trades)
+        drafts = len(trades) - posted
+        was_active = self.group_active
+        self.group_active = group_is_active(result, posted=posted, drafts=drafts)
+        if was_active and not self.group_active:
+            self.clear_group_quotes(self.group_id)
+            self.quotes = self.effective_quotes()
+            result = revalue(self.config, result, self.quotes)
+        if not self.group_active and self.market_update is None:
+            self.quote_status.setToolTip('交易组已结束，已停止自动查询行情')
+        elif self.group_active and not was_active:
+            self.quote_status.setToolTip('')
+        self.release_detail_subscription()
+        self.result = result
         self.rows = result['rows']
         self.title.setText(self.config['name'])
         self.recent.setText('最近打开 · ' + self.config['name'])
@@ -682,8 +723,7 @@ class LedgerWindow(QMainWindow):
         self.edit_group_button.setEnabled(True)
         self.delete_group_button.setEnabled(True)
         self.render_result(result)
-        posted = sum(row['status'] == 'posted' for row in self.rows)
-        self.trade_count.setText(f'组内流水   ·   已入账 {posted}   ·   草稿 {len(trades) - posted}')
+        self.trade_count.setText(f'组内流水   ·   已入账 {posted}   ·   草稿 {drafts}')
         self.trade_table.clearSelection()
         self.trade_table.setCurrentCell(-1, -1)
         self.trade_table.fill([trade_display(row) for row in self.rows])
@@ -790,6 +830,7 @@ class LedgerWindow(QMainWindow):
 
     def clear_group_quotes(self, group_id):
         self.quote_generation += 1
+        self.refresh_pending = False
         self.market_by_group.pop(group_id, None)
         self.market_update = None
         self.quote_status.setToolTip('')
@@ -808,6 +849,7 @@ class LedgerWindow(QMainWindow):
             return
         self.clear_group_quotes(group_id)
         self.group_id = self.config = None
+        self.release_detail_subscription()
         self.editor.reset()
         self.editor_error.hide()
         self.populate_groups()
@@ -1052,8 +1094,12 @@ class LedgerWindow(QMainWindow):
         else:
             self.request_portfolio()
 
+    def release_detail_subscription(self):
+        if not self.quote_job and (self.group_id is None or not self.group_active or self.portfolio_scope is not None):
+            self.market.subscription.close()
+
     def refresh_quotes(self, *, force=True):
-        if not self.group_id or self.closing:
+        if not self.group_id or self.closing or self.portfolio_scope is not None or not (self.group_active or force):
             return
         if self.quote_job:
             self.refresh_pending |= force
@@ -1062,7 +1108,7 @@ class LedgerWindow(QMainWindow):
         generation = self.quote_generation
         codes = sorted({self.config[leg] for leg in LEGS if self.config[leg]})
         saved_closes = self.saved_closes.copy()
-        subscribe = force or self.auto_quotes.isChecked()
+        subscribe = self.group_active and (force or self.auto_quotes.isChecked())
         self.refresh_button.setEnabled(False)
 
         def refresh():
@@ -1105,7 +1151,7 @@ class LedgerWindow(QMainWindow):
                     if group_id == self.group_id and (force or changed and (wind or '待实时价' in task.result.message)):
                         message = task.result.message if wind else f'{task.result.message} · 实时 {live}/{len(codes)}'
                         self.statusBar().showMessage(message, 6500)
-                elif task.error:
+                elif task.error and group_id == self.group_id:
                     self.quote_status.setToolTip(task.error)
                     if force:
                         self.statusBar().showMessage('行情读取失败：' + task.error, 6500)
@@ -1113,13 +1159,14 @@ class LedgerWindow(QMainWindow):
                 self.statusBar().showMessage(str(exc), 10000)
             finally:
                 task.deleteLater()
+                self.release_detail_subscription()
                 if self.closing:
                     self.close()
                 elif self.refresh_pending or ((group_id != self.group_id or generation != self.quote_generation)
                                               and self.auto_quotes.isChecked() and self.portfolio_scope is None):
                     pending, self.refresh_pending = self.refresh_pending, False
                     self.refresh_quotes(force=pending)
-                elif not self.auto_quotes.isChecked():
+                elif not self.group_active or not self.auto_quotes.isChecked():
                     QTimer.singleShot(31000, self.render_current_quotes)
 
         task.finished.connect(finished)

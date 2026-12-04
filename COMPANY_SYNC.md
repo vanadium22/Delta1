@@ -19,6 +19,8 @@
 
 ## 最近发布
 
+- 2026-12-04 基差台账对已结束组停止自动查价。所需相同代码的存续组继续刷新，历史组可手动刷新一轮。公司更新后正常重开台账。[台账交接](basis_trade_ledger/PROJECT_HANDOFF.md)。
+
 - 2026-12-02 D1 日报统计将期权 linear 敞口图和 Excel 加入邮件末尾。首图中 pnl1 组汇总置于风险观察前，风险表增加期权行和三份日报合计。[日报交接](script_making/PROJECT_HANDOFF.md)。
 
 - 2026-12-02 同封敞口邮件的期权 linear 明细增加「总Delta」非零条件。12 月 1 日真实样表由 20 条筛至 7 条。[敞口说明](script_making/STOCK_EXPOSURE_AUTOMATION.md)。
