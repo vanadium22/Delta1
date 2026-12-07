@@ -12,7 +12,9 @@ from openpyxl import load_workbook
 from script_making.downloads import report_day
 from shared_data.io import atomic_json, sha256
 
-from .index_positions import POSITION_FIELDS, daily_index_exposure, index_code, index_position, snapshot_positions
+from .index_positions import (
+    LONG, SHORT, SWAP_SIDES, POSITION_FIELDS, daily_index_exposure, index_code, index_position, snapshot_positions,
+)
 from .ledger import ZERO, rounded, total
 from .series import SERIES_FILENAME, load_series
 from .strategy_pnl import WORKBOOK_ERRORS
@@ -27,7 +29,7 @@ HISTORY_START = "2026-03-04"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
-SNAPSHOT_CACHE_VERSION = 3
+SNAPSHOT_CACHE_VERSION = 4
 PNL_METRICS = {"customer": "指增空头", "otc_hedge": "场外对冲", "on_exchange_hedge": "5524 场内对冲",
                "all_hedges": "所有对冲", "business_total": "指数增强合计"}
 KEY_FIELDS = ("业务日", "合约编号", "标的物代码")
@@ -64,10 +66,10 @@ def label(value):
 
 
 def row_group(row, code, quant_desk):
-    direction = label(row["我方资产方向"]), label(row["我方利率方向"])
-    if direction == ("空头", "支付") and code in CUSTOMER_INDEXES and "ETF" not in label(row["标的物名称"]).upper():
+    side = SWAP_SIDES.get(swap_direction(row))
+    if side == SHORT and code in CUSTOMER_INDEXES and "ETF" not in label(row["标的物名称"]).upper():
         return "customer"
-    if direction == ("多头", "收取") and quant_desk:
+    if side == LONG and quant_desk:
         return "otc_hedge"
     return None
 
@@ -105,9 +107,11 @@ def read_snapshot(report):
             amounts = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS) if group else ()
             currency = label(row["交易货币"]).upper()
             contract = label(row["合约编号"])
-            if index_code(code):
+            swap_side = SWAP_SIDES.get(swap_direction(row))
+            if swap_side and index_code(code):
                 key = (contract or f"缺合约编号@{number}", code)
-                position_row = index_position(row, tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS))
+                index_amounts = amounts if group else tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
+                position_row = index_position(row, index_amounts, swap_side)
                 if not contract or (key in index_positions and index_positions[key] != position_row):
                     side = position_row[1] if key not in index_positions or index_positions[key][1] == position_row[1] else None
                     position_row = (position_row[0], side, None, False, None, None, None, None)

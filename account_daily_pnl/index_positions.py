@@ -10,6 +10,7 @@ from .ledger import ZERO, total
 
 LONG, SHORT = "多头", "空头"
 SIDES = (SHORT, LONG)
+SWAP_SIDES = {(LONG, "收取"): LONG, (SHORT, "支付"): SHORT}
 INDEX_CODES = {"IH": "000016.SH", "IF": "000300.SH", "IC": "000905.SH", "IM": "000852.SH"}
 INDEX_NAMES = dict(zip(INDEX_CODES.values(), ("上证50", "沪深300", "中证500", "中证1000")))
 MARKET = "标的市值"
@@ -39,18 +40,17 @@ def text_amount(amount):
     return str(amount) if amount is not None else None
 
 
-def index_position(row, amounts):
+def index_position(row, amounts, side):
     start = report_day(row.get("起始日"))
     quantity, factor, principal, market = map(decimal_value, (row[QUANTITY], row.get(FACTOR),
                                                               row[PRINCIPAL], row.get(MARKET)))
     units = ZERO if quantity == ZERO else (abs(quantity * factor) if quantity is not None and factor and factor > 0 else None)
-    side = str(row["我方资产方向"] or "").strip()
     if str(row["交易货币"] or "").strip().upper() != "CNY":
         units = principal = market = None
         amounts = (None,) * len(amounts)
     settled = (units == principal == market == ZERO and all(value == ZERO for value in amounts[2:]))
     balance = total(amounts)
-    return (str(row["标的物名称"] or "").strip(), side if side in SIDES else None,
+    return (str(row["标的物名称"] or "").strip(), side,
             start.isoformat() if start else None, settled, text_amount(units),
             text_amount(abs(principal) if principal is not None else None),
             text_amount(abs(market) if market is not None else None), text_amount(balance))
@@ -63,7 +63,9 @@ def snapshot_positions(snapshot, revisions):
     for contract, code, name, side, start, settled, units, principal, market, balance in snapshot["index_positions"]:
         if (contract, code) in revisions and side is not None:
             _, audit = revisions[contract, code]
-            side = audit["corrected_direction"][0]
+            side = SWAP_SIDES.get(tuple(audit["corrected_direction"]))
+            if side is None:
+                continue
             balance = text_amount(total(list(map(decimal_value, audit["corrected_amounts"]))))
         records[contract, code] = (name, side, start, settled, units, principal, market, balance)
     return records

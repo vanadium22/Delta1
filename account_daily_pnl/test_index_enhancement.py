@@ -243,14 +243,21 @@ class IndexEnhancementTests(unittest.TestCase):
                           for item in report["direction_revisions"]], [(day, days[3], 4, 4) for day in days[1:3]])
         self.assertEqual(report["history_sources"][days[1]]["sha256"], sha256(paths[days[1]]))
 
-    def test_all_index_rows_count_special_shorts_and_non_quant_longs(self):
+    def test_all_indexes_require_matching_asset_and_rate_directions(self):
         columns = (*VALUATION_COLUMNS, *POSITION_FIELDS)
         short = {**row("S", "921446.CSI", values=(0, 0, -30, -4)), "标的乘数": 1, MARKET: 1100}
-        long = {**row("L", "921446.CSI", "多头", "支付", values=(0, 0, 25, -5)), "标的乘数": 1, MARKET: 1100}
+        long = {**row("L", "921446.CSI", "多头", "收取", values=(0, 0, 25, -5)), "标的乘数": 1, MARKET: 1100}
+        wrong_side = [
+            {**long, "合约编号": "WRONG-LONG", "我方利率方向": "支付"},
+            {**short, "合约编号": "WRONG-SHORT", "我方利率方向": "收取"},
+            {**short, "合约编号": "MISSING-RATE", "我方利率方向": None},
+        ]
         stock = {**row("STOCK", "000001.SZ"), "标的乘数": 1, MARKET: 1100}
         future = {**row("F", "IM2612.CFE"), "标的乘数": 200, MARKET: 11000000, "起始日": "2026-11-24"}
-        prior = self.report("2026-11-23", [short, long, stock], columns=columns)
-        after = self.report("2026-11-24", [short, {**long, EARNINGS_COLUMNS[2]: 65}, stock, future], columns=columns)
+        prior = self.report("2026-11-23", [short, long, stock, *wrong_side], columns=columns)
+        changed_wrong_side = [{**entry, EARNINGS_COLUMNS[2]: 500} for entry in wrong_side]
+        after = self.report("2026-11-24", [short, {**long, EARNINGS_COLUMNS[2]: 65}, stock, future, *changed_wrong_side],
+                            columns=columns)
         before, _ = read_snapshot(prior)
         current, _ = read_snapshot(after)
         result = daily_index_exposure(snapshot_positions(current, {}), snapshot_positions(before, {}), after["date"])

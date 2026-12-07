@@ -350,7 +350,7 @@ def write_position_sheet(book, days, snapshots, account_positions, swap_exposure
 
     sheet.append([plain_cell(sheet, SHEET_NAME, header=True)])
     sheet.append(["5526 差额＝5526 实盘 − 策略台 DOB 日报。图上单侧有数据时可单独查看。"])
-    sheet.append(["5524 按我方方向汇总同指数全部互换，场内 5524 另列后加总。缺基础数据的差额或合计留空。"])
+    sheet.append(["5524 场外取同指数的多头＋收取、空头＋支付。场内 5524 按持仓方向另列后加总。"])
     links = []
     for col, name in zip("ABC", (DIFFERENCE_SHEET, INDEX_5526_SHEET, INDEX_5524_SHEET)):
         cell = plain_cell(sheet, name, header=True)
