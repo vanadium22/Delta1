@@ -180,7 +180,7 @@ def value_days(root, days, selected, targets, baseline, config, funding, no_wind
 
 
 def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
-                   only_day=False, log_detail=False, allow_fallback=False):
+                   only_day=False, log_detail=False, allow_fallback=False, include_positions=True):
     funding = funding_config(config, root / "inputs" / "账户总权益.xlsx")
     trading_dates = set(days) | {BASE_DAY}
     dated_inputs = funding["movements"].keys() | funding["equity"].keys()
@@ -209,8 +209,8 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
     report_state = read_json(report_state_path, {})
     all_summaries = []
     account_positions = {}
-    if full_history:
-        from .position_reconciliation import account_close
+    if full_history and include_positions:
+        from .position_reconciliation import account_close, exchange_trade_cash
 
     performance = Performance(funding, compound=full_history)
     for day in sorted(targets):
@@ -218,8 +218,15 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
         overview = performance.apply([row.copy() for row in data["rows"]])
         if day not in selected:
             continue
-        if full_history:
-            account_positions[day] = account_close(data["detail"], cache["days"][day]["frame"])
+        if full_history and include_positions:
+            entry = cache["days"][day]
+            frame = entry["frame"]
+            if "5524_trade_cash" not in entry:
+                has_5524_trades = any(account == "5524" for account, _, _ in frame["movements"])
+                entry["5524_trade_cash"] = (exchange_trade_cash(read_source(root / "flows" / f"{day}.xlsx", "flow", day))
+                                           if has_5524_trades else {})
+            previous_5524 = account_positions.get(frame["previous_date"], {}).get("5524")
+            account_positions[day] = account_close(data["detail"], frame, entry["5524_trade_cash"], previous_5524)
         output_path = outputs / f"场内账户_{day}.xlsx"
         tables = [("账户统计", SUMMARY, list(sheet_rows(overview))),
                   ("持仓明细", POSITIONS, data["detail"]), ("数据检查", DETAIL_STATUS, data["checks"])]
@@ -369,7 +376,8 @@ def run(args, root, outputs, now):
             return 2
     account_day, positions = export_reports(root, outputs, days, {target} if args.only_day else set(days), baseline,
                                             config, args.no_wind, only_day=args.only_day, allow_fallback=automatic,
-                                            log_detail=getattr(args, "wind_log_detail", False))
+                                            log_detail=getattr(args, "wind_log_detail", False),
+                                            include_positions=not args.skip_strategy)
     if not (args.only_day or args.skip_strategy):
         from .index_enhancement import publish_index_enhancement
 

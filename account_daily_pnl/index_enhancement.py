@@ -12,6 +12,7 @@ from openpyxl import load_workbook
 from script_making.downloads import report_day
 from shared_data.io import atomic_json, sha256
 
+from .index_positions import POSITION_FIELDS, daily_index_exposure, index_code, index_position, snapshot_positions
 from .ledger import ZERO, rounded, total
 from .series import SERIES_FILENAME, load_series
 from .strategy_pnl import WORKBOOK_ERRORS
@@ -26,8 +27,7 @@ HISTORY_START = "2026-03-04"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
-MARKET_VALUE = "标的市值"
-EXPOSURE_FIELDS = ("标的物名称", "标的名义本金额", MARKET_VALUE)
+SNAPSHOT_CACHE_VERSION = 3
 PNL_METRICS = {"customer": "指增空头", "otc_hedge": "场外对冲", "on_exchange_hedge": "5524 场内对冲",
                "all_hedges": "所有对冲", "business_total": "指数增强合计"}
 KEY_FIELDS = ("业务日", "合约编号", "标的物代码")
@@ -72,19 +72,13 @@ def row_group(row, code, quant_desk):
     return None
 
 
-def exposure_values(row):
-    name, principal, market = (row.get(field) for field in EXPOSURE_FIELDS)
-    amounts = (decimal_value(value) for value in (principal, market)) if label(row["交易货币"]).upper() == "CNY" else (None, None)
-    return [label(name), *(str(value) if value is not None else None for value in amounts)]
-
-
 def read_snapshot(report):
     path = Path(report["path"])
     fingerprint = sha256(path)
     if fingerprint != report["sha256"]:
         raise ReportError("估值文件在校验后发生变化，请重新运行。")
     records = {}
-    exposure = {}
+    index_positions = {}
     issues = []
     duplicates = 0
     internal_shorts = 0
@@ -97,8 +91,7 @@ def read_snapshot(report):
         header = next(rows, ())
         columns = valuation_columns(iter((header,)))
         normalized = tuple(label(value) for value in header)
-        if normalized.count(MARKET_VALUE) == 1:
-            columns[MARKET_VALUE] = normalized.index(MARKET_VALUE)
+        columns.update({field: normalized.index(field) for field in POSITION_FIELDS if normalized.count(field) == 1})
         has_rows = False
         for number, cells in enumerate(rows, 3):
             if not any(cell is not None for cell in cells):
@@ -112,6 +105,14 @@ def read_snapshot(report):
             amounts = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS) if group else ()
             currency = label(row["交易货币"]).upper()
             contract = label(row["合约编号"])
+            if index_code(code):
+                key = (contract or f"缺合约编号@{number}", code)
+                position_row = index_position(row, tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS))
+                if not contract or (key in index_positions and index_positions[key] != position_row):
+                    side = position_row[1] if key not in index_positions or index_positions[key][1] == position_row[1] else None
+                    position_row = (position_row[0], side, None, False, None, None, None, None)
+                    issues.append(f"第 {number} 行指数合约 {code} 缺编号或重复内容冲突。")
+                index_positions[key] = position_row
             if group and not (contract and code):
                 raise ReportError(f"「{VALUATION_SHEET}」第 {number} 行缺少合约编号或标的物代码。")
             if not (contract and code):
@@ -125,13 +126,9 @@ def read_snapshot(report):
                 if group or previous[0]:
                     if record != previous:
                         raise ReportError(f"「{VALUATION_SHEET}」第 {previous_number}、{number} 行的合约标的重复且内容不同。")
-                    if decimal_value(exposure[key][3]) != decimal_value(exposure_values(row)[2]):
-                        exposure[key][3] = None
                     duplicates += 1
                 continue
             records[key] = (record, number)
-            if group:
-                exposure[key] = [group, *exposure_values(row)]
             internal_shorts += group == "customer" and quant_desk
             hedge_outside_indexes += group == "otc_hedge" and code not in CUSTOMER_INDEXES
         if not has_rows:
@@ -163,7 +160,7 @@ def read_snapshot(report):
                 "internal_customer_rows": internal_shorts, "hedge_outside_indexes": hedge_outside_indexes,
                 "amounts": {group: [amount_text(value) for value in values] for group, values in subtotals.items()},
                 "totals": {group: amount_text(total(list(values))) for group, values in subtotals.items()}, "issues": issues,
-                "position_exposure": [[*key, *fields] for key, fields in exposure.items()]}
+                "index_positions": [[*key, *fields] for key, fields in index_positions.items()]}
     return snapshot, positions
 
 
@@ -183,7 +180,6 @@ def read_revision_rows(snapshot, keys):
             rows.close()
             return {}
         columns = {field: header.index(field) for field in REVISION_COLUMNS}
-        columns.update({field: header.index(field) for field in EXPOSURE_FIELDS if header.count(field) == 1})
         contract_col, code_col = (columns[field] for field in ("合约编号", "标的物代码"))
         for number, row in enumerate(rows, 3):
             if len(row) <= max(contract_col, code_col):
@@ -316,7 +312,6 @@ def revision_plan(sources, rules, notes, cache_root):
                 audit = {"date": day, "correction_date": corrected, "contract": key[0], "instrument": key[1],
                          "row": number, "correction_row": correction_row, "to_group": group,
                          "source_direction": side, "corrected_direction": swap_direction(reference),
-                         "exposure": exposure_values(row),
                          "corrected_amounts": [str(value) for value in amounts]}
                 pending.append((day, ((group, False, amounts if group else ()), audit)))
         except WORKBOOK_ERRORS as exc:
@@ -326,27 +321,6 @@ def revision_plan(sources, rules, notes, cache_root):
             for day, entry in pending:
                 plan.setdefault(day, {})[key] = entry
     return plan
-
-
-def otc_exposure(snapshot, revisions):
-    if snapshot is None:
-        return None
-    records = {(contract, code): (group, name, principal, market)
-               for contract, code, group, name, principal, market in snapshot["position_exposure"]}
-    for key, (_, audit) in revisions.items():
-        records[key] = (audit["to_group"], *audit["exposure"])
-    names, amounts = {}, {}
-    for (_, code), (group, name, principal, market) in records.items():
-        if group is None or decimal_value(principal) == decimal_value(market) == ZERO:
-            continue
-        names[code] = name or names.get(code, "")
-        sides = amounts.setdefault(code, [[], [], [], []])
-        side = GROUPS.index(group)
-        for field, values in ((principal, sides[side]), (market, sides[side + 2])):
-            value = decimal_value(field)
-            values.append(abs(value) if value is not None else None)
-    return {code: [names[code], *(amount_text(total(values)) for values in sides)]
-            for code, sides in amounts.items()}
 
 
 def otc_changes(current_positions, anchor_positions, *, rollover_positions=None):
@@ -449,7 +423,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
         try:
             saved = json.loads(cached_file.read_text(encoding="utf-8"))
             snapshot = saved["snapshot"]
-            if (saved["version"] == 2 and saved["identity"] == identity and snapshot["date"] == day
+            if (saved["version"] == SNAPSHOT_CACHE_VERSION and saved["identity"] == identity and snapshot["date"] == day
                     and (expected_sha is None or expected_sha == snapshot["sha256"])):
                 positions = {tuple(key): (None, False, ()) for key in saved["other_keys"]}
                 positions.update({(contract, code): (group, settled, tuple(map(decimal_value, values)))
@@ -466,7 +440,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
     if cached_file:
         selected = [[*key, group, settled, [str(value) if value is not None else None for value in values]]
                     for key, (group, settled, values) in positions.items() if group]
-        atomic_json(cached_file, {"version": 2, "identity": identity, "snapshot": snapshot,
+        atomic_json(cached_file, {"version": SNAPSHOT_CACHE_VERSION, "identity": identity, "snapshot": snapshot,
                                   "positions": selected, "other_keys": [list(k) for k, v in positions.items() if not v[0]]})
     return snapshot, positions
 
@@ -566,12 +540,19 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     previous = end_of_year if previous_day == year_anchor else (None, {})
     comparison = common_otc = None
     timeline = []
-    exposure_by_day = {day: otc_exposure(timeline_day(day)[0], plan.get(day, {})) for day in prior_days}
+    exposure_by_day = {}
+    prior_index_positions = None
+    for day in prior_days:
+        index_positions = snapshot_positions(timeline_day(day)[0], plan.get(day, {}))
+        exposure_by_day[day] = daily_index_exposure(index_positions, prior_index_positions, day)
+        prior_index_positions = index_positions
     direction_revisions = [entry[1] for entry in plan.get(year_anchor, {}).values()]
     for index, day in enumerate(days):
         snapshot, positions = timeline_day(day)
         revisions = plan.get(day, {}) if snapshot else {}
-        exposure_by_day[day] = otc_exposure(snapshot, revisions)
+        index_positions = snapshot_positions(snapshot, revisions)
+        exposure_by_day[day] = daily_index_exposure(index_positions, prior_index_positions, day)
+        prior_index_positions = index_positions
         if revisions:
             positions = positions | {key: entry[0] for key, entry in revisions.items()}
             direction_revisions.extend(entry[1] for entry in revisions.values())

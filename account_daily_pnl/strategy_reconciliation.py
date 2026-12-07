@@ -12,7 +12,7 @@ from .ledger import rounded, total
 from .series import SERIES_FILENAME, load_series
 from .sources import write_book
 from .strategy_pnl import (
-    CONFIRMATION_FIELD, CONFIRMATION_PREFIX, DESK, ETF, FUTURES, INDEX_ETF, OTHER_ETF, SNAPSHOT_VERSION, STOCK,
+    CONFIRMATION_FIELD, CONFIRMATION_PREFIX, DESK, ETF, FUTURES, INDEX_ETF, OTHER_ETF, POSITION_VERSION, SNAPSHOT_VERSION, STOCK,
     WORKBOOK_ERRORS, source_reports, summarize,
 )
 
@@ -66,14 +66,15 @@ def load_snapshots(paths, days, cache_path, account_days):
             is_candidate = latest is None and day in account_days
             needs_detail = day in detail_days
             if (not is_candidate and isinstance(previous, dict)
-                    and "futures_positions" in previous
+                    and previous.get("position_version") == POSITION_VERSION
                     and (not needs_detail or "rollover" in previous and "etf_by_instrument" in previous)
                     and previous.get("source_sha256") == sha256(paths[day])):
                 snapshots[day] = previous
                 continue
             report = summarize(paths[day], include_rollover=needs_detail, include_positions=True)
             snapshots[day] = {"source_sha256": report["source_sha256"], "totals": report["totals"],
-                              "unclassified": len(report["unclassified"]), "futures_positions": report["futures_positions"]}
+                              "unclassified": len(report["unclassified"]), "futures_positions": report["futures_positions"],
+                              "position_version": POSITION_VERSION}
             if needs_detail:
                 snapshots[day]["etf_by_instrument"] = report["etf_by_instrument"]
                 snapshots[day]["rollover"] = report["rollover"]

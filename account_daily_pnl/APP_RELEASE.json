@@ -22,6 +22,7 @@
   "strategy_reconciliation_chart_metrics": ["原始 Excel 总收益", "使用 5526 的总收益", "Excel 股指期货", "5526 实盘净盈亏", "差额（5526 − Excel 股指期货）"],
   "strategy_reconciliation_history": ["历史累计", "ETF跨年核对"],
   "strategy_position_reconciliation_sheet": "持仓与敞口对账",
+  "strategy_position_detail_sheets": ["5526差异明细", "5526分指数敞口", "5524指数多空"],
   "account_date_policy": "latest-valued-day-with-continuous-flows-on-automatic-runs",
   "strategy_report_date_policy": "latest-readable-with-same-day-5526-pnl-through-account-cutoff",
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",

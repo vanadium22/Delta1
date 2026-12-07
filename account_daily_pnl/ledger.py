@@ -50,6 +50,28 @@ def net(position):
     return position[0] - position[1]
 
 
+def trade_amounts(code, row):
+    factor = multiplier(code)
+    qty, price = money(row["dealAmount"]), money(row["dealPrice"])
+    side, flag = row["direction"], row["openClose"]
+    if qty <= 0 or price <= 0 or side not in {"BUYER", "SELLER"}:
+        raise ValueError("成交数量、价格或买卖方向无效。")
+    gross = money(row["dealBalance"])
+    if gross <= 0 or abs(gross - qty * price * factor) > Decimal("0.05"):
+        raise ValueError("成交金额和数量、价格、乘数无法对账。")
+    if row["fee"] is None:
+        fee = (money(row["dealBalanceWithFee"]) - gross) * (1 if side == "BUYER" else -1)
+    else:
+        fee = money(row["fee"])
+    if fee < 0:
+        raise ValueError("成交费用为负。")
+    if row["dealBalanceWithFee"] is not None:
+        expected = gross + fee if side == "BUYER" else gross - fee
+        if abs(money(row["dealBalanceWithFee"]) - expected) > Decimal("0.01"):
+            raise ValueError("费后金额与成交金额、费用无法对账。")
+    return qty, side, flag, gross, fee
+
+
 @dataclass
 class Movement:
     buys: Decimal = ZERO
@@ -157,24 +179,7 @@ class Ledger:
                    book_issues, fee_issues)
 
     def trade(self, account, code, row, move):
-        factor = multiplier(code)
-        qty, price = money(row["dealAmount"]), money(row["dealPrice"])
-        side, flag = row["direction"], row["openClose"]
-        if qty <= 0 or price <= 0 or side not in {"BUYER", "SELLER"}:
-            raise ValueError("成交数量、价格或买卖方向无效。")
-        gross = money(row["dealBalance"])
-        if gross <= 0 or abs(gross - qty * price * factor) > Decimal("0.05"):
-            raise ValueError("成交金额和数量、价格、乘数无法对账。")
-        if row["fee"] is None:
-            fee = (money(row["dealBalanceWithFee"]) - gross) * (1 if side == "BUYER" else -1)
-        else:
-            fee = money(row["fee"])
-        if fee < 0:
-            raise ValueError("成交费用为负。")
-        if row["dealBalanceWithFee"] is not None:
-            expected = gross + fee if side == "BUYER" else gross - fee
-            if abs(money(row["dealBalanceWithFee"]) - expected) > Decimal("0.01"):
-                raise ValueError("费后金额与成交金额、费用无法对账。")
+        qty, side, flag, gross, fee = trade_amounts(code, row)
         long, short = self.positions.get((account, code), NO_POSITION)
         if code.endswith(".CFE"):
             if flag not in {"OPEN", "CLOSE"}:

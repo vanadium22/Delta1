@@ -1,8 +1,8 @@
-"""Daily positions and signed nominal exposure in the strategy workbook."""
+"""Write daily 5526 differences and 5524 index exposure to the strategy workbook."""
 
 from datetime import date
 from decimal import Decimal
-import re
+from typing import NamedTuple
 
 from openpyxl.chart import LineChart, Reference
 from openpyxl.chart.axis import ChartLines, DateAxis
@@ -10,110 +10,168 @@ from openpyxl.chart.layout import Layout, ManualLayout
 from openpyxl.chart.shapes import GraphicalProperties
 from openpyxl.drawing.line import LineProperties
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.hyperlink import Hyperlink
 
-from .ledger import POSITIONS, ZERO, rounded, total
+from .baseline import ACCOUNT_IDS
+from .index_positions import INDEX_NAMES, SHORT, LONG, SIDES, decimal_value, index_code
+from .ledger import POSITIONS, ZERO, rounded, total, trade_amounts
 from .sources import plain_cell
-from .strategy_pnl import ETF, INDEXES, classify
 
 
 SHEET_NAME = "持仓与敞口对账"
-FUTURES_INDEXES = {"IH": INDEXES["50"], "IF": INDEXES["300"], "IC": INDEXES["500"], "IM": INDEXES["1000"]}
-CASH_INDEXES = {"000016.SH": INDEXES["50"], "000300.SH": INDEXES["300"],
-                "000905.SH": INDEXES["500"], "000852.SH": INDEXES["1000"]}
-DETAIL_FIELDS = tuple(POSITIONS.index(field) for field in ("账户", "标的", "期末多仓", "期末空仓", "日终价格", "乘数"))
+DIFFERENCE_SHEET = "5526差异明细"
+INDEX_5526_SHEET = "5526分指数敞口"
+INDEX_5524_SHEET = "5524指数多空"
+DETAIL_FIELDS = tuple(POSITIONS.index(field) for field in (
+    "账户", "标的", "期初多仓", "期初空仓", "期末多仓", "期末空仓", "前日价格", "日终价格", "乘数",
+))
 COLORS = ("2874A6", "C64740", "178264", "9B6B32", "8256A6", "3A8796", "546276", "C46391")
 WAN = Decimal(10000)
 LOTS = Decimal("0.000001")
 DATE_FORMAT = "yyyy-mm-dd"
 MONEY_FORMAT = "#,##0.00"
+QTY_FORMAT = "#,##0.0000"
 
 
-def account_close(detail, frame):
-    """Keep closing sides and the valuation inputs used by the daily account report."""
+class AccountPosition(NamedTuple):
+    long: Decimal
+    short: Decimal
+    long_mark: Decimal | None
+    short_mark: Decimal | None
+    factor: int | None
+    long_pnl: Decimal | None
+    short_pnl: Decimal | None
+
+
+def exchange_trade_cash(rows):
+    cash = {}
+    for row in rows:
+        code = str(row["instrumentId"]).upper()
+        if ACCOUNT_IDS.get(row["tradeAccount"]) != "5524" or row["type"] != "TRADE" or not futures_index(code):
+            continue
+        sides = cash.setdefault(code, [ZERO, ZERO])
+        if sides is None:
+            continue
+        try:
+            _, trade_side, flag, gross, fee = trade_amounts(code, row)
+            if flag not in {"OPEN", "CLOSE"} or row["currencyCode"] != "CNY":
+                raise ValueError("成交开平或币种缺项")
+        except ValueError:
+            cash[code] = None
+            continue
+        is_buy = trade_side == "BUYER"
+        is_short = is_buy == (flag == "CLOSE")
+        sides[0 if is_short else 1] += (gross if not is_buy else -gross) - fee
+    return cash
+
+
+def mark(quantity, price, factor):
+    return ZERO if not quantity else (quantity * price * factor if price is not None and factor else None)
+
+
+def account_close(detail, frame, trade_cash, previous_positions=None):
+    """Use the account report marks and allocate trading cash by the futures open/close side."""
     positions = {account: None if frame["persistent_issues"].get(account) else {} for account in ("5526", "5524")}
     for row in detail:
-        account, code, long, short, price, factor = (row[i] for i in DETAIL_FIELDS)
-        if account not in positions or positions[account] is None or long == short == ZERO:
+        account, code, old_long, old_short, long, short, previous, price, factor = (row[i] for i in DETAIL_FIELDS)
+        if account not in positions or positions[account] is None or not futures_index(code):
             continue
-        if min(long, short) < ZERO:
+        if min(old_long, old_short, long, short) < ZERO:
             positions[account] = None
             continue
-        unit = price * factor if price is not None and factor is not None else None
-        marked = tuple(ZERO if not qty else qty * unit if unit is not None else None for qty in (long, short))
-        positions[account][code] = (long, short, *marked)
+        long_mark, short_mark = mark(long, price, factor), mark(short, price, factor)
+        long_pnl = short_pnl = None
+        if account == "5524":
+            cash = trade_cash.get(code, (ZERO, ZERO))
+            if cash is not None:
+                old_long_mark, old_short_mark = mark(old_long, previous, factor), mark(old_short, previous, factor)
+                last = (previous_positions or {}).get(code)
+                if last is not None and (old_long, old_short) == (last.long, last.short):
+                    if old_long_mark is None:
+                        old_long_mark = last.long_mark
+                    if old_short_mark is None:
+                        old_short_mark = last.short_mark
+                long_pnl = total([long_mark, negative(old_long_mark), cash[1]])
+                short_pnl = total([negative(short_mark), old_short_mark, cash[0]])
+        if long or short or account == "5524":
+            positions[account][code] = AccountPosition(long, short, long_mark, short_mark, factor, long_pnl, short_pnl)
     return positions
 
 
 def futures_index(code):
-    return FUTURES_INDEXES[code[:2]] if re.fullmatch(r"(IF|IH|IC|IM)\d{4}\.CFE", code) else None
+    return index_code(code) if code.endswith(".CFE") else None
 
 
-def marked_value(value, sign=1):
-    return rounded(value * sign / WAN) if value is not None else None
+def negative(value):
+    return -value if value is not None else None
 
 
 def difference(actual, report):
-    return actual - report if actual is not None and report is not None else None
+    return total([actual, negative(report)])
+
+
+def in_wan(value):
+    return value / WAN if value is not None else None
 
 
 def net_5526(actual, report):
-    if actual is not None:
-        actual = {code: (long - short, difference(long_value, short_value))
-                  for code, (long, short, long_value, short_value) in actual.items() if futures_index(code)}
-    if report is not None:
-        report = {code: tuple(Decimal(v) if v is not None else None for v in pair) for code, pair in report.items()}
-    differences = {}
-    for code in sorted((actual or {}).keys() | (report or {}).keys()):
-        aqty, amark = actual.get(code, (ZERO, ZERO)) if actual is not None else (None, None)
-        rqty, rmark = report.get(code, (ZERO, ZERO)) if report is not None else (None, None)
-        qty, mark = difference(aqty, rqty), difference(amark, rmark)
-        differences[code] = (rqty, aqty, qty.quantize(LOTS) if qty is not None else None, rmark, amark, rounded(mark))
-    known = actual is not None and report is not None
-    qty_diffs = [row[2] for row in differences.values()]
-    mark_diffs = [row[5] for row in differences.values()]
-    status = "；".join(message for missing, message in (
-        (actual is None, "5526 场内日终持仓待核"),
-        (report is None, "策略台日报期货持仓待核"),
-        (known and (None in qty_diffs or None in mark_diffs), "合约数量或日终估值待核"),
-    ) if missing)
-    counts = tuple(sum(bool(value) for value in values) if known and None not in values else None
-                   for values in (qty_diffs, mark_diffs))
-    return differences, counts, total(mark_diffs) if known else None, status
+    actual_positions = None if actual is None else {
+        code: (position.long - position.short,
+               ZERO if position.long == position.short else difference(position.long_mark, position.short_mark))
+        for code, position in actual.items()
+    }
+    report_positions = None if report is None else {
+        code: tuple(map(decimal_value, pair)) for code, pair in report.items()
+    }
+    rows = {}
+    for code in sorted((actual_positions or {}).keys() | (report_positions or {}).keys()):
+        aqty, amark = actual_positions.get(code, (ZERO, ZERO)) if actual_positions is not None else (None, None)
+        rqty, rmark = report_positions.get(code, (ZERO, ZERO)) if report_positions is not None else (None, None)
+        qty, exposure = difference(aqty, rqty), difference(amark, rmark)
+        rows[code] = (rqty, aqty, qty.quantize(LOTS) if qty is not None else None, rmark, amark, rounded(exposure))
+    return rows
 
 
-def index_label(code, name=""):
-    group, index = classify(code, name)
-    return (futures_index(code) or CASH_INDEXES.get(code) or (index if group == ETF else None)
-            or (f"{name} {code}" if name else code))
+def strategy_index_totals(rows, report_available, actual_available, index=None):
+    rows = [row for code, row in rows.items() if index is None or futures_index(code) == index]
+    report = total([row[3] for row in rows]) if report_available else None
+    actual = total([row[4] for row in rows]) if actual_available else None
+    return report, actual, difference(actual, report)
 
 
-def otc_by_index(swap, labels):
-    if swap is None:
-        return None
-    grouped = {}
-    for code, (_, *amounts) in swap.items():
-        grouped.setdefault(labels[code], []).append(
-            tuple(Decimal(value) if value is not None else None for value in amounts))
-    return {index: tuple(map(total, zip(*rows))) for index, rows in grouped.items()}
-
-
-def exchange_by_index(positions, labels):
+def exchange_by_index(positions):
     if positions is None:
         return None
     grouped = {}
-    for code, (_, _, long, short) in positions.items():
-        grouped.setdefault(labels.get(code) or index_label(code), []).append((short, long))
-    return {index: tuple(map(total, zip(*rows))) for index, rows in grouped.items()}
+    for code, position in positions.items():
+        code = futures_index(code)
+        if code is None:
+            continue
+        for side, lots, marked, pnl in (
+            (SHORT, position.short, position.short_mark, position.short_pnl),
+            (LONG, position.long, position.long_mark, position.long_pnl),
+        ):
+            units = lots * position.factor if position.factor else (ZERO if not lots else None)
+            grouped.setdefault((code, side), []).append((lots, units, marked, pnl))
+    return {key: tuple(map(total, zip(*rows))) for key, rows in grouped.items()}
 
 
-def exposure_5524(otc, exchange, index):
-    short_principal, long_principal, short_otc, long_otc = (
-        otc.get(index, (ZERO,) * 4) if otc is not None else (None,) * 4
+def combine_5524(index, side, swap, exchange, same_otc_dates):
+    if swap is None:
+        units = principal = otc_mark = otc_pnl = None
+    else:
+        index_amounts = swap.get(index)
+        units, principal, otc_mark, otc_pnl = map(decimal_value, index_amounts[side]) if index_amounts else (ZERO,) * 4
+        if not same_otc_dates:
+            otc_pnl = None
+    lots, exchange_units, exchange_mark, exchange_pnl = (
+        exchange.get((index, side), (ZERO,) * 4) if exchange is not None else (None,) * 4
     )
-    short_exchange, long_exchange = exchange.get(index, (ZERO, ZERO)) if exchange is not None else (None, None)
-    short, long = total([short_otc, short_exchange]), total([long_otc, long_exchange])
-    return (short_principal, long_principal, difference(long_principal, short_principal),
-            short_otc, long_otc, short_exchange, long_exchange, short, long, difference(long, short))
+    sign = -1 if side == SHORT else 1
+    quantities = (units, lots, exchange_units, total([units, exchange_units]), principal, otc_mark,
+                  exchange_mark, total([otc_mark, exchange_mark]))
+    return (*(value * sign if value is not None else None for value in quantities),
+            otc_pnl, exchange_pnl, total([otc_pnl, exchange_pnl]))
 
 
 def append_table(sheet, start, headers, rows, formats):
@@ -123,6 +181,16 @@ def append_table(sheet, start, headers, rows, formats):
         sheet.append([plain_cell(sheet, value, number_format=fmt) for value, fmt in zip(row, formats)])
         end += 1
     return end
+
+
+def detail_sheet(book, name, headers, rows, formats, widths):
+    sheet = book.create_sheet(name)
+    sheet.freeze_panes = "D2"
+    sheet.sheet_view.showGridLines = False
+    for col, width in enumerate(widths, 1):
+        sheet.column_dimensions[get_column_letter(col)].width = width
+    end = append_table(sheet, 1, headers, rows, formats)
+    sheet.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{end}"
 
 
 def line_chart(sheet, title, axis_title, series_count, first, last, anchor, tick_days):
@@ -153,7 +221,7 @@ def line_chart(sheet, title, axis_title, series_count, first, last, anchor, tick
         series.graphicalProperties.line.solidFill = color
         series.graphicalProperties.line.width = 24000
         series.marker.symbol = "circle"
-        series.marker.size = 2
+        series.marker.size = 3
         series.marker.graphicalProperties.solidFill = color
         series.marker.graphicalProperties.line.solidFill = color
     sheet.add_chart(chart, anchor)
@@ -164,103 +232,145 @@ def write_position_sheet(book, days, snapshots, account_positions, swap_exposure
     sheet.sheet_view.showGridLines = False
     sheet.sheet_view.zoomScale = 85
     sheet.sheet_format.defaultRowHeight = 15
-    for col, width in enumerate((14, 42, 17, 17, 17, 17, 17, 17, 25, 19, 19, 20, 42), 1):
+    for col, width in enumerate((14, 40, 18, 18, 18, 18, 18, 18, 20), 1):
         sheet.column_dimensions[get_column_letter(col)].width = width
 
     dates = {day: date.fromisoformat(day) for day in days}
-    strategy = {day: net_5526(account_positions.get(day, {}).get("5526"),
-                              snapshots.get(day, {}).get("futures_positions")) for day in days}
-    swap_names = {}
+    actual = {day: account_positions.get(day, {}).get("5526") for day in days}
+    report = {day: snapshots.get(day, {}).get("futures_positions") for day in days}
+    strategy = {day: net_5526(actual[day], report[day]) for day in days}
+    strategy_groups = {day: {index: strategy_index_totals(strategy[day], report[day] is not None,
+                                                         actual[day] is not None, index)
+                             for index in (None, *INDEX_NAMES)} for day in days}
+    exchange = {day: exchange_by_index(account_positions.get(day, {}).get("5524")) for day in days}
+    names = {}
     for day in days:
-        for code, (name, *_) in (swap_exposure.get(day) or {}).items():
-            if name or code not in swap_names:
-                swap_names[code] = name
-    labels = {code: index_label(code, name) for code, name in swap_names.items()}
-    otc = {day: otc_by_index(swap_exposure.get(day), labels) for day in days}
-    exchange = {day: exchange_by_index(account_positions.get(day, {}).get("5524"), labels) for day in days}
-    active_indexes = {index for values in (*otc.values(), *exchange.values()) for index in (values or {})}
-    indexes = [index for index in INDEXES.values() if index in active_indexes]
-    indexes += sorted(active_indexes - set(indexes))
-    index_rows = {day: {index: exposure_5524(otc[day], exchange[day], index) for index in indexes} for day in days}
-    index_totals = {day: tuple(map(total, zip(*rows.values()))) if rows else exposure_5524(otc[day], exchange[day], "汇总")
-                    for day, rows in index_rows.items()}
+        names.update({code: values["name"] for code, values in (swap_exposure.get(day) or {}).items()})
+    active = set(names) | {code for grouped in exchange.values() for code, _ in (grouped or {})}
+    indexes = [code for code in INDEX_NAMES if code in active] + sorted(active - INDEX_NAMES.keys())
+    index_names = {code: INDEX_NAMES.get(code, names.get(code, code)) for code in indexes}
+    pairs = {}
+    previous = None
+    for day in days:
+        same_otc_dates = swap_exposure.get(previous) is not None and swap_exposure.get(day) is not None
+        pairs[day] = {(code, side): combine_5524(code, side, swap_exposure.get(day), exchange[day], same_otc_dates)
+                      for code in indexes for side in SIDES}
+        previous = day
 
-    blocks = []
+    def sums(day, keys, metric):
+        return total([pairs[day][key][metric] for key in keys])
 
-    def plot(title, axis, labels, data):
-        blocks.append((title, axis, ("交易日", *labels), data))
+    def plot(title, labels, data, axis="万元"):
+        data = list(data)
+        if any(value is not None for row in data for value in row[1:]):
+            blocks.append((title, axis, ("交易日", *labels), data))
+        else:
+            absent_charts.append(title)
 
-    plot("5526 · 日终差异合约数", "合约数", ("净仓数量不同", "净敞口不同"),
-         [(dates[day], *strategy[day][1]) for day in days])
-    plot("5526 · 净名本敞口差额汇总", "万元", ("实盘 − 策略台",),
-         [(dates[day], marked_value(strategy[day][2])) for day in days])
-    plot("5524 · 日终市值敞口汇总", "万元", ("净敞口", "空头", "多头"),
-         [(dates[day], *(marked_value(index_totals[day][i], sign)
-                         for i, sign in ((9, 1), (7, -1), (8, 1)))) for day in days])
-    plot("5524 · 场外名义本金敞口汇总", "万元", ("净本金", "空头", "多头"),
-         [(dates[day], *(marked_value(index_totals[day][i], sign)
-                         for i, sign in ((2, 1), (0, -1), (1, 1)))) for day in days])
+    blocks, absent_charts = [], []
+    for code in (None, *INDEX_NAMES):
+        suffix = INDEX_NAMES[code] if code else "全账户股指期货"
+        plot(f"5526 · {suffix}净名本", ("Excel", "5526", "差额"),
+             ((dates[day], *map(in_wan, strategy_groups[day][code])) for day in days))
 
-    for prefix, index in FUTURES_INDEXES.items():
-        contracts = sorted({code for rows, *_ in strategy.values() for code, row in rows.items()
-                            if code.startswith(prefix) and (row[2] or row[5])})
-        for start in range(0, len(contracts), len(COLORS)):
-            batch = contracts[start:start + len(COLORS)]
-            for field, metric, unit in ((2, "持仓数量差额", "手"), (5, "名本敞口差额", "万元")):
-                values = []
-                for day, (rows, _, _, status) in strategy.items():
-                    data = [rows[code][field] if code in rows else (None if status else ZERO) for code in batch]
-                    if unit == "万元":
-                        data = list(map(marked_value, data))
-                    values.append((dates[day], *data))
-                plot(f"5526 · {index}合约{metric}", unit, batch, values)
+    def comparison_count(day):
+        rows = strategy[day]
+        return tuple(sum(bool(row[field]) for row in rows.values())
+                     if report[day] is not None and actual[day] is not None
+                     and all(row[field] is not None for row in rows.values()) else None for field in (2, 5))
 
-    for index in indexes:
-        plot(f"5524 · {index}日终市值敞口", "万元", ("净敞口", "空头", "多头"),
-             [(dates[day], *(marked_value(index_rows[day][index][i], sign)
-                             for i, sign in ((9, 1), (7, -1), (8, 1)))) for day in days])
+    plot("5526 · 日终差异合约数", ("净仓数量不同", "净名本不同"),
+         ((dates[day], *comparison_count(day)) for day in days), "合约数")
 
-    data_row = 5 + 17 * ((len(blocks) + 1) // 2)
+    for code in (None, *indexes):
+        title = "全部指数" if code is None else f"{index_names[code]} {code}"
+        keys = {side: [(index, side) for index in (indexes if code is None else [code])] for side in SIDES}
+        for metric, label in ((7, "日终市值敞口"), (10, "单日净收益")):
+            def values():
+                for day in days:
+                    if not indexes:
+                        yield dates[day], None, None, None
+                        continue
+                    short, long = (sums(day, keys[side], metric) for side in SIDES)
+                    yield dates[day], in_wan(short), in_wan(long), in_wan(total([short, long]))
+            plot(f"5524 · {title}{label}", ("空头", "多头", "合计"), values())
+
+    def detail_5526():
+        for day in days:
+            for code, values in strategy[day].items():
+                if any(values[field] is None or values[field] != ZERO for field in (2, 5)):
+                    missing = ["Excel" if values[0] is None or values[3] is None else "",
+                               "5526" if values[1] is None or values[4] is None else ""]
+                    status = "、".join(filter(None, missing))
+                    yield dates[day], code, INDEX_NAMES[futures_index(code)], *values, f"{status}数量或名本待核" if status else ""
+
+    def summary_5526():
+        for day in days:
+            for code, amounts in strategy_groups[day].items():
+                status = "；".join(label for value, label in zip(amounts[:2], ("Excel名本待核", "5526名本待核")) if value is None)
+                yield dates[day], INDEX_NAMES[code] if code else "合计", *map(rounded, amounts), status
+
+    def detail_5524():
+        for day in days:
+            for code in (None, *indexes):
+                for side in (*SIDES, "净额"):
+                    keys = [(index, direction) for index in (indexes if code is None else [code])
+                            for direction in (SIDES if side == "净额" else (side,))]
+                    amounts = [sums(day, keys, col) for col in range(11)] if keys else [None] * 11
+                    if code is None:
+                        amounts[:4] = [None] * 4
+                    status = "；".join(label for missing, label in (
+                        (swap_exposure.get(day) is None, "缺互换估值"),
+                        (exchange[day] is None, "5524待核"),
+                        (swap_exposure.get(day) is not None and amounts[8] is None, "场外日收益待核"),
+                        (exchange[day] is not None and amounts[9] is None, "5524日收益待核"),
+                        (code is not None and swap_exposure.get(day) is not None and exchange[day] is not None
+                         and amounts[3] is None, "数量或乘数待核"),
+                        (swap_exposure.get(day) is not None and exchange[day] is not None and amounts[7] is None,
+                         "日终名本待核"),
+                    ) if missing)
+                    shown = [rounded(value) if i >= 4 else value for i, value in enumerate(amounts)]
+                    yield dates[day], code or "汇总", index_names.get(code, "全部指数"), side, *shown, status
+
+    detail_sheet(book, DIFFERENCE_SHEET,
+                 ("交易日", "合约", "指数", "Excel净仓（手）", "5526净仓（手）", "数量差（手）",
+                  "Excel名本（元）", "5526名本（元）", "名本差（元）", "状态"),
+                 detail_5526(), (DATE_FORMAT, None, None, *([QTY_FORMAT] * 3), *([MONEY_FORMAT] * 3), None),
+                 (14, 17, 16, 18, 18, 18, 20, 20, 20, 40))
+    detail_sheet(book, INDEX_5526_SHEET,
+                 ("交易日", "指数", "Excel名本（元）", "5526名本（元）", "名本差（元）", "状态"), summary_5526(),
+                 (DATE_FORMAT, None, *([MONEY_FORMAT] * 3), None), (14, 18, 21, 21, 21, 44))
+    detail_sheet(book, INDEX_5524_SHEET,
+                 ("交易日", "指数代码", "指数名称", "方向", "场外数量（指数单位）", "5524手数",
+                  "5524数量（指数单位）", "合计数量（指数单位）", "场外本金（元）",
+                  "场外日终市值（元）", "5524日终名本（元）", "合计日终敞口（元）",
+                  "场外当日收益（元）", "5524当日收益（元）", "合计当日收益（元）", "状态"),
+                 detail_5524(), (DATE_FORMAT, None, None, None, *([QTY_FORMAT] * 4), *([MONEY_FORMAT] * 7), None),
+                 (14, 19, 36, 12, 23, 15, 24, 23, 21, 22, 22, 22, 22, 22, 22, 54))
+
     sheet.append([plain_cell(sheet, SHEET_NAME, header=True)])
-    sheet.append(["5526 按实际股指期货合约对齐。差额＝场内实盘 − 策略台 DOB 日报，两侧沿用各自日终估值。"])
-    sheet.append(["5524 空头为负、多头为正。按指数合并指增空头、场外对冲和场内 5524。专用标的逐代码保留。"])
-    sheet.append([f"敞口图使用万元，明细使用元。空白表示待核，0 表示已核实为零。对账明细从第 {data_row} 行开始。"])
-    for _ in range(data_row - 5):
+    sheet.append(["5526 差额＝5526 实盘 − 策略台 DOB 日报。图上单侧有数据时可单独查看。"])
+    sheet.append(["5524 按我方方向汇总同指数全部互换，场内 5524 另列后加总。缺基础数据的差额或合计留空。"])
+    links = []
+    for col, name in zip("ABC", (DIFFERENCE_SHEET, INDEX_5526_SHEET, INDEX_5524_SHEET)):
+        cell = plain_cell(sheet, name, header=True)
+        cell.hyperlink = Hyperlink(ref=f"{col}4", location=f"'{name}'!A1", display=name)
+        links.append(cell)
+    sheet.append(links)
+    sheet.append(["敞口与收益使用万元。空头数量和名本显示为负，收益保留实际正负。"])
+    chart_start = 8
+    sheet.append([f"可作图 {len(blocks)} 项，缺可用数据 {len(absent_charts)} 项。各表状态列保留待核原因。"])
+    end = chart_start - 1 + 17 * ((len(blocks) + 1) // 2)
+    for _ in range(end - 6):
         sheet.append([])
-
-    formats = (DATE_FORMAT, None, "0.######", "0.######", "0.######", MONEY_FORMAT, MONEY_FORMAT, MONEY_FORMAT, None)
-    detail = ((dates[day], code, *row, status) for day, (rows, _, _, status) in strategy.items()
-              for code, row in rows.items() if row[2] is None or row[5] is None or row[2] or row[5])
-    end = append_table(sheet, data_row,
-                       ("交易日", "5526 差异合约", "日报净仓（手）", "实盘净仓（手）", "差额（手）",
-                        "日报敞口（元）", "实盘敞口（元）", "差额（元）", "状态"), detail, formats)
-    sheet.auto_filter.ref = f"A{data_row}:I{end}"
-    sheet.append([])
-    end = append_table(sheet, end + 2, ("交易日", "净仓差异合约数", "敞口差异合约数", "净敞口差额（元）", "状态"),
-                       ((dates[day], *counts, rounded(net), status) for day, (_, counts, net, status) in strategy.items()),
-                       (DATE_FORMAT, "0", "0", MONEY_FORMAT, None))
-
-    def index_details():
-        for day, rows in index_rows.items():
-            for name, amounts in (("汇总", index_totals[day]), *rows.items()):
-                status = ("缺收益互换日报" if otc[day] is None else
-                          "5524 场内日终持仓待核" if exchange[day] is None else
-                          "本金或日终估值待核" if None in amounts else "")
-                signed = (rounded(-amount if i in (0, 3, 5, 7) else amount) if amount is not None else None
-                          for i, amount in enumerate(amounts))
-                yield dates[day], name, *signed, status
-
-    sheet.append([])
-    end = append_table(sheet, end + 2, ("交易日", "5524 指数或标的", "场外空头本金", "场外多头本金", "场外净本金",
-                                       "场外空头市值", "场外多头市值", "场内空头名本", "场内多头名本", "空头敞口",
-                                       "多头敞口", "净敞口", "状态"), index_details(),
-                       (DATE_FORMAT, None, *([MONEY_FORMAT] * 10), None))
-
+    if absent_charts:
+        sheet.append(["缺可用数据的图", "；".join(absent_charts)])
+        end += 1
     tick_days = max(1, ((dates[days[-1]] - dates[days[0]]).days + 5) // 6)
     for i, (title, unit, headers, data) in enumerate(blocks):
         sheet.append([])
         sheet.append([title])
         start = end + 3
-        end = append_table(sheet, start, headers, data, (DATE_FORMAT, *([MONEY_FORMAT] * len(COLORS))))
-        anchor = f"{'A' if i % 2 == 0 else 'F'}{5 + 17 * (i // 2)}"
+        end = append_table(sheet, start, headers, data, (DATE_FORMAT, *([MONEY_FORMAT] * (len(headers) - 1))))
+        anchor = f"{'A' if i % 2 == 0 else 'F'}{chart_start + 17 * (i // 2)}"
         line_chart(sheet, title, unit, len(headers) - 1, start, end, anchor, tick_days)

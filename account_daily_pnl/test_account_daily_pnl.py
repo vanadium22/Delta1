@@ -17,6 +17,7 @@ from account_daily_pnl.baseline import ACCOUNTS, BASE_DAY
 from account_daily_pnl.index_enhancement import CHART_NAME as INDEX_CHART, REPORT_NAME as INDEX_REPORT
 from account_daily_pnl.ledger import Ledger, report
 from account_daily_pnl.prices import CACHE_COLUMNS, resolve
+from account_daily_pnl.position_reconciliation import account_close, exchange_trade_cash
 from account_daily_pnl.seed import INPUTS, install_seed, make_seed
 from account_daily_pnl.series import SERIES_FILENAME, load_series
 from account_daily_pnl.setup_daily import configure_credentials, register_with_tasks, task_definition
@@ -267,6 +268,30 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(series["rows"][-1]["account_id"], "total")
         with self.assertRaises(ValueError):
             load_series(self.outputs / SERIES_FILENAME, required_through="2026-01-06")
+
+    def test_5524_side_pnl_keeps_open_close_fees_when_net_position_is_zero(self):
+        first, second, code = "2025-12-30", "2025-12-31", "IC2601.CFE"
+        ledger = Ledger(self.baseline)
+        funding = app.funding_config({}, self.root / "inputs" / "账户总权益.xlsx")
+        prices = {(first, code): (105, "测试结算价"), (second, code): (105, "测试结算价")}
+        previous = BASE_DAY
+        close_by_code = None
+        for day, flag, trades, expected in (
+            (first, "OPEN", (("BUYER", 100, 1), ("SELLER", 110, 2)), (999, 998)),
+            (second, "CLOSE", (("SELLER", 106, 1), ("BUYER", 104, 2)), (199, 198)),
+        ):
+            rows = [record(day, f"{day}-{side}", side, 1, price, code=code, account="5524", flag=flag, fee=fee)
+                    for side, price, fee in trades]
+            frame = ledger.advance(day, previous, rows)
+            summary, details, _ = report(frame, ledger, self.baseline, prices, funding)
+            if day == second:
+                prices.pop((first, code))
+                summary, details, _ = report(frame, ledger, self.baseline, prices, funding)
+            close_by_code = account_close(details, vars(frame), exchange_trade_cash(rows), close_by_code)["5524"]
+            close = close_by_code[code]
+            self.assertEqual((close.long_pnl, close.short_pnl), expected)
+            self.assertEqual(sum(expected), next(row["pnl"] for row in summary if row["account"] == "5524"))
+            previous = day
 
     def test_historical_flow_edit_replays_only_from_its_trading_day(self):
         with patch("account_daily_pnl.sources.BctClient", FakeBct):

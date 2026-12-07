@@ -13,10 +13,11 @@ from shared_data.io import atomic_json
 from shared_data.paths import DataPaths
 
 from .baseline import ACCOUNTS, BASE_DAY
-from .position_reconciliation import SHEET_NAME
+from .position_reconciliation import AccountPosition, DIFFERENCE_SHEET, INDEX_5524_SHEET, INDEX_5526_SHEET, SHEET_NAME
 from .series import SERIES_FILENAME
 from .strategy_pnl import (
-    CONFIRMATION_FIELD, DESK, ETF, FIELDS, FUTURES_POSITION_FIELDS, GROUPS, SETTLED_FIELDS, SNAPSHOT_VERSION,
+    CONFIRMATION_FIELD, DESK, ETF, FIELDS, FUTURES_POSITION_FIELDS, FUTURES_PRICE, GROUPS, SETTLED_FIELDS, SNAPSHOT_VERSION,
+    futures_position,
     latest_report, source_reports, summarize,
 )
 from .strategy_reconciliation import BOOK_NAME, publish_strategy, reconcile
@@ -247,35 +248,51 @@ class StrategyPnlTests(unittest.TestCase):
             "rows": [{"trading_date": day, "account_id": account, "net_pnl": "0", "ytd_net_pnl": "0"}
                      for day in days for account in (*ACCOUNTS, "total")],
         })
-        positions = {day: {"5526": {"IF2612.CFE": (0, 3, 0, 3600000), "IC2612.CFE": (1, 0, 1000000, 0)},
-                           "5524": {"IF2612.CFE": (1, 1, 1200000, 1200000)}} for day in days}
-        swap = {day: {"000300.SH": ["沪深300", "2500000", "2000000", "2300000", "2100000"],
-                      "921446.CSI": ["专用标的", "0", "500000", "0", "600000"]} for day in (days[0], days[2])}
+        positions = {day: {"5526": {"IF2612.CFE": AccountPosition(0, 3, 0, 3600000, 300, None, None),
+                                    "IC2612.CFE": AccountPosition(1, 0, 1000000, 0, 200, None, None)},
+                           "5524": {"IF2612.CFE": AccountPosition(1, 1, 1200000, 1200000, 300, -100, 80)}}
+                     for day in days}
+        swap = {day: {"000300.SH": {"name": "沪深300", "空头": ["600", "2500000", "2300000", "-400"],
+                                   "多头": ["500", "2000000", "2100000", "200"]},
+                      "921446.CSI": {"name": "专用标的", "空头": ["25", "250000", "300000", "-5"],
+                                     "多头": ["50", "500000", "600000", "60"]}} for day in days[:2]}
         self.assertEqual(publish_strategy(self.root, self.root, outputs, days, source_dir=source,
                                           account_positions=positions, swap_exposure=swap), days[-1])
         book = load_workbook(outputs / BOOK_NAME)
         try:
             sheet = book[SHEET_NAME]
-            self.assertEqual(len(sheet._charts), 10)
+            self.assertEqual(len(sheet._charts), 12)
             self.assertTrue(all(chart.display_blanks == "gap" for chart in sheet._charts))
+            contracts = [row for row in book[DIFFERENCE_SHEET].values if row[1] == "IF2612.CFE"]
+            self.assertEqual(contracts[0][3:9], (-2, -3, -1, -2400000, -3600000, -1200000))
+            self.assertEqual(contracts[1][3:9], (None, -3, None, None, -3600000, None))
+            totals = [row for row in book[INDEX_5526_SHEET].values if row[1] == "合计"]
+            self.assertEqual(totals[0][2:5], (-2400000, -2600000, -200000))
+            self.assertEqual(totals[1][2:5], (None, -2600000, None))
+            data = list(book[INDEX_5524_SHEET].values)
+            short = [row for row in data if row[1] == "000300.SH" and row[3] == "空头"]
+            self.assertEqual(short[1][4:15], (-600, -1, -300, -900, -2500000, -2300000, -1200000,
+                                            -3500000, -400, 80, -320))
+            self.assertIsNone(short[2][11])
+            sums = [row for row in data if row[1:4] == ("汇总", "全部指数", "净额")]
+            self.assertEqual(sums[1][11:15], (100000, -145, -20, -165))
+            self.assertIsNone(sums[0][14])
+            self.assertTrue(all(value is None for value in sums[1][4:8]))
             rows = list(sheet.values)
-            contracts = [row for row in rows if row[1] == "IF2612.CFE"]
-            self.assertEqual(contracts[0][2:8], (-2, -3, -1, -2400000, -3600000, -1200000))
-            self.assertEqual(contracts[1][2:8], (None, -3, None, None, -3600000, None))
-            overview = next(i for i, row in enumerate(rows) if row[1] == "净仓差异合约数")
-            self.assertEqual(rows[overview + 1][1:4], (2, 2, -200000))
-            self.assertEqual(rows[overview + 2][1:4], (None, None, None))
-            group = next(row for row in rows if row[1] == "沪深300")
-            self.assertEqual(group[2:12], (-2500000, 2000000, -500000, -2300000, 2100000,
-                                          -1200000, 1200000, -3500000, 3300000, -200000))
-            sums = [row for row in rows if row[1] == "汇总"]
-            self.assertEqual(sums[0][11], 400000)
-            self.assertIsNone(sums[1][11])
-            chart_data = next(i for i, row in enumerate(rows) if row[0] == "5524 · 日终市值敞口汇总")
-            self.assertEqual(rows[chart_data + 2][1:4], (40, -350, 390))
-            self.assertEqual(rows[chart_data + 3][1:4], (None, None, None))
+            chart_data = next(i for i, row in enumerate(rows) if row[0] == "5526 · 沪深300净名本")
+            self.assertEqual(rows[chart_data + 2][1:4], (-240, -360, -120))
+            self.assertEqual(rows[chart_data + 3][1:4], (None, -360, None))
         finally:
             book.close()
+
+    def test_strategy_position_quantity_and_mark_can_be_read_independently(self):
+        fields = (*FUTURES_POSITION_FIELDS, FUTURES_PRICE)
+        columns = dict(zip(fields, range(len(fields))))
+        self.assertEqual(futures_position("IF2612.CFE", ("空头", 3, 300, None, 4000), columns),
+                         (-3, -3600000))
+        self.assertEqual(futures_position("IF2612.CFE", ("空头", None, None, 3600000, None), columns),
+                         (None, -3600000))
+        self.assertEqual(futures_position("IF2612.CFE", ("多头", 3, 300, None, None), columns), (3, None))
 
     def test_backfill_checks_only_requested_older_dates(self):
         paths = DataPaths.for_repo(self.root)

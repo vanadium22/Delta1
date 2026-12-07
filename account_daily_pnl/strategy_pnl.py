@@ -43,6 +43,8 @@ FIELDS = ("交易对手名称", "起始日", "标的物代码", "标的物名称
 SETTLED_FIELDS = ("标的名义数量", "标的名义本金额", "标的市值", "Delta（我方方向）",
                   "Delta金额（我方方向）", "待实现预付金返息", *UNREALIZED)
 FUTURES_POSITION_FIELDS = ("我方资产方向", "标的名义数量", "标的乘数", "标的市值")
+FUTURES_PRICE, SIGNED_DELTA = "标的估值价格", "Delta（我方方向）"
+POSITION_VERSION = 2
 WORKBOOK_ERRORS = (OSError, ValueError, BadZipFile, InvalidFileException, SyntaxError, KeyError)
 
 
@@ -90,19 +92,33 @@ def amount(row, fields, row_number):
 
 
 def futures_position(code, values, columns):
-    side, quantity, factor, value = (values[columns[f]] if columns[f] < len(values) else None
-                                     for f in FUTURES_POSITION_FIELDS)
+    def raw(field):
+        index = columns.get(field)
+        return values[index] if index is not None and index < len(values) else None
 
     def number(raw):
         try:
-            return abs(money(raw))
+            return money(raw)
         except ValueError:
             return None
 
-    quantity, factor, value = map(number, (quantity, factor, value))
-    sign = {"多头": 1, "空头": -1}.get(str(side).strip())
-    lots = ZERO if quantity == ZERO else (sign * quantity * factor / multiplier(code)
-                                          if sign and quantity is not None and factor else None)
+    side, *fields = FUTURES_POSITION_FIELDS
+    quantity, factor, value, price, delta = (number(raw(field)) for field in (*fields, FUTURES_PRICE, SIGNED_DELTA))
+    sign = {"多头": 1, "空头": -1}.get(str(raw(side)).strip())
+    if sign is None and delta:
+        sign = 1 if delta > ZERO else -1
+    quantity = abs(quantity) if quantity is not None else None
+    value = abs(value) if value is not None else None
+    contract_factor = multiplier(code)
+    if not factor and quantity and value is not None and price and price > ZERO:
+        factor = next((candidate for candidate in (1, contract_factor)
+                       if abs(quantity * price * candidate - value) <= Decimal("0.05")), None)
+    units = (quantity * factor if quantity is not None and factor and factor > ZERO else None)
+    lots = ZERO if quantity == ZERO else (sign * units / contract_factor if sign and units is not None else None)
+    if value is None and units is not None and price and price > ZERO:
+        value = units * price
+    if value is None and quantity == ZERO:
+        value = ZERO
     exposure = ZERO if value == ZERO else (sign * value if sign and value is not None else None)
     return lots, exposure
 
@@ -139,8 +155,9 @@ def summarize(path, *, include_rollover=False, include_positions=False):
         rollover_columns = ({field: header.index(field) for field in rollover_fields}
                             if include_rollover and all(header.count(field) == 1 for field in rollover_fields)
                             else {})
-        if include_positions and all(header.count(field) == 1 for field in FUTURES_POSITION_FIELDS):
-            position_columns = {field: header.index(field) for field in FUTURES_POSITION_FIELDS}
+        if include_positions:
+            position_columns = {field: header.index(field) for field in (*FUTURES_POSITION_FIELDS, FUTURES_PRICE, SIGNED_DELTA)
+                                if header.count(field) == 1}
         rollover_identifiers_complete = True
         for row_number, values in enumerate(rows, 3):
             row = {field: values[i] if i < len(values) else None for field, i in columns.items()}
@@ -204,7 +221,8 @@ def summarize(path, *, include_rollover=False, include_positions=False):
     if include_positions:
         summary["futures_positions"] = ({code: [str(value) if value is not None else None
                                                for value in map(total, zip(*rows))]
-                                         for code, rows in positions.items()} if position_columns else None)
+                                         for code, rows in positions.items()}
+                                        if position_columns or not totals[FUTURES].rows else None)
     if include_rollover:
         summary["etf_by_instrument"] = {code: sums.as_dict() for code, sums in etfs.items()}
         summary["rollover"] = None
