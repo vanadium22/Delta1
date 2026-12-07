@@ -208,12 +208,18 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
     report_state_path = root / "reports.json"
     report_state = read_json(report_state_path, {})
     all_summaries = []
+    account_positions = {}
+    if full_history:
+        from .position_reconciliation import account_close
+
     performance = Performance(funding, compound=full_history)
     for day in sorted(targets):
         data = facts[day]
         overview = performance.apply([row.copy() for row in data["rows"]])
         if day not in selected:
             continue
+        if full_history:
+            account_positions[day] = account_close(data["detail"], cache["days"][day]["frame"])
         output_path = outputs / f"场内账户_{day}.xlsx"
         tables = [("账户统计", SUMMARY, list(sheet_rows(overview))),
                   ("持仓明细", POSITIONS, data["detail"]), ("数据检查", DETAIL_STATUS, data["checks"])]
@@ -252,7 +258,7 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
     pnl_ready = sum(row["pnl"] is not None for row in overview[:-1])
     print(f"账户截止日 {days[-1]} 有盈亏数值的账户：{pnl_ready}/{len(ACCOUNTS)}；"
           f"有已核实输入的总权益：{sum(row['equity'] is not None for row in overview[:-1])}/{len(ACCOUNTS)}", flush=True)
-    return days[-1] if pnl_ready == len(ACCOUNTS) else None
+    return (days[-1] if pnl_ready == len(ACCOUNTS) else None), account_positions
 
 
 def run(args, root, outputs, now):
@@ -361,15 +367,15 @@ def run(args, root, outputs, now):
         if not days:
             print(f"截至 {target} 暂无可用于账户收益的连续流水。", flush=True)
             return 2
-    account_day = export_reports(root, outputs, days, {target} if args.only_day else set(days), baseline, config,
-                                 args.no_wind, only_day=args.only_day, allow_fallback=automatic,
-                                 log_detail=getattr(args, "wind_log_detail", False))
+    account_day, positions = export_reports(root, outputs, days, {target} if args.only_day else set(days), baseline,
+                                            config, args.no_wind, only_day=args.only_day, allow_fallback=automatic,
+                                            log_detail=getattr(args, "wind_log_detail", False))
     if not (args.only_day or args.skip_strategy):
         from .index_enhancement import publish_index_enhancement
 
-        publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
-                                  cache_root=root / "index_enhancement_cache",
-                                  local_only=args.no_download or not swap.get("source_date"))
+        index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
+                                                 cache_root=root / "index_enhancement_cache",
+                                                 local_only=args.no_download or not swap.get("source_date"))
     if not account_day and (automatic or company_run or getattr(args, "scheduled", False)
                             or getattr(args, "setup_daily", False)):
         print("账户日报已保存，所需交易日的盈亏仍有缺项。", flush=True)
@@ -379,7 +385,8 @@ def run(args, root, outputs, now):
         from .strategy_reconciliation import publish_strategy
 
         account_days = [day for day in days if account_day is None or day <= account_day]
-        strategy_day = publish_strategy(REPO, root, outputs, account_days, source=strategy_source)
+        strategy_day = publish_strategy(REPO, root, outputs, account_days, source=strategy_source,
+                                       account_positions=positions, swap_exposure=index_report["exposure_by_day"])
         if not strategy_day:
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2

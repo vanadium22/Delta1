@@ -13,9 +13,10 @@ from shared_data.io import atomic_json
 from shared_data.paths import DataPaths
 
 from .baseline import ACCOUNTS, BASE_DAY
+from .position_reconciliation import SHEET_NAME
 from .series import SERIES_FILENAME
 from .strategy_pnl import (
-    CONFIRMATION_FIELD, DESK, ETF, FIELDS, GROUPS, SETTLED_FIELDS, SNAPSHOT_VERSION,
+    CONFIRMATION_FIELD, DESK, ETF, FIELDS, FUTURES_POSITION_FIELDS, GROUPS, SETTLED_FIELDS, SNAPSHOT_VERSION,
     latest_report, source_reports, summarize,
 )
 from .strategy_reconciliation import BOOK_NAME, publish_strategy, reconcile
@@ -222,6 +223,59 @@ class StrategyPnlTests(unittest.TestCase):
                 self.assertIn("2025-12-31", list(book["ETF跨年核对"].values)[1][-1])
             finally:
                 book.close()
+
+    def test_daily_positions_sheet_compares_contracts_and_groups_exposure(self):
+        days = ["2026-11-18", "2026-11-19", "2026-11-20"]
+        source, outputs = self.root / "source", self.root / "outputs"
+        for day in (days[0], days[2]):
+            source_row = (DESK, day, "IF2612.CFE", "沪深300股指期货", "CNY", 0, 0, 0, 0)
+            path = make_report(source, day, [source_row, source_row, source_row],
+                               confirmations=["DOB-1", "DOB-2", "CLB-1"])
+            with path.open("rb") as file:
+                book = load_workbook(file)
+            sheet = book["合约信息"]
+            for col, field in enumerate(FUTURES_POSITION_FIELDS, len(FIELDS) + 3):
+                sheet.cell(2, col, field)
+            for number, values in enumerate((("空头", 1, 300, 1200000), ("空头", 300, 1, 1200000),
+                                            ("多头", 20, 300, 24000000)), 3):
+                for col, value in enumerate(values, len(FIELDS) + 3):
+                    sheet.cell(number, col, value)
+            book.save(path)
+            book.close()
+        atomic_json(outputs / SERIES_FILENAME, {
+            "schema_version": 1, "baseline_date": BASE_DAY, "currency": "CNY", "through": days[-1],
+            "rows": [{"trading_date": day, "account_id": account, "net_pnl": "0", "ytd_net_pnl": "0"}
+                     for day in days for account in (*ACCOUNTS, "total")],
+        })
+        positions = {day: {"5526": {"IF2612.CFE": (0, 3, 0, 3600000), "IC2612.CFE": (1, 0, 1000000, 0)},
+                           "5524": {"IF2612.CFE": (1, 1, 1200000, 1200000)}} for day in days}
+        swap = {day: {"000300.SH": ["沪深300", "2500000", "2000000", "2300000", "2100000"],
+                      "921446.CSI": ["专用标的", "0", "500000", "0", "600000"]} for day in (days[0], days[2])}
+        self.assertEqual(publish_strategy(self.root, self.root, outputs, days, source_dir=source,
+                                          account_positions=positions, swap_exposure=swap), days[-1])
+        book = load_workbook(outputs / BOOK_NAME)
+        try:
+            sheet = book[SHEET_NAME]
+            self.assertEqual(len(sheet._charts), 10)
+            self.assertTrue(all(chart.display_blanks == "gap" for chart in sheet._charts))
+            rows = list(sheet.values)
+            contracts = [row for row in rows if row[1] == "IF2612.CFE"]
+            self.assertEqual(contracts[0][2:8], (-2, -3, -1, -2400000, -3600000, -1200000))
+            self.assertEqual(contracts[1][2:8], (None, -3, None, None, -3600000, None))
+            overview = next(i for i, row in enumerate(rows) if row[1] == "净仓差异合约数")
+            self.assertEqual(rows[overview + 1][1:4], (2, 2, -200000))
+            self.assertEqual(rows[overview + 2][1:4], (None, None, None))
+            group = next(row for row in rows if row[1] == "沪深300")
+            self.assertEqual(group[2:12], (-2500000, 2000000, -500000, -2300000, 2100000,
+                                          -1200000, 1200000, -3500000, 3300000, -200000))
+            sums = [row for row in rows if row[1] == "汇总"]
+            self.assertEqual(sums[0][11], 400000)
+            self.assertIsNone(sums[1][11])
+            chart_data = next(i for i, row in enumerate(rows) if row[0] == "5524 · 日终市值敞口汇总")
+            self.assertEqual(rows[chart_data + 2][1:4], (40, -350, 390))
+            self.assertEqual(rows[chart_data + 3][1:4], (None, None, None))
+        finally:
+            book.close()
 
     def test_backfill_checks_only_requested_older_dates(self):
         paths = DataPaths.for_repo(self.root)

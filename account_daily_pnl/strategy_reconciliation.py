@@ -66,13 +66,14 @@ def load_snapshots(paths, days, cache_path, account_days):
             is_candidate = latest is None and day in account_days
             needs_detail = day in detail_days
             if (not is_candidate and isinstance(previous, dict)
+                    and "futures_positions" in previous
                     and (not needs_detail or "rollover" in previous and "etf_by_instrument" in previous)
                     and previous.get("source_sha256") == sha256(paths[day])):
                 snapshots[day] = previous
                 continue
-            report = summarize(paths[day], include_rollover=needs_detail)
+            report = summarize(paths[day], include_rollover=needs_detail, include_positions=True)
             snapshots[day] = {"source_sha256": report["source_sha256"], "totals": report["totals"],
-                              "unclassified": len(report["unclassified"])}
+                              "unclassified": len(report["unclassified"]), "futures_positions": report["futures_positions"]}
             if needs_detail:
                 snapshots[day]["etf_by_instrument"] = report["etf_by_instrument"]
                 snapshots[day]["rollover"] = report["rollover"]
@@ -227,7 +228,8 @@ def check_strategy_sources(repo, days, *, source_dir=None, local_only=False):
         return {}, [(days[-1], f"日报来源读取失败。{exc}")]
 
 
-def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False, source=None):
+def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False, source=None,
+                     account_positions=None, swap_exposure=None):
     target = days[-1]
     series = load_series(outputs / SERIES_FILENAME, required_through=target)
     accounts = {row["trading_date"]: row for row in series["rows"] if row["account_id"] == "5526"}
@@ -293,9 +295,13 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
         ("计算口径", ("项目", "检查说明"), RULES),
     ]
     workbook = outputs / BOOK_NAME
+    from .position_reconciliation import write_position_sheet
+
     write_book(workbook, tables, column_widths={summary_columns[0]: 36, "类别": 32, "检查说明": 80},
                number_formats=dict.fromkeys((*summary_columns[1:], *metrics_columns, *start_columns[-2:],
-                                              *etf_columns[5:12], *etf_columns[13:15]), "#,##0.00"))
+                                              *etf_columns[5:12], *etf_columns[13:15]), "#,##0.00"),
+               add_sheets=lambda book: write_position_sheet(book, days, snapshots, account_positions or {},
+                                                            swap_exposure or {}))
 
     from .charts import write_strategy_chart
 

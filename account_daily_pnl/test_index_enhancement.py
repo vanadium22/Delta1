@@ -6,7 +6,9 @@ from unittest.mock import patch
 from shared_data.io import atomic_json, sha256
 
 from .baseline import BASE_DAY
-from .index_enhancement import CHART_NAME, REVISION_COLUMNS, period_comparison, publish_index_enhancement, read_snapshot
+from .index_enhancement import (
+    CHART_NAME, MARKET_VALUE, REVISION_COLUMNS, period_comparison, publish_index_enhancement, read_snapshot,
+)
 from .series import SERIES_FILENAME
 from .swap_report import EARNINGS_COLUMNS, VALUATION_COLUMNS, ReportError
 from .test_swap_report import make_swap
@@ -193,7 +195,7 @@ class IndexEnhancementTests(unittest.TestCase):
 
     def direction_history(self, *, changes=None, account_through=None):
         days = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26"]
-        columns = tuple(dict.fromkeys((*VALUATION_COLUMNS, *REVISION_COLUMNS)))
+        columns = tuple(dict.fromkeys((*VALUATION_COLUMNS, *REVISION_COLUMNS, MARKET_VALUE)))
         base = row("BASE", "000905.SH", values=(0, 0, 100, 0))
         sources = [self.report(days[0], [base], columns=columns)]
         for day, side, rate, price, coupon, accrual in (
@@ -207,7 +209,7 @@ class IndexEnhancementTests(unittest.TestCase):
             trade.update({"交易确认书编号": "CONFIRM-1", "交易簿": "BOOK", "交易达成日": days[1], "起始日": days[1],
                           "期末观察日": "2027-11-23", "期初名义数量": 10, "期初名义本金额": 1000, "标的乘数": 1,
                           "标的期初价格": 100, "标的估值价格": price, "当日平仓/结算数量": 0,
-                          "当日平仓名义本金额": 0, "当日利率收益": coupon})
+                          "当日平仓名义本金额": 0, "当日利率收益": coupon, MARKET_VALUE: price * 10})
             trade.update((changes or {}).get(day, {}))
             sources.append(self.report(day, [base, trade], columns=columns))
         through = account_through or days[-1]
@@ -232,6 +234,9 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual([entry["interval"]["business_total"] for entry in report["timeline"]],
                          ["0.00", "-6.00", "-20.00", "-5.00", "0.00"])
         self.assertEqual(rerun["direction_revisions"], report["direction_revisions"])
+        self.assertEqual(rerun["exposure_by_day"], report["exposure_by_day"])
+        self.assertEqual(report["exposure_by_day"][days[1]]["000852.SH"][1:],
+                         ["1000.00", "0.00", "1001.00", "0.00"])
         self.assertEqual(rerun["comparison"], report["comparison"])
         self.assertEqual([(item["date"], item["correction_date"], item["row"], item["correction_row"])
                           for item in report["direction_revisions"]], [(day, days[3], 4, 4) for day in days[1:3]])

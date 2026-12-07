@@ -165,7 +165,8 @@ def plain_cell(sheet, value, *, header=False, number_format=None):
     return value
 
 
-def write_book(path, tables, *, column_widths=None, number_formats=None, filter_sheets=(), row_styles=None):
+def write_book(path, tables, *, column_widths=None, number_formats=None, filter_sheets=(), row_styles=None,
+               add_sheets=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     workbook = Workbook(write_only=True)
     with NamedTemporaryFile(dir=path.parent, suffix=".xlsx", delete=False) as temporary:
@@ -198,6 +199,8 @@ def write_book(path, tables, *, column_widths=None, number_formats=None, filter_
                 sheet.append(cells)
             if title in filter_sheets:
                 sheet.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{last_row}"
+        if add_sheets:
+            add_sheets(workbook)
         workbook.save(stage)
         stage.replace(path)
     finally:

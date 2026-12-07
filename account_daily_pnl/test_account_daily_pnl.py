@@ -451,9 +451,9 @@ class DailyReportTests(unittest.TestCase):
         self.args.scheduled = True
         self.args.no_download = True
         self.args.date = "2025-12-30"
-        with patch("account_daily_pnl.__main__.export_reports", return_value=None):
+        with patch("account_daily_pnl.__main__.export_reports", return_value=(None, {})):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 2)
-        with patch("account_daily_pnl.__main__.export_reports", return_value=self.args.date):
+        with patch("account_daily_pnl.__main__.export_reports", return_value=(self.args.date, {})):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
 
     def test_daily_falls_back_and_retries_when_bct_has_not_published_the_target(self):

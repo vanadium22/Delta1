@@ -23,6 +23,7 @@ from shared_data.io import atomic_json, sha256
 from shared_data.paths import DataPaths
 
 from .baseline import BASE_DAY
+from .ledger import ZERO, money, multiplier, total
 from .series import SERIES_FILENAME, load_series
 
 
@@ -41,6 +42,7 @@ UNREALIZED = ("待实现资产收益_结算货币", "待实现利率收益_结�
 FIELDS = ("交易对手名称", "起始日", "标的物代码", "标的物名称", "交易货币", *REALIZED, *UNREALIZED)
 SETTLED_FIELDS = ("标的名义数量", "标的名义本金额", "标的市值", "Delta（我方方向）",
                   "Delta金额（我方方向）", "待实现预付金返息", *UNREALIZED)
+FUTURES_POSITION_FIELDS = ("我方资产方向", "标的名义数量", "标的乘数", "标的市值")
 WORKBOOK_ERRORS = (OSError, ValueError, BadZipFile, InvalidFileException, SyntaxError, KeyError)
 
 
@@ -87,7 +89,25 @@ def amount(row, fields, row_number):
     return result
 
 
-def summarize(path, *, include_rollover=False):
+def futures_position(code, values, columns):
+    side, quantity, factor, value = (values[columns[f]] if columns[f] < len(values) else None
+                                     for f in FUTURES_POSITION_FIELDS)
+
+    def number(raw):
+        try:
+            return abs(money(raw))
+        except ValueError:
+            return None
+
+    quantity, factor, value = map(number, (quantity, factor, value))
+    sign = {"多头": 1, "空头": -1}.get(str(side).strip())
+    lots = ZERO if quantity == ZERO else (sign * quantity * factor / multiplier(code)
+                                          if sign and quantity is not None and factor else None)
+    exposure = ZERO if value == ZERO else (sign * value if sign and value is not None else None)
+    return lots, exposure
+
+
+def summarize(path, *, include_rollover=False, include_positions=False):
     day = file_date(path.name, "strategy")
     if day is None:
         raise ReportError("日报文件须使用原始文件名 D1策略台日报_YYYY-MM-DD.xlsx。")
@@ -101,6 +121,8 @@ def summarize(path, *, include_rollover=False):
     contracts, open_keys = set(), set()
     settled = defaultdict(lambda: defaultdict(Totals))
     unclassified = []
+    positions = defaultdict(list)
+    position_columns = {}
     try:
         if SHEET not in book.sheetnames:
             raise ReportError(f"日报缺少「{SHEET}」工作表。")
@@ -117,6 +139,8 @@ def summarize(path, *, include_rollover=False):
         rollover_columns = ({field: header.index(field) for field in rollover_fields}
                             if include_rollover and all(header.count(field) == 1 for field in rollover_fields)
                             else {})
+        if include_positions and all(header.count(field) == 1 for field in FUTURES_POSITION_FIELDS):
+            position_columns = {field: header.index(field) for field in FUTURES_POSITION_FIELDS}
         rollover_identifiers_complete = True
         for row_number, values in enumerate(rows, 3):
             row = {field: values[i] if i < len(values) else None for field, i in columns.items()}
@@ -145,6 +169,8 @@ def summarize(path, *, include_rollover=False):
                 raise ReportError(f"{SHEET}第 {row_number} 行「起始日」无效。") from exc
             if str(row["交易货币"]).strip().upper() != "CNY":
                 raise ReportError(f"{SHEET}第 {row_number} 行的交易货币需要核对结算币种后再汇总。")
+            if group == FUTURES and position_columns:
+                positions[code].append(futures_position(code, values, position_columns))
             earnings = amount(row, REALIZED, row_number), amount(row, UNREALIZED, row_number)
             categories = (ETF, INDEX_ETF if index else OTHER_ETF) if group == ETF else (group,)
             for category in categories:
@@ -175,6 +201,10 @@ def summarize(path, *, include_rollover=False):
                "by_start_date": {start.isoformat(): {group: sums.as_dict() for group, sums in groups.items()}
                                  for start, groups in sorted(daily.items())},
                "unclassified": unclassified}
+    if include_positions:
+        summary["futures_positions"] = ({code: [str(value) if value is not None else None
+                                               for value in map(total, zip(*rows))]
+                                         for code, rows in positions.items()} if position_columns else None)
     if include_rollover:
         summary["etf_by_instrument"] = {code: sums.as_dict() for code, sums in etfs.items()}
         summary["rollover"] = None

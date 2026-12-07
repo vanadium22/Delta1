@@ -1,6 +1,6 @@
 {
   "module": "account_daily_pnl",
-  "release_date": "2026-12-01",
+  "release_date": "2026-12-07",
   "release_stage": "company-acceptance",
   "performance_outputs": ["逐交易日统计.xlsx", "历史至今_账户收益.png", "目标年_账户收益.png"],
   "baseline": "2025-12-29",
@@ -21,6 +21,7 @@
   "strategy_reconciliation_bar_colors": {"profit": "red", "loss": "green"},
   "strategy_reconciliation_chart_metrics": ["原始 Excel 总收益", "使用 5526 的总收益", "Excel 股指期货", "5526 实盘净盈亏", "差额（5526 − Excel 股指期货）"],
   "strategy_reconciliation_history": ["历史累计", "ETF跨年核对"],
+  "strategy_position_reconciliation_sheet": "持仓与敞口对账",
   "account_date_policy": "latest-valued-day-with-continuous-flows-on-automatic-runs",
   "strategy_report_date_policy": "latest-readable-with-same-day-5526-pnl-through-account-cutoff",
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",
@@ -30,5 +31,5 @@
   "wind_log_detail_option": "--wind-log-detail",
   "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 策略台收益.png + 指数增强收益.png", "subject": "业务收益分拆 汇总-YYYY-MM-DD"},
   "trade_summary": {"name": "三账户当日成交汇总", "schedule": "daily 15:30 Asia/Shanghai", "catch_up": false, "setup_entry": "trade-summary.cmd", "workbench_entry": "trade_summary.py", "output": "账户成交汇总_YYYY-MM-DD.xlsx", "workbook_style": "instrument-bands-and-side-colors", "gross_amount_sign": "buy-positive-sell-negative"},
-  "company_checks": ["收益互换与策略台共享日报的最新日期及修订", "5524 共同交易日及双图邮件预览", "策略台跨年结清调整及历史累计", "Wind 登录及缺价补录", "期货日终估值字段对账", "三账户基准资金及出入金覆盖确认"]
+  "company_checks": ["收益互换与策略台共享日报的最新日期及修订", "5526 逐日合约持仓与名本差额、5524 分指数多空与汇总敞口", "5524 共同交易日及双图邮件预览", "策略台跨年结清调整及历史累计", "Wind 登录及缺价补录", "期货日终估值字段对账", "三账户基准资金及出入金覆盖确认"]
 }

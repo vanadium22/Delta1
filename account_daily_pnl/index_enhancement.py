@@ -26,6 +26,8 @@ HISTORY_START = "2026-03-04"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
+MARKET_VALUE = "标的市值"
+EXPOSURE_FIELDS = ("标的物名称", "标的名义本金额", MARKET_VALUE)
 PNL_METRICS = {"customer": "指增空头", "otc_hedge": "场外对冲", "on_exchange_hedge": "5524 场内对冲",
                "all_hedges": "所有对冲", "business_total": "指数增强合计"}
 KEY_FIELDS = ("业务日", "合约编号", "标的物代码")
@@ -70,12 +72,19 @@ def row_group(row, code, quant_desk):
     return None
 
 
+def exposure_values(row):
+    name, principal, market = (row.get(field) for field in EXPOSURE_FIELDS)
+    amounts = (decimal_value(value) for value in (principal, market)) if label(row["交易货币"]).upper() == "CNY" else (None, None)
+    return [label(name), *(str(value) if value is not None else None for value in amounts)]
+
+
 def read_snapshot(report):
     path = Path(report["path"])
     fingerprint = sha256(path)
     if fingerprint != report["sha256"]:
         raise ReportError("估值文件在校验后发生变化，请重新运行。")
     records = {}
+    exposure = {}
     issues = []
     duplicates = 0
     internal_shorts = 0
@@ -85,7 +94,11 @@ def read_snapshot(report):
         sheet = book[VALUATION_SHEET]
         sheet.reset_dimensions()
         rows = sheet.iter_rows(min_row=2, values_only=True)
-        columns = valuation_columns(rows)
+        header = next(rows, ())
+        columns = valuation_columns(iter((header,)))
+        normalized = tuple(label(value) for value in header)
+        if normalized.count(MARKET_VALUE) == 1:
+            columns[MARKET_VALUE] = normalized.index(MARKET_VALUE)
         has_rows = False
         for number, cells in enumerate(rows, 3):
             if not any(cell is not None for cell in cells):
@@ -112,9 +125,13 @@ def read_snapshot(report):
                 if group or previous[0]:
                     if record != previous:
                         raise ReportError(f"「{VALUATION_SHEET}」第 {previous_number}、{number} 行的合约标的重复且内容不同。")
+                    if decimal_value(exposure[key][3]) != decimal_value(exposure_values(row)[2]):
+                        exposure[key][3] = None
                     duplicates += 1
                 continue
             records[key] = (record, number)
+            if group:
+                exposure[key] = [group, *exposure_values(row)]
             internal_shorts += group == "customer" and quant_desk
             hedge_outside_indexes += group == "otc_hedge" and code not in CUSTOMER_INDEXES
         if not has_rows:
@@ -145,7 +162,8 @@ def read_snapshot(report):
                 "rows": {group: len(rows) for group, rows in groups.items()}, "duplicates": duplicates,
                 "internal_customer_rows": internal_shorts, "hedge_outside_indexes": hedge_outside_indexes,
                 "amounts": {group: [amount_text(value) for value in values] for group, values in subtotals.items()},
-                "totals": {group: amount_text(total(list(values))) for group, values in subtotals.items()}, "issues": issues}
+                "totals": {group: amount_text(total(list(values))) for group, values in subtotals.items()}, "issues": issues,
+                "position_exposure": [[*key, *fields] for key, fields in exposure.items()]}
     return snapshot, positions
 
 
@@ -165,6 +183,7 @@ def read_revision_rows(snapshot, keys):
             rows.close()
             return {}
         columns = {field: header.index(field) for field in REVISION_COLUMNS}
+        columns.update({field: header.index(field) for field in EXPOSURE_FIELDS if header.count(field) == 1})
         contract_col, code_col = (columns[field] for field in ("合约编号", "标的物代码"))
         for number, row in enumerate(rows, 3):
             if len(row) <= max(contract_col, code_col):
@@ -190,7 +209,7 @@ def revision_rows(snapshot, keys, cache_root):
     if cache and cache.is_file():
         try:
             saved = json.loads(cache.read_text(encoding="utf-8"))
-            if saved["version"] == 1 and saved["sha256"] == snapshot["sha256"]:
+            if saved["version"] == 2 and saved["sha256"] == snapshot["sha256"]:
                 checked = {tuple(key) for key in saved["checked"]}
                 matches = {(contract, code): (number, row) for contract, code, number, row in saved["rows"]}
         except (OSError, KeyError, TypeError, ValueError):
@@ -200,7 +219,7 @@ def revision_rows(snapshot, keys, cache_root):
         matches.update(read_revision_rows(snapshot, missing))
         if cache:
             try:
-                atomic_json(cache, {"version": 1, "sha256": snapshot["sha256"], "checked": sorted(checked | missing),
+                atomic_json(cache, {"version": 2, "sha256": snapshot["sha256"], "checked": sorted(checked | missing),
                                     "rows": [[*key, *matches[key]] for key in sorted(matches)]})
             except OSError:
                 pass
@@ -297,6 +316,7 @@ def revision_plan(sources, rules, notes, cache_root):
                 audit = {"date": day, "correction_date": corrected, "contract": key[0], "instrument": key[1],
                          "row": number, "correction_row": correction_row, "to_group": group,
                          "source_direction": side, "corrected_direction": swap_direction(reference),
+                         "exposure": exposure_values(row),
                          "corrected_amounts": [str(value) for value in amounts]}
                 pending.append((day, ((group, False, amounts if group else ()), audit)))
         except WORKBOOK_ERRORS as exc:
@@ -306,6 +326,27 @@ def revision_plan(sources, rules, notes, cache_root):
             for day, entry in pending:
                 plan.setdefault(day, {})[key] = entry
     return plan
+
+
+def otc_exposure(snapshot, revisions):
+    if snapshot is None:
+        return None
+    records = {(contract, code): (group, name, principal, market)
+               for contract, code, group, name, principal, market in snapshot["position_exposure"]}
+    for key, (_, audit) in revisions.items():
+        records[key] = (audit["to_group"], *audit["exposure"])
+    names, amounts = {}, {}
+    for (_, code), (group, name, principal, market) in records.items():
+        if group is None or decimal_value(principal) == decimal_value(market) == ZERO:
+            continue
+        names[code] = name or names.get(code, "")
+        sides = amounts.setdefault(code, [[], [], [], []])
+        side = GROUPS.index(group)
+        for field, values in ((principal, sides[side]), (market, sides[side + 2])):
+            value = decimal_value(field)
+            values.append(abs(value) if value is not None else None)
+    return {code: [names[code], *(amount_text(total(values)) for values in sides)]
+            for code, sides in amounts.items()}
 
 
 def otc_changes(current_positions, anchor_positions, *, rollover_positions=None):
@@ -408,7 +449,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
         try:
             saved = json.loads(cached_file.read_text(encoding="utf-8"))
             snapshot = saved["snapshot"]
-            if (saved["version"] == 1 and saved["identity"] == identity and snapshot["date"] == day
+            if (saved["version"] == 2 and saved["identity"] == identity and snapshot["date"] == day
                     and (expected_sha is None or expected_sha == snapshot["sha256"])):
                 positions = {tuple(key): (None, False, ()) for key in saved["other_keys"]}
                 positions.update({(contract, code): (group, settled, tuple(map(decimal_value, values)))
@@ -425,7 +466,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
     if cached_file:
         selected = [[*key, group, settled, [str(value) if value is not None else None for value in values]]
                     for key, (group, settled, values) in positions.items() if group]
-        atomic_json(cached_file, {"version": 1, "identity": identity, "snapshot": snapshot,
+        atomic_json(cached_file, {"version": 2, "identity": identity, "snapshot": snapshot,
                                   "positions": selected, "other_keys": [list(k) for k, v in positions.items() if not v[0]]})
     return snapshot, positions
 
@@ -450,6 +491,8 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     first_trading_day = min((day for day in calendar_days if day[:4] == year and day <= cutoff), default=None)
     year_anchor = max((day for day in calendar_days if day[:4] < year), default=None)
     needed = [day for day in (year_anchor, *days[:1], *reversed(days[1:] + later_swap_days)) if day in history_days]
+    earlier_days = sorted(history_days - set(needed))
+    needed.extend(reversed(earlier_days))
     try:
         last_report = json.loads((outputs / REPORT_NAME).read_text(encoding="utf-8"))
         retry_days = last_report.get("coverage", {}).get("unreadable_reports", [])
@@ -495,11 +538,14 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
             return latest, latest_positions
         if day == first_trading_day:
             return first_of_year
+        if day == year_anchor:
+            return end_of_year
         return read_day(day)
 
     rules = {}
-    previous_raw = end_of_year if days and days[0] == first_trading_day else (None, {})
-    for day in days + later_swap_days:
+    previous_raw = None, {}
+    prior_days = earlier_days + ([year_anchor] if year_anchor in history_days else [])
+    for day in prior_days + days + later_swap_days:
         raw = timeline_day(day)
         try:
             rules.update(direction_corrections(previous_raw, raw, cache_root))
@@ -520,10 +566,12 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     previous = end_of_year if previous_day == year_anchor else (None, {})
     comparison = common_otc = None
     timeline = []
+    exposure_by_day = {day: otc_exposure(timeline_day(day)[0], plan.get(day, {})) for day in prior_days}
     direction_revisions = [entry[1] for entry in plan.get(year_anchor, {}).values()]
     for index, day in enumerate(days):
         snapshot, positions = timeline_day(day)
         revisions = plan.get(day, {}) if snapshot else {}
+        exposure_by_day[day] = otc_exposure(snapshot, revisions)
         if revisions:
             positions = positions | {key: entry[0] for key, entry in revisions.items()}
             direction_revisions.extend(entry[1] for entry in revisions.values())
@@ -603,7 +651,8 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
               "earnings_columns": EARNINGS_COLUMNS, "deduplication_key": KEY_FIELDS,
               "customer_indexes": CUSTOMER_INDEXES, "otc": latest, "common_otc": common_otc,
               "comparison": comparison, "interval_baseline": interval_baseline,
-              "timeline": timeline, "history_sources": verified, "direction_revisions": direction_revisions,
+              "timeline": timeline, "exposure_by_day": exposure_by_day,
+              "history_sources": verified, "direction_revisions": direction_revisions,
               "coverage": coverage,
               "account": {"id": ACCOUNT_ID, "file": str(path.resolve()), "sha256": fingerprint, "through": through,
                           "latest": account_values(through), "last_available_date": max(usable, default=None),
