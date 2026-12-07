@@ -40,12 +40,13 @@ class TradeSummaryTests(unittest.TestCase):
 
     def test_same_day_workbook_groups_actual_trades_by_instrument_direction_and_currency(self):
         rows = [
-            self.trade("b1", "BUYER", 10, 9, fee=7),
-            self.trade("b2", "BUYER", 5, 8),
-            self.trade("s1", "SELLER", 2, 11, fee=5),
-            self.trade("a2", "SELLER", 3, 9, account="5526"),
-            self.trade("f1", "BUYER", 2, 4000, code="IM2612.CFE", account="5524", flag="CLOSE"),
-            {**self.trade("usd", "BUYER", 1, 1), "currencyCode": "USD"},
+            {**self.trade("b1", "BUYER", 10, 9, fee=7), "customize": {"operatorNo": "000101"}},
+            {**self.trade("b2", "BUYER", 5, 8), "customize": '{"operatorNo": "000101"}'},
+            {**self.trade("s1", "SELLER", 2, 11, fee=5), "customize": {"operatorNo": "000102"}},
+            {**self.trade("a2", "SELLER", 3, 9, account="5526"), "customize": "{'operatorNo': '000101'}"},
+            {**self.trade("f1", "BUYER", 2, 4000, code="IM2612.CFE", account="5524", flag="CLOSE"),
+             "customize": "{invalid"},
+            {**self.trade("usd", "BUYER", 1, 1), "currencyCode": "USD", "customize": {}},
             {**self.trade("bonus", "BUYER", 2, 10), "type": "BONUS"},
             {**self.trade("missing", "BUYER", 1, 10), "tradeAccount": None},
             {**self.trade("other", "BUYER", 1, 10), "tradeAccount": "OTHER"},
@@ -59,24 +60,26 @@ class TradeSummaryTests(unittest.TestCase):
             values = list(data["三账户合计"].values)
             self.assertEqual(values[0], app.COLUMNS)
             self.assertEqual([row[1:] for row in values[1:]], [
-                ("600000.SH", "买入", 15, "CNY", 130, 2),
-                ("600000.SH", "买入", 1, "USD", 1, 1),
-                ("600000.SH", "卖出", -5, "CNY", -49, 2),
-                ("IM2612.CFE", "买入", 2, "CNY", 1600000, 1),
+                ("600000.SH", "买入", 15, "CNY", 130, 2, "000101：2笔"),
+                ("600000.SH", "买入", 1, "USD", 1, 1, "未识别：1笔"),
+                ("600000.SH", "卖出", -5, "CNY", -49, 2, "000101：1笔；000102：1笔"),
+                ("IM2612.CFE", "买入", 2, "CNY", 1600000, 1, "未识别：1笔"),
             ])
             self.assertTrue(all(row[0].date() == DAY for row in values[1:]))
             summary = data["三账户合计"]
-            self.assertEqual(summary.auto_filter.ref, "A1:G5")
+            self.assertEqual(summary.auto_filter.ref, "A1:H5")
             self.assertEqual(summary["B2"].fill.fgColor.rgb, summary["B4"].fill.fgColor.rgb)
             self.assertNotEqual(summary["B4"].fill.fgColor.rgb, summary["B5"].fill.fgColor.rgb)
             self.assertEqual(summary["C2"].font.color.rgb, "FFA6293B")
             self.assertEqual(summary["C4"].font.color.rgb, "FF176648")
             self.assertEqual(summary["D4"].font.color.rgb, summary["C4"].font.color.rgb)
             self.assertEqual(data["5526"]["C2"].font.color.rgb, "FF176648")
-            self.assertEqual(list(data["5526"].values)[1][3:], (-3, "CNY", -27, 1))
+            self.assertEqual(list(data["5526"].values)[1][3:], (-3, "CNY", -27, 1, "000101：1笔"))
+            self.assertEqual(data["2602"]["H4"].value, "000102：1笔")
             checks = dict(data["取数说明"].values)
             self.assertEqual([checks[key] for key in ("已纳入成交笔数", "排除的非成交记录",
                                                        "其他账户成交笔数", "交易账户缺失笔数")], [6, 1, 1, 1])
+            self.assertEqual(checks["交易员工号未识别笔数"], 2)
         finally:
             data.close()
         self.assertTrue((self.data / "trade_summary/flows" / f"{DAY}.xlsx").is_file())
@@ -91,6 +94,19 @@ class TradeSummaryTests(unittest.TestCase):
         self.assertEqual(json.loads(result.read_text(encoding="utf-8")), first)
         self.assertEqual(self.run_day(rows, result, [recipients[1]]), book)
         self.assertNotEqual(json.loads(result.read_text(encoding="utf-8"))["delivery_key"], first["delivery_key"])
+
+    def test_groups_with_partly_missing_traders_keep_all_trades_in_the_breakdown(self):
+        rows = [
+            {**self.trade("b1", "BUYER", 1, 10), "customize": {"operatorNo": "000101"}},
+            self.trade("b2", "BUYER", 1, 10),
+            {**self.trade("b3", "BUYER", 1, 10, account="5526"), "customize": {"operatorNo": "000101"}},
+        ]
+        tables, stats = app.report_tables(DAY, rows)
+        by_account = {name: values for name, _, values in tables}
+        self.assertEqual(by_account[app.ALL_ACCOUNTS][0][-2:], (3, "000101：2笔；未识别：1笔"))
+        self.assertEqual(by_account["2602"][0][-2:], (2, "000101：1笔；未识别：1笔"))
+        self.assertEqual(by_account["5526"][0][-2:], (1, "000101：1笔"))
+        self.assertEqual(stats["trader_unidentified"], 1)
 
     def test_empty_day_exports_empty_summaries_but_other_dates_fail(self):
         book = self.run_day([])

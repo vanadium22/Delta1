@@ -1,6 +1,7 @@
 """Fetch and summarize the Shanghai business date's BCT trades for Work Automation."""
 
 import argparse
+import ast
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from email.errors import HeaderParseError
@@ -37,7 +38,8 @@ CLOCK = "15:30"
 MAIL_CONFIG = "trade_summary_mail.local.json"
 ALL_ACCOUNTS = "三账户合计"
 DIRECTIONS = {"BUYER": ("买入", 1), "SELLER": ("卖出", -1)}
-COLUMNS = ("交易日", "标的", "买卖方向", "变动数量", "币种", "累计成交金额", "成交笔数")
+TRADER_COLUMN = "交易员及成交笔数"
+COLUMNS = ("交易日", "标的", "买卖方向", "变动数量", "币种", "累计成交金额", "成交笔数", TRADER_COLUMN)
 BAND_FILLS = tuple(PatternFill("solid", fgColor=color) for color in ("FFEAF2FB", "FFFFFFFF"))
 DIRECTION_STYLES = {
     "买入": (PatternFill("solid", fgColor="FFFBE6E8"), Font(bold=True, color="FFA6293B")),
@@ -45,6 +47,7 @@ DIRECTION_STYLES = {
 }
 CENTER = Alignment(horizontal="center", vertical="center")
 MIDDLE = Alignment(vertical="center")
+WRAP = Alignment(vertical="center", wrap_text=True)
 
 
 def validate_recipients(addresses):
@@ -111,8 +114,31 @@ def task_definition(data, outputs, config, bct_script):
     }
 
 
+def trader_id(customize):
+    if isinstance(customize, str):
+        try:
+            customize = json.loads(customize)
+        except ValueError:
+            try:
+                customize = ast.literal_eval(customize.strip())
+            except (SyntaxError, ValueError):
+                return None
+    operator = customize.get("operatorNo") if isinstance(customize, dict) else None
+    if type(operator) in (str, int):
+        return str(operator).strip() or None
+    return None
+
+
+def format_traders(counts):
+    identified = sorted(operator for operator in counts if operator is not None)
+    parts = [f"{operator}：{counts[operator]:,}笔" for operator in identified]
+    if counts[None]:
+        parts.append(f"未识别：{counts[None]:,}笔")
+    return "；".join(parts)
+
+
 def report_tables(day, rows):
-    summaries = {name: defaultdict(lambda: [ZERO, ZERO, 0]) for name in (ALL_ACCOUNTS, *ACCOUNTS)}
+    summaries = {name: defaultdict(lambda: [ZERO, ZERO, Counter()]) for name in (ALL_ACCOUNTS, *ACCOUNTS)}
     stats = Counter()
     for index, row in enumerate(rows, 2):
         if row["type"] != "TRADE":
@@ -137,16 +163,19 @@ def report_tables(day, rows):
 
         key = code, side, currency
         sign = DIRECTIONS[side][1]
+        operator = trader_id(row.get("customize"))
         for name in (ALL_ACCOUNTS, account):
             sums = summaries[name][key]
             sums[0] += quantity * sign
             sums[1] += gross * sign
-            sums[2] += 1
+            sums[2][operator] += 1
         stats["trades"] += 1
+        if operator is None:
+            stats["trader_unidentified"] += 1
 
     tables = [
-        (name, COLUMNS, [(day, code, DIRECTIONS[side][0], qty, currency, gross, count)
-                         for (code, side, currency), (qty, gross, count) in sorted(groups.items())])
+        (name, COLUMNS, [(day, code, DIRECTIONS[side][0], qty, currency, gross, sum(counts.values()), format_traders(counts))
+                         for (code, side, currency), (qty, gross, counts) in sorted(groups.items())])
         for name, groups in summaries.items()
     ]
     tables.append(("取数说明", ("项目", "说明"), [
@@ -155,8 +184,10 @@ def report_tables(day, rows):
         ("范围", "2602（BCT 5102）、5526、5524 的成交记录"),
         ("变动数量", "按流水单位，买入为正、卖出为负，期货为手"),
         ("累计成交金额", "当日同标的、同方向、同币种的费前成交金额合计，买入为正、卖出为负"),
+        (TRADER_COLUMN, "按流水 customize.operatorNo 的工号统计，每条已纳入的成交流水计一笔"),
         ("BCT 原始记录数", len(rows)),
         ("已纳入成交笔数", stats["trades"]),
+        ("交易员工号未识别笔数", stats["trader_unidentified"]),
         ("排除的非成交记录", stats["non_trade"]),
         ("其他账户成交笔数", stats["other_account"]),
         ("交易账户缺失笔数", stats["unassigned"]),
@@ -179,10 +210,11 @@ def style_trade_row(band_by_instrument, row, cells):
     cells[2].font = cells[3].font = indicator_font
     for index in (0, 2, 4):
         cells[index].alignment = CENTER
+    cells[-1].alignment = WRAP
 
 
 def publish_book(outputs, day, tables):
-    version = content_hash((3, tables))
+    version = content_hash((4, tables))
     directory = outputs / day.isoformat() / version
     book = directory / f"账户成交汇总_{day}.xlsx"
     descriptor = directory / "attachment.json"
@@ -208,7 +240,7 @@ def publish_book(outputs, day, tables):
         write_book(
             staged_book, tables,
             column_widths={"交易日": 14, "标的": 20, "买卖方向": 14, "变动数量": 17, "币种": 10,
-                           "累计成交金额": 23, "成交笔数": 12, "项目": 24, "说明": 72},
+                           "累计成交金额": 23, "成交笔数": 12, TRADER_COLUMN: 54, "项目": 24, "说明": 72},
             number_formats={"变动数量": quantity_format, "累计成交金额": "#,##0.00", "成交笔数": "#,##0"},
             filter_sheets=(ALL_ACCOUNTS, *ACCOUNTS), row_styles=row_styles,
         )
