@@ -43,6 +43,15 @@ def code(value):
     return str(value or '').strip().upper()
 
 
+def borrow_etf_code(value):
+    symbol = code(value)
+    if re.fullmatch(r'5[0-9]{5}', symbol):
+        return symbol + '.SH'
+    if re.fullmatch(r'1[0-9]{5}', symbol):
+        return symbol + '.SZ'
+    return symbol
+
+
 def date_time(value):
     value = str(value or '').strip()
     if not value:

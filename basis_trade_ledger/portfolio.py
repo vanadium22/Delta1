@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from dashboard.native.instruments import UNDERLYINGS
 
-from .model import DIRECTIONS, LEGS, ZERO, calculate, group_is_active, now, revalue
+from .model import DIRECTIONS, LEGS, ZERO, borrow_etf_code, calculate, group_is_active, now, revalue
 from .quotes import effective_marks
 from .wind_close import WIND_CLOSE, WIND_LOCAL_CLOSE
 
@@ -139,7 +139,7 @@ def borrow_capacity(records, limits, section):
     visible = {etf for etf, rule in limits.items() if section in (ALL_GROUPS, rule['index'])}
     for row in records:
         cfg = row['config']
-        etf, index = cfg['etf'], index_section(cfg)
+        etf, index = borrow_etf_code(cfg['etf']), index_section(cfg)
         sections[etf].add(index)
         quantity = row['result']['etf'].quantity
         held[etf] += max(ZERO, -quantity)

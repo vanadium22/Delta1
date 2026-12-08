@@ -1,6 +1,6 @@
 {
   "module": "basis_trade_ledger",
-  "release_date": "2026-12-04",
+  "release_date": "2026-12-08",
   "release_stage": "local-validation",
   "excel_exchange_version": 1,
   "realtime_poll_seconds": 3,
@@ -9,6 +9,7 @@
   "dashboard_consumer_subscriptions": true,
   "portfolio_position_details": true,
   "portfolio_etf_borrow_limits": true,
+  "global_etf_borrow_limits_entry": true,
   "portfolio_hedge_borrow_projection": true,
   "editable_group_instruments": true,
   "ledger_deletions": true,

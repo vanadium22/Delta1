@@ -3,6 +3,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QHeaderView, QScrollArea, QTabWidget, QVBoxLayout, QWidget
 
 from .hedge_widget import HedgePage
+from .model import borrow_etf_code
 from .portfolio import daily_trades_text, date_filter, index_section, section_title
 from .widgets import MetricCard, Table, button, fmt, label, text_input
 
@@ -339,17 +340,18 @@ class PortfolioPage(QWidget):
         if configs == self.hedge_configs and indices == self.hedge_capacities:
             return
         self.hedge_configs, self.hedge_capacities = configs, indices
-        etfs = sorted(set(indices) | {cfg['etf'] for cfg in configs})
+        etfs = sorted(set(indices) | {borrow_etf_code(cfg['etf']) for cfg in configs})
         self.replace_choices(self.hedge_etf, [(etf, etf) for etf in etfs])
         self.update_hedge_groups(refresh=refresh)
 
     def update_hedge_groups(self, _index=-1, *, refresh=True):
         etf = self.hedge_etf.currentData()
         indices = set(self.hedge_capacities.get(etf, ()))
-        indices.update(index_section(cfg) for cfg in self.hedge_configs if cfg['etf'] == etf)
-        candidates = [cfg for cfg in self.hedge_configs if etf and (cfg['etf'] == etf or index_section(cfg) in indices)]
-        candidates.sort(key=lambda cfg: cfg['etf'] != etf)
-        preferred = next((cfg['id'] for cfg in candidates if cfg['etf'] == etf), None) if self.reference_etf != etf else None
+        same_etf = [cfg for cfg in self.hedge_configs if borrow_etf_code(cfg['etf']) == etf]
+        indices.update(index_section(cfg) for cfg in same_etf)
+        related = [cfg for cfg in self.hedge_configs if index_section(cfg) in indices and borrow_etf_code(cfg['etf']) != etf]
+        candidates = same_etf + related
+        preferred = same_etf[0]['id'] if same_etf and self.reference_etf != etf else None
         self.reference_etf = etf
         self.replace_choices(self.hedge_group, [(f"{cfg['name']} · {cfg['futures']}", cfg['id']) for cfg in candidates],
                              preferred=preferred)

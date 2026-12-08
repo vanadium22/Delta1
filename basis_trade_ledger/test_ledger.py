@@ -484,7 +484,7 @@ class PortfolioTest(unittest.TestCase):
         reports = [
             group_rollup(cfg, [posted('卖基差', shares=1300, time='2026-11-23 10:00'),
                                posted('ETF买入', shares=300, time='2026-11-24 10:00')], {}, {}),
-            group_rollup(dict(cfg, id=2, index='000300.SH'), [posted('ETF卖出', shares=500)], {}, {}),
+            group_rollup(dict(cfg, id=2, etf='510500', index='000300.SH'), [posted('ETF卖出', shares=500)], {}, {}),
             group_rollup(dict(cfg, id=3), [posted('ETF买入', shares=800)], {}, {}),
             group_rollup(dict(cfg, id=4, etf='512500.SH'), [posted('ETF卖出', shares=200)], {}, {}),
             group_rollup(dict(cfg, id=5), [trade_data(fills('ETF卖出', shares=200), 'draft')], {}, {}),
@@ -525,6 +525,27 @@ class PortfolioTest(unittest.TestCase):
                 ledger.set_borrow_limit(dict(first, etf='510510.SH', limit=''), create=True)
             capacity = borrow_capacity([], Ledger(path).borrow_limits(), '000905.SH')
             self.assertEqual({row['etf']: row['available'] for row in capacity}, {'510500.SH': 1000, '159922.SZ': 3500})
+
+    def test_global_borrow_limits_accept_share_counts_and_legacy_codes_without_groups(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'ledger.sqlite'
+            ledger = Ledger(path)
+            with ledger.connection(write=True) as con:
+                con.execute('INSERT INTO preferences VALUES (?, ?)',
+                            ('borrow-limit:510500', '{"index":"", "limit":1000}'))
+            self.assertEqual(ledger.borrow_limits(), {'510500.SH': {'index': '', 'limit': 1000}})
+            with self.assertRaisesRegex(ValueError, '已设置额度'):
+                ledger.set_borrow_limit(dict(etf='510500.SH', limit='2500'), create=True)
+            ledger.set_borrow_limit(dict(etf='510500.SH', limit='2，500 份'))
+            ledger.set_borrow_limit(dict(etf='159922', limit='1,250,000'), create=True)
+            with self.assertRaises(ValueError):
+                ledger.set_borrow_limit(dict(etf='159922.SZ', limit='份'))
+            restored = Ledger(path)
+            self.assertEqual(restored.groups(), [])
+            capacity = borrow_capacity(restored.portfolio(), restored.borrow_limits(), ALL_GROUPS)
+            self.assertEqual({row['etf']: row['available'] for row in capacity}, {'510500.SH': 2500, '159922.SZ': 1250000})
+            restored.set_borrow_limit(dict(etf='510500', limit=''))
+            self.assertEqual(ledger.borrow_limits(), {'159922.SZ': {'index': '', 'limit': 1250000}})
 
 
 class RealtimeTest(unittest.TestCase):

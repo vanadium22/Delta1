@@ -6,7 +6,7 @@ import sqlite3
 
 from shared_data.paths import DataPaths
 
-from .model import LEGS, code, group_config, now, number, plan_config, trade_data
+from .model import LEGS, borrow_etf_code, code, group_config, now, number, plan_config, trade_data
 
 
 BORROW_LIMIT_PREFIX = 'borrow-limit:'
@@ -103,30 +103,38 @@ class Ledger:
 
     def borrow_limits(self):
         with self.connection() as con:
-            return {key.removeprefix(BORROW_LIMIT_PREFIX): json.loads(value) for key, value in con.execute(
-                'SELECT key,value FROM preferences WHERE key GLOB ?', (BORROW_LIMIT_PREFIX + '*',))}
+            # When both spellings were saved by an older version, use the explicit exchange code.
+            return {borrow_etf_code(key.removeprefix(BORROW_LIMIT_PREFIX)): json.loads(value)
+                    for key, value in con.execute('SELECT key,value FROM preferences WHERE key GLOB ? ORDER BY length(key)',
+                                                  (BORROW_LIMIT_PREFIX + '*',))}
 
     def set_borrow_limit(self, values, *, create=False):
-        etf = code(values.get('etf'))
+        etf = borrow_etf_code(values.get('etf'))
         index = code(values.get('index'))
         if not re.fullmatch(r'[0-9]{6}(?:\.(?:SH|SZ))?', etf):
-            raise ValueError('请填写与交易组一致的 ETF 代码，例如 510500.SH')
+            raise ValueError('请填写六位 ETF 代码，例如 510500 或 510500.SH')
         if index and not re.fullmatch(r'[A-Z0-9]+(?:\.[A-Z0-9]+)?', index):
             raise ValueError('请填写有效的跟踪指数代码')
-        limit = number(values.get('limit'), '可融券上限（份）', zero=True, integer=True)
+        value = values.get('limit')
+        shares = '' if value is None else str(value).strip()
+        provided = bool(shares)
+        shares = shares.removesuffix('份').strip().replace('，', ',')
+        if provided and not shares:
+            raise ValueError('请填写可融券上限的整数份额')
+        limit = number(shares, '可融券上限（份）', zero=True, integer=True)
         if create and limit is None:
             raise ValueError('请填写可融券上限')
         key = BORROW_LIMIT_PREFIX + etf
+        bare = etf.partition('.')[0]
+        legacy_key = BORROW_LIMIT_PREFIX + bare if borrow_etf_code(bare) == etf else key
         rule = None if limit is None else dict(index=index, limit=int(limit))
         with self.connection(write=True) as con:
-            if create:
-                if con.execute('SELECT 1 FROM preferences WHERE key=?', (key,)).fetchone():
-                    raise ValueError('该 ETF 已设置额度，请选择该行修改')
+            keys = key, legacy_key
+            if create and con.execute('SELECT 1 FROM preferences WHERE key IN (?,?)', keys).fetchone():
+                raise ValueError('该 ETF 已设置额度，请选择该行修改')
+            con.execute('DELETE FROM preferences WHERE key IN (?,?)', keys)
+            if rule is not None:
                 con.execute('INSERT INTO preferences VALUES (?, ?)', (key, encode(rule)))
-            elif rule is None:
-                con.execute('DELETE FROM preferences WHERE key=?', (key,))
-            else:
-                con.execute('INSERT OR REPLACE INTO preferences VALUES (?, ?)', (key, encode(rule)))
         return etf, rule
 
     @staticmethod

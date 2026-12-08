@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QGridLayout, 
 from script_making.desktop_theme import STYLE
 
 from .hedge_widget import HedgePage
-from .model import LEGS, calculate, date_time, group_is_active, now, number, revalue
+from .model import LEGS, borrow_etf_code, calculate, date_time, group_is_active, now, number, revalue
 from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, filtered, index_section, portfolio_values, section_title
 from .portfolio_widget import DailyTradesPage, PortfolioFilters, PortfolioPage
 from .quotes import POLL_MS, MarketQuotes, compatible_marks, effective_marks, newer_closes
@@ -129,6 +129,7 @@ class LedgerWindow(QMainWindow):
         toolbar.addWidget(label('基差交易台账', 'title'))
         toolbar.addStretch()
         toolbar.addWidget(button('今日成交', self.open_daily_trades))
+        toolbar.addWidget(button('ETF 融券额度', self.open_borrow_limits))
         self.import_button = button('导入 Excel', self.pick_workbook)
         toolbar.addWidget(self.import_button)
         self.export_button = button('导出 Excel', lambda: None)
@@ -454,6 +455,11 @@ class LedgerWindow(QMainWindow):
         self.show_portfolio(TODAY_TRADES)
         self.render_group_list()
 
+    def open_borrow_limits(self):
+        self.show_portfolio(ALL_GROUPS)
+        self.portfolio_page.tabs.setCurrentWidget(self.portfolio_page.borrow_page)
+        self.render_group_list()
+
     def open_daily_group(self, group_id):
         if self.has_filtered_groups():
             self.reset_filters_for_new_group()
@@ -627,7 +633,7 @@ class LedgerWindow(QMainWindow):
             return
         etf = selection[1]
         cfg = record['config']
-        same_etf = etf == cfg['etf']
+        same_etf = etf == borrow_etf_code(cfg['etf'])
         config = dict(cfg, etf=etf, index=index_section(cfg))
         quotes = dict(record['quotes'])
         if not same_etf:
@@ -663,7 +669,7 @@ class LedgerWindow(QMainWindow):
     def detail_borrow_capacity(self):
         if not self.detail_hedge_active() or self.portfolio_records is None:
             return None
-        etf = self.config['etf']
+        etf = borrow_etf_code(self.config['etf'])
         limits = {etf: self.portfolio_limits.get(etf, {'index': '', 'limit': None})}
         capacity = borrow_capacity(self.portfolio_records, limits, ALL_GROUPS)
         return next(row for row in capacity if row['etf'] == etf)
@@ -673,14 +679,14 @@ class LedgerWindow(QMainWindow):
         if scope is None:
             return
         current = self.portfolio_limits.get(etf, {})
-        fields = (('etf', 'ETF 代码', '与交易组一致，例如 510500.SH'),
+        fields = (('etf', 'ETF 代码', '例如 510500 或 159922.SZ'),
                   ('index', '跟踪指数', '选填，例如 000905.SH'),
-                  ('limit', '可融券上限（份）', '留空清除额度' if etf else '填写总份额'))
-        values = dict(etf=etf, index=current.get('index') or ('' if scope == ALL_GROUPS else scope),
+                  ('limit', '可融券上限（份）', '留空清除额度' if etf else '例如 1250000'))
+        values = dict(etf=etf, index=current.get('index', '' if scope == ALL_GROUPS else scope),
                       limit=current.get('limit'))
         dialog = FormDialog('修改 ETF 额度' if etf else '新增 ETF 额度', fields, values,
                             lambda fields: self.ledger.set_borrow_limit(fields, create=not etf), self,
-                            hint='同一指数可以添加多只 ETF。每只 ETF 的已用额度按各组未回补空头计算。')
+                            hint='每只 ETF 单独填写总额度，所有交易组共用。可在创建交易组前设置。')
         if etf:
             dialog.fields['etf'].setReadOnly(True)
         if dialog.exec():
@@ -694,6 +700,9 @@ class LedgerWindow(QMainWindow):
             self.render_portfolio()
             if rule is not None:
                 self.portfolio_page.select_borrow_code(code)
+            if self.portfolio_records is None:
+                self.request_portfolio()
+            self.statusBar().showMessage(f'{code} 额度已保存' if rule is not None else f'{code} 额度已清除', 5000)
 
     def load_group(self):
         self.config, trades, self.base_quotes, self.audit = self.ledger.open_group(self.group_id)
