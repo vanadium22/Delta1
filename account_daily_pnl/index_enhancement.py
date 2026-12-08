@@ -16,6 +16,7 @@ from .index_positions import (
     LONG, SHORT, SWAP_SIDES, POSITION_FIELDS, daily_index_exposure, index_code, index_position, snapshot_positions,
 )
 from .ledger import ZERO, rounded, total
+from .reporting import REPORTING_START, chart_days, latest_row, profit_views, stored_rows
 from .series import SERIES_FILENAME, load_series
 from .strategy_pnl import WORKBOOK_ERRORS
 from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, VALUATION_SHEET, ReportError, check_swap_history,
@@ -23,6 +24,8 @@ from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, VALUATION_SHEET, R
 
 
 CHART_NAME = "指数增强收益.png"
+HISTORY_CHART_NAME = "指数增强历史收益.png"
+EXPOSURE_CHART_NAME = "5524敞口占比.png"
 REPORT_NAME = "index_enhancement_pnl.json"
 ACCOUNT_ID = "5524"
 HISTORY_START = "2026-03-04"
@@ -449,8 +452,10 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
     return snapshot, positions
 
 
-def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_root=None, local_only=False):
-    from .charts import write_index_enhancement_chart
+def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_root=None, local_only=False,
+                              chart_start=REPORTING_START, account_positions=None):
+    from .business_charts import write_exposure_chart, write_index_enhancement_chart
+    from .position_reconciliation import exposure_ratio_5524
 
     path = outputs / SERIES_FILENAME
     fingerprint = sha256(path)
@@ -546,19 +551,32 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     timeline = []
     exposure_by_day = {}
     prior_index_positions = None
-    for day in prior_days:
-        index_positions = snapshot_positions(timeline_day(day)[0], plan.get(day, {}))
-        exposure_by_day[day] = daily_index_exposure(index_positions, prior_index_positions, day)
-        prior_index_positions = index_positions
-    direction_revisions = [entry[1] for entry in plan.get(year_anchor, {}).values()]
-    for index, day in enumerate(days):
-        snapshot, positions = timeline_day(day)
-        revisions = plan.get(day, {}) if snapshot else {}
+    chart_daily = {}
+    previous_close = None, {}
+
+    def capture_day(day, snapshot, positions, revisions):
+        nonlocal prior_index_positions, previous_close
         index_positions = snapshot_positions(snapshot, revisions)
         exposure_by_day[day] = daily_index_exposure(index_positions, prior_index_positions, day)
         prior_index_positions = index_positions
         if revisions:
             positions = positions | {key: entry[0] for key, entry in revisions.items()}
+        if day >= chart_start:
+            daily = period_comparison(snapshot, previous_close[0], positions, previous_close[1],
+                                      rollover_positions=positions, account_value=rows.get(day, {}).get("net_pnl"))
+            chart_daily[day] = decimal_value(daily["pnl"]["business_total"])
+        previous_close = snapshot, positions
+        return positions
+
+    for day in prior_days:
+        snapshot, positions = timeline_day(day)
+        capture_day(day, snapshot, positions, plan.get(day, {}))
+    direction_revisions = [entry[1] for entry in plan.get(year_anchor, {}).values()]
+    for index, day in enumerate(days):
+        snapshot, positions = timeline_day(day)
+        revisions = plan.get(day, {}) if snapshot else {}
+        positions = capture_day(day, snapshot, positions, revisions)
+        if revisions:
             direction_revisions.extend(entry[1] for entry in revisions.values())
         current = snapshot, positions
         account = rows.get(day, {})
@@ -642,9 +660,27 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
               "account": {"id": ACCOUNT_ID, "file": str(path.resolve()), "sha256": fingerprint, "through": through,
                           "latest": account_values(through), "last_available_date": max(usable, default=None),
                           "same_day": account_values(common) if common else None}, "notes": notes}
-    chart = outputs / CHART_NAME
-    write_index_enhancement_chart(chart, report)
-    report["chart_sha256"] = sha256(chart)
+    views = profit_views(calendar_days, chart_start, chart_daily)
+    account_positions = account_positions or {}
+    exposure_rows = [{"day": day, **exposure_ratio_5524(exposure_by_day.get(day),
+                                                        account_positions.get(day, {}).get(ACCOUNT_ID))}
+                     for day in chart_days(calendar_days, chart_start)]
+    sources_through = {"account": through,
+                       "swap": max((day for day, values in exposure_by_day.items() if values is not None), default=None)}
+    chart_info = {"start": chart_start, "sources_through": sources_through, "profit": {}}
+    for scope, name in (("annual", CHART_NAME), ("history", HISTORY_CHART_NAME)):
+        start, chart_rows = views[scope]
+        write_index_enhancement_chart(outputs / name, chart_rows, start=start, scope=scope, sources=sources_through)
+        latest_profit = latest_row(chart_rows, "daily")
+        chart_info["profit"][scope] = {"start": start, "latest": latest_profit["day"] if latest_profit else None,
+                                      "rows": stored_rows(chart_rows), "sha256": sha256(outputs / name)}
+    exposure_path = outputs / EXPOSURE_CHART_NAME
+    write_exposure_chart(exposure_path, exposure_rows, start=chart_start, sources=sources_through)
+    latest_exposure = latest_row(exposure_rows, "net", "single_side")
+    chart_info["exposure"] = {"latest": latest_exposure["day"] if latest_exposure else None,
+                              "rows": stored_rows(exposure_rows), "sha256": sha256(exposure_path)}
+    report["reporting"] = chart_info
+    report["chart_sha256"] = chart_info["profit"]["annual"]["sha256"]
     atomic_json(outputs / REPORT_NAME, report)
     if direction_revisions:
         print(f"指数增强按最新有效方向回修 {len(direction_revisions)} 条历史估值记录，详见本机 JSON。", flush=True)
@@ -653,5 +689,6 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     print(f"指数增强历史日报缺 {len(coverage['missing_reports'])} 日；"
           f"总收益可画当日 {coverage['daily_total_days']} 日、年内累计 {coverage['ytd_total_days']} 日、"
           f"区间累计 {coverage['interval_total_days']} 日。", flush=True)
-    print(f"指数增强收益图：{chart}，估值日 {swap['date'] or '待补'}，共同交易日 {common or '待补'}。", flush=True)
+    print(f"指数增强收益图：{outputs / CHART_NAME}、{outputs / HISTORY_CHART_NAME}。", flush=True)
+    print(f"5524 敞口占比图：{exposure_path}，共同交易日 {chart_info['exposure']['latest'] or '待补'}。", flush=True)
     return report

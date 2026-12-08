@@ -1,3 +1,4 @@
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,9 +8,12 @@ from shared_data.io import atomic_json, sha256
 
 from .baseline import BASE_DAY
 from .index_enhancement import (
-    CHART_NAME, REVISION_COLUMNS, period_comparison, publish_index_enhancement, read_snapshot,
+    CHART_NAME, EXPOSURE_CHART_NAME, HISTORY_CHART_NAME, REVISION_COLUMNS,
+    period_comparison, publish_index_enhancement, read_snapshot,
 )
 from .index_positions import MARKET, POSITION_FIELDS, daily_index_exposure, snapshot_positions
+from .position_reconciliation import AccountPosition, exposure_ratio_5524
+from .reporting import profit_views
 from .series import SERIES_FILENAME
 from .swap_report import EARNINGS_COLUMNS, VALUATION_COLUMNS, ReportError
 from .test_swap_report import make_swap
@@ -105,6 +109,60 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(new["comparison"]["date"], latest["date"])
         self.assertIsNone(new["comparison"]["daily"]["pnl"]["business_total"])
         self.assertEqual(new["comparison"]["ytd"]["pnl"]["business_total"], "18.00")
+
+    def test_december_first_charts_run_from_prior_close_and_keep_lagging_dates(self):
+        days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04",
+                "2026-12-07", "2026-12-08"]
+        columns = (*VALUATION_COLUMNS, *POSITION_FIELDS)
+        reports = []
+        for i, day in enumerate(days[:5]):
+            short = {**row("S", "000905.SH", values=(0, 0, 50 + 10 * i, 0)), MARKET: 600000}
+            long = {**row("L", "000905.SH", "多头", "收取", desk="量化交易台1", values=(0, 0, 10 + 4 * i, 0)),
+                    MARKET: 500000}
+            reports.append(self.report(day, [short, long], columns=columns))
+        latest = reports[-1]
+        paths = {report["date"]: Path(report["path"]) for report in reports}
+        through = days[-2]
+        atomic_json(self.root / SERIES_FILENAME, {
+            "schema_version": 1, "baseline_date": BASE_DAY, "currency": "CNY", "through": through,
+            "rows": [{"trading_date": day, "account_id": account, "net_pnl": "6"}
+                     for day in days[:-1] for account in ("2602", "5526", "5524", "total")],
+        })
+        exchange = {"IC2612.CFE": AccountPosition(1, 0, 75000, 0, 200, 6, 0)}
+        positions = {day: {"5524": exchange} for day in days[:-1]}
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
+            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days,
+                                               account_positions=positions)
+        reporting = report["reporting"]
+        self.assertEqual(reporting["sources_through"], {"account": through, "swap": latest["date"]})
+        self.assertEqual(reporting["start"], "2026-12-01")
+        for scope in ("annual", "history"):
+            view = reporting["profit"][scope]
+            self.assertEqual(view["latest"], "2026-12-04")
+            self.assertEqual([row["day"] for row in view["rows"]], days[1:])
+            self.assertEqual([row["daily"] for row in view["rows"]], ["20.00"] * 4 + [None, None])
+            self.assertEqual([row["cumulative"] for row in view["rows"]],
+                             ["20.00", "40.00", "60.00", "80.00", None, None])
+        ratio_chart = reporting["exposure"]
+        self.assertEqual(ratio_chart["latest"], "2026-12-04")
+        self.assertEqual(ratio_chart["rows"][3], {"day": "2026-12-04", "net": "-25000", "single_side": "600000",
+                                                 "ratio": str(Decimal(-25000) / Decimal(600000))})
+        self.assertTrue(all(row["ratio"] is None for row in ratio_chart["rows"][-2:]))
+        self.assertEqual(exposure_ratio_5524({}, exchange), {"net": Decimal(75000), "single_side": Decimal(0), "ratio": None})
+        for name in (CHART_NAME, HISTORY_CHART_NAME, EXPOSURE_CHART_NAME):
+            self.assertEqual((self.root / name).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_annual_profit_restarts_at_year_boundary_and_history_keeps_unfilled_gap(self):
+        days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-31", "2027-01-04"]
+        views = profit_views(days, "2026-12-01", {days[0]: 400, days[1]: 10, days[3]: -12, days[4]: 3},
+                             {days[1]: 4, days[2]: 0, days[3]: -1, days[4]: -2})
+        annual_start, annual = views["annual"]
+        history_start, history = views["history"]
+        self.assertEqual((annual_start, history_start), ("2027-01-01", "2026-12-01"))
+        self.assertEqual([(row["daily"], row["cumulative"], row["cumulative_difference"]) for row in annual],
+                         [(3, 3, -2)])
+        self.assertEqual([(row["daily"], row["cumulative"], row["cumulative_difference"]) for row in history],
+                         [(10, 10, 4), (None, None, 4), (-12, None, 3), (3, None, 1)])
 
     def test_history_starts_march_four_and_interval_keeps_missing_dates_blank(self):
         days = ["2025-12-31", "2026-01-05", "2026-03-03", "2026-03-04", "2026-03-05", "2026-03-06",

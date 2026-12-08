@@ -20,6 +20,7 @@ from .daily_cache import digest, funding_inputs, price_inputs, resume, save, unp
 from .ledger import POSITIONS, SUMMARY, ZERO, money, report, snapshot_checks
 from .performance import PERIOD_COLUMNS, Performance, period_summary, sheet_rows
 from .prices import resolve
+from .reporting import REPORTING_START
 from .seed import ARCHIVE_NAME, install_seed, make_seed
 from .series import EXPORT_REVISION, SERIES_FILENAME, write_series
 from .sources import ArchiveUnavailable, archive_missing, bct_credential_path, read_source, write_book
@@ -308,6 +309,8 @@ def run(args, root, outputs, now):
 
     config_file = args.config or root / "inputs" / "config.local.json"
     config = read_json(config_file, {})
+    if not (args.only_day or args.skip_strategy or args.prepare):
+        chart_start = getattr(args, "chart_start", None) or date_text(config.get("chart_start", REPORTING_START))
     if getattr(args, "setup_daily", False):
         from .setup_daily import configure_credentials, configure_daily
 
@@ -383,7 +386,8 @@ def run(args, root, outputs, now):
 
         index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
                                                  cache_root=root / "index_enhancement_cache",
-                                                 local_only=args.no_download or not swap.get("source_date"))
+                                                 local_only=args.no_download or not swap.get("source_date"),
+                                                 chart_start=chart_start, account_positions=positions)
     if not account_day and (automatic or company_run or getattr(args, "scheduled", False)
                             or getattr(args, "setup_daily", False)):
         print("账户日报已保存，所需交易日的盈亏仍有缺项。", flush=True)
@@ -394,7 +398,8 @@ def run(args, root, outputs, now):
 
         account_days = [day for day in days if account_day is None or day <= account_day]
         strategy_day = publish_strategy(REPO, root, outputs, account_days, source=strategy_source,
-                                       account_positions=positions, swap_exposure=index_report["exposure_by_day"])
+                                       account_positions=positions, swap_exposure=index_report["exposure_by_day"],
+                                       chart_start=chart_start, chart_calendar=report_calendar)
         if not strategy_day:
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2
@@ -416,6 +421,7 @@ def main(argv=None):
     paths = DataPaths.for_repo(REPO)
     parser = argparse.ArgumentParser(description="三账户场内持仓与收益日更")
     parser.add_argument("--date", help="显式指定一个已完成交易日，默认前一个交易日")
+    parser.add_argument("--chart-start", type=date_text, help=f"覆盖本机配置的收益与敞口起算日，默认 {REPORTING_START}")
     parser.add_argument("--only-day", action="store_true", help="仅导出目标日，优先续用已有日终持仓")
     parser.add_argument("--prepare", action="store_true", help="仅准备输入 Excel")
     parser.add_argument("--no-download", action="store_true", help="仅使用现有 BCT、收益互换和策略台日报文件")

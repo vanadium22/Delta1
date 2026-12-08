@@ -1,0 +1,330 @@
+"""Draw the business PnL, position reconciliation and exposure reports."""
+
+from contextlib import contextmanager
+from decimal import Decimal
+from functools import partial
+import math
+import os
+from pathlib import Path
+
+from .charts import _amount_ticks, _draw_text, _save_png, chart_font
+from .reporting import latest_row
+
+
+INK, MUTED = "#172B44", "#52677E"
+BLUE, RED, GREEN = "#25598E", "#B94945", "#317B63"
+BACKGROUND, WHITE, HIGHLIGHT = "#EEF3F8", "#FFFFFF", "#ECF4FC"
+GRID, ZERO_LINE, PENDING = "#DFE8F0", "#8397AC", "#F0F3F6"
+WAN = Decimal(10000)
+LEFT, RIGHT = 143, 965
+PANEL_X, PANEL_W = 1069, 445
+
+
+def amount(value):
+    if value is None:
+        return "—"
+    return signed(Decimal(value) / WAN)
+
+
+def signed(value, places=2):
+    return (f"{value:+,.{places}f}" if value else f"{value:,.{places}f}").replace("-", "−")
+
+
+def signed_color(value):
+    if value is None or value == 0:
+        return MUTED
+    return RED if value > 0 else GREEN
+
+
+def lots(value, *, diff=False):
+    if value is None:
+        return "—"
+    fmt = "+,.6f" if diff else ",.6f"
+    return format(value, fmt).rstrip("0").rstrip(".").replace("-", "−")
+
+
+class Canvas:
+    def __init__(self, painter, family):
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QColor, QPen
+
+        self.painter = painter
+        self.point, self.rect, self.color, self.pen = QPointF, QRectF, QColor, QPen
+        self.text = partial(_draw_text, painter, family)
+
+    def panel(self, x, y, width, height, color=WHITE):
+        self.painter.setPen(self.pen(self.color(color)))
+        self.painter.setBrush(self.color(color))
+        self.painter.drawRoundedRect(self.rect(x, y, width, height), 13, 13)
+
+    def fill(self, x, y, width, height, color):
+        self.painter.fillRect(self.rect(x, y, width, height), self.color(color))
+
+    def line(self, x1, y1, x2, y2, color=GRID, width=1):
+        self.painter.setPen(self.pen(self.color(color), width))
+        self.painter.drawLine(self.point(x1, y1), self.point(x2, y2))
+
+    def dot(self, x, y, color, radius):
+        self.painter.setPen(self.color(color))
+        self.painter.setBrush(self.color(color))
+        self.painter.drawEllipse(self.point(x, y), radius, radius)
+
+
+@contextmanager
+def image_canvas(path, height):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    family = chart_font()
+    image = QImage(1560, height, QImage.Format.Format_RGB32)
+    image.fill(QColor(BACKGROUND))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    try:
+        yield Canvas(painter, family)
+    finally:
+        painter.end()
+    _save_png(image, Path(path))
+    del app
+
+
+def chart_header(canvas, title, start, latest, *, scope=None):
+    canvas.text(47, 66, title, size=43, bold=True)
+    period = "年内" if scope == "annual" else "历史全局" if scope == "history" else None
+    pieces = [f"统计起点 {start}", f"最新数据日 {latest}" if latest else "起算日后数据待补"]
+    if period:
+        pieces.insert(0, period)
+    canvas.text(49, 102, "  ·  ".join(pieces), size=19, color=MUTED)
+
+
+def chart_axes(canvas, rows, top, bottom, latest, *, pending_label="数据待补"):
+    count = len(rows)
+    step = (RIGHT - LEFT) / max(1, count)
+    xs = [LEFT + (i + 0.5) * step for i in range(count)]
+    if not count:
+        return xs
+    available = next((i for i, row in enumerate(rows) if row["day"] == latest), -1)
+    if available < count - 1:
+        edge = LEFT + (available + 1) * step
+        canvas.fill(edge, top, RIGHT - edge, bottom - top, PENDING)
+        label = pending_label if RIGHT - edge >= 104 else "待补"
+        if RIGHT - edge >= 42:
+            canvas.text((edge + RIGHT) / 2, top + 23, label, size=16, color=MUTED, align="center")
+    tick_count = min(7, count)
+    indices = [0] if tick_count == 1 else [round(i * (count - 1) / (tick_count - 1)) for i in range(tick_count)]
+    for i in indices:
+        canvas.text(xs[i], bottom + 28, rows[i]["day"][5:].replace("-", "."), size=16, color=MUTED, align="center")
+    return xs
+
+
+def y_axis(canvas, values, top, bottom, *, percent=False, secondary=None):
+    floor, ceiling, step, ticks, digits = _amount_ticks(values)
+    pad = max(step * 0.18, (ceiling - floor) * 0.04)
+    floor, ceiling = floor - pad, ceiling + pad
+
+    def point(value):
+        return bottom - (value - floor) / (ceiling - floor) * (bottom - top)
+
+    second = None
+    if secondary is not None:
+        known = [value for value in secondary if value is not None]
+        required = max(max([0, *known]) / ceiling, min([0, *known]) / floor)
+        if required:
+            power = 10 ** math.floor(math.log10(required))
+            second = next(factor * power for factor in (1, 2, 2.5, 5, 10) if factor * power >= required)
+        else:
+            second = 1
+    for tick in ticks:
+        if abs(tick) < step / 100:
+            tick = 0
+        y = point(tick)
+        canvas.line(LEFT, y, RIGHT, y, ZERO_LINE if tick == 0 else GRID)
+        suffix = "%" if percent else ""
+        canvas.text(LEFT - 12, y + 5, f"{tick:,.{digits}f}{suffix}", size=16, color=MUTED, align="right")
+        if second is not None:
+            label = f"{tick * second:,.6f}".rstrip("0").rstrip(".")
+            canvas.text(RIGHT + 12, y + 5, label, size=16, color=BLUE)
+    return point, second
+
+
+def curve(canvas, xs, values, y_at, *, label=None, percent=False):
+    previous = None
+    last = max((i for i, val in enumerate(values) if val is not None), default=-1)
+    for i, (x, value) in enumerate(zip(xs, values)):
+        if value is None:
+            previous = None
+            continue
+        y = y_at(value)
+        if previous is not None:
+            canvas.line(*previous, x, y, BLUE, 3)
+        if len(xs) < 65 or i == last:
+            canvas.dot(x, y, BLUE, 4 if i == last else 3)
+        previous = x, y
+    if label is not None and last >= 0:
+        x, value = xs[last], values[last]
+        room = RIGHT - x >= 95
+        canvas.text(x + 12 if room else x - 7, y_at(value) + (5 if room else -9),
+                    f"{label}{'%' if percent else ''}", size=16, color=BLUE, bold=True,
+                    align="left" if room else "right")
+
+
+def wan_series(rows, field):
+    return [float(Decimal(row[field]) / WAN) if row[field] is not None else None for row in rows]
+
+
+def profit_plot(canvas, rows, latest, start):
+    canvas.panel(46, 125, 1000, 365)
+    canvas.text(76, 173, "每日总收益", size=27, bold=True)
+    canvas.text(79, 210, "当日（万元）", size=17, color=MUTED)
+    canvas.text(1010, 210, "累计（万元）", size=17, color=BLUE, align="right")
+    for x, color, label in ((656, RED, "盈利"), (744, GREEN, "亏损")):
+        canvas.fill(x, 156, 22, 10, color)
+        canvas.text(x + 30, 169, label, size=17, color=MUTED)
+    canvas.line(829, 162, 855, 162, BLUE, 3)
+    canvas.text(866, 169, f"{start[5:].replace('-', '.')} 起累计", size=17, color=MUTED)
+    xs = chart_axes(canvas, rows, 234, 435, latest)
+    if latest is None:
+        canvas.text((LEFT + RIGHT) / 2, 340, "起算日后暂无可用收益", size=22, color=MUTED, align="center")
+        return
+    daily, cumulative = (wan_series(rows, key) for key in ("daily", "cumulative"))
+    y_at, scale = y_axis(canvas, daily, 234, 435, secondary=cumulative)
+    baseline = y_at(0)
+    width = min(76, max(1.5, (RIGHT - LEFT) / len(rows) * 0.47))
+    labels = []
+    for x, row, value, running in zip(xs, rows, daily, cumulative):
+        if value is None:
+            continue
+        recent = row["day"] == latest
+        y = y_at(value)
+        tone = signed_color(value) if recent else "#CD807C" if value > 0 else "#78A897" if value < 0 else MUTED
+        canvas.fill(x - width / 2, min(y, baseline), width, max(1, abs(y - baseline)), tone)
+        if len(rows) <= 8 or recent:
+            label_y = y - 7 if value >= 0 else min(435, y + 19)
+            inside = running is not None and abs(label_y - y_at(running / scale)) < 24 and abs(y - baseline) > 32
+            if inside:
+                label_y = y + 23 if value >= 0 else y - 9
+            labels.append((x, label_y, amount(row["daily"]), recent, inside))
+    curve(canvas, xs, cumulative, lambda value: y_at(value / scale))
+    for x, y, label, recent, inside in labels:
+        color = WHITE if recent and inside else INK if recent or inside else MUTED
+        canvas.text(x, y, label, size=17, color=color, bold=recent, align="center")
+
+
+def profit_metrics(canvas, latest, start):
+    canvas.panel(PANEL_X, 125, PANEL_W, 365)
+    canvas.text(1097, 173, f"{latest['day']} 收益" if latest else "收益待补", size=27, bold=True)
+    canvas.panel(1095, 199, 393, 111, HIGHLIGHT)
+    for key, label, y in (
+        ("daily", "当日总收益", 283), ("cumulative", f"{start[5:].replace('-', '.')} 起累计总收益", 407),
+    ):
+        value = latest[key] if latest else None
+        canvas.text(1113, y - 47, label, size=19, color=MUTED)
+        canvas.text(1113, y, amount(value), size=40, color=signed_color(value), bold=True)
+        canvas.text(1473, y, "万元", size=17, color=MUTED, align="right")
+
+
+def difference_plot(canvas, rows, latest):
+    canvas.panel(46, 509, 1000, 313)
+    canvas.text(76, 558, "5526 累计盈亏差额", size=27, bold=True)
+    canvas.text(1010, 557, "实盘净盈亏 − Excel 股指期货盈亏", size=17, color=MUTED, align="right")
+    canvas.text(79, 597, "累计（万元）", size=17, color=MUTED)
+    xs = chart_axes(canvas, rows, 618, 769, latest["day"] if latest else None)
+    if latest is None:
+        canvas.text((LEFT + RIGHT) / 2, 695, "起算日后暂无完整累计差额", size=22, color=MUTED, align="center")
+        return
+    values = wan_series(rows, "cumulative_difference")
+    y_at, _ = y_axis(canvas, values, 618, 769)
+    curve(canvas, xs, values, y_at, label=amount(latest["cumulative_difference"]))
+
+
+def difference_metrics(canvas, latest, positions):
+    canvas.panel(PANEL_X, 509, PANEL_W, 313)
+    canvas.text(1097, 551, f"{positions['day']} 持仓对账" if positions else "持仓对账待补", size=24, bold=True)
+    value = latest["cumulative_difference"] if latest else None
+    date_label = f" · {latest['day']}" if latest and (not positions or latest["day"] != positions["day"]) else ""
+    canvas.text(1097, 588, "累计盈亏差额" + date_label, size=17, color=MUTED)
+    canvas.text(1486, 589, f"{amount(value)} 万元", size=24, color=signed_color(value), bold=True, align="right")
+    canvas.line(1097, 608, 1486, 608)
+    if positions is None:
+        canvas.text(1097, 642, "同日 Excel 与实盘持仓待补", size=18, color=MUTED)
+        return
+    differences = positions["rows"]
+    canvas.text(1097, 641, "当日净仓不一致", size=19, bold=True)
+    caption = f"{len(differences)} 个合约"
+    if positions["unknown"]:
+        caption += f" · {positions['unknown']} 个待核"
+    canvas.text(1486, 641, caption, size=17, bold=True, align="right")
+    if not differences:
+        return
+    canvas.text(1097, 670, "合约", size=16, color=MUTED)
+    for x, label in ((1315, "Excel（手）"), (1398, "5526（手）"), (1486, "差（手）")):
+        canvas.text(x, 670, label, size=15, color=MUTED, align="right")
+    for i, (code, excel, live, diff) in enumerate(differences[:3]):
+        y = 708 + 34 * i
+        canvas.line(1097, y - 22, 1486, y - 22)
+        canvas.text(1097, y, code.removesuffix(".CFE"), size=18, bold=True)
+        for x, value, is_diff in ((1315, excel, False), (1398, live, False), (1486, diff, True)):
+            canvas.text(x, y, lots(value, diff=is_diff), size=17, align="right")
+
+
+def write_strategy_chart(path, rows, *, start, scope, positions):
+    latest = latest_row(rows, "daily")
+    difference = latest_row(rows, "cumulative_difference")
+    with image_canvas(path, 884) as canvas:
+        chart_header(canvas, "策略台收益与 5526 对账", start, latest["day"] if latest else None, scope=scope)
+        profit_plot(canvas, rows, latest["day"] if latest else None, start)
+        profit_metrics(canvas, latest, start)
+        difference_plot(canvas, rows, difference)
+        difference_metrics(canvas, difference, positions)
+        canvas.text(49, 854, "实际总收益采用个股＋全部 ETF＋5526 实盘。完整持仓差异见「5526差异明细」。",
+                    size=17, color=MUTED)
+
+
+def source_caption(sources):
+    return f"场内 5524 截至 {sources['account'] or '待补'}   ·   场外互换截至 {sources['swap'] or '待补'}"
+
+
+def write_index_enhancement_chart(path, rows, *, start, scope, sources):
+    latest = latest_row(rows, "daily")
+    with image_canvas(path, 567) as canvas:
+        chart_header(canvas, "指数增强收益", start, latest["day"] if latest else None, scope=scope)
+        profit_plot(canvas, rows, latest["day"] if latest else None, start)
+        profit_metrics(canvas, latest, start)
+        canvas.text(49, 531, source_caption(sources), size=17, color=MUTED)
+
+
+def percentage(value):
+    return "—" if value is None else f"{signed(value * 100)}%"
+
+
+def write_exposure_chart(path, rows, *, start, sources):
+    latest = latest_row(rows, "net", "single_side")
+    with image_canvas(path, 602) as canvas:
+        chart_header(canvas, "5524 整体敞口占比", start, latest["day"] if latest else None)
+        canvas.panel(46, 125, 1000, 376)
+        canvas.text(76, 172, "每日净敞口占比", size=27, bold=True)
+        canvas.text(79, 212, "占比（%）", size=17, color=MUTED)
+        latest_ratio = latest_row(rows, "ratio")
+        xs = chart_axes(canvas, rows, 234, 449, latest["day"] if latest else None)
+        if latest_ratio is not None:
+            values = [float(row["ratio"] * 100) if row["ratio"] is not None else None for row in rows]
+            y_at, _ = y_axis(canvas, values, 234, 449, percent=True)
+            curve(canvas, xs, values, y_at, label=percentage(latest_ratio["ratio"]).removesuffix("%"), percent=True)
+        else:
+            canvas.text((LEFT + RIGHT) / 2, 352, "起算日后暂无可计算的占比", size=22, color=MUTED, align="center")
+        canvas.panel(PANEL_X, 125, PANEL_W, 376)
+        canvas.text(1097, 172, f"{latest['day']} 日终" if latest else "同日敞口待补", size=27, bold=True)
+        metrics = (("net", "当日净敞口", 260), ("single_side", "单边总头寸（客户空头）", 356), ("ratio", "敞口占比", 454))
+        for key, label, y in metrics:
+            value = latest[key] if latest else None
+            shown = percentage(value) if key == "ratio" else amount(value)
+            if key == "single_side" and value is not None:
+                shown = f"{value / WAN:,.2f}"
+            canvas.text(1106, y - 38, label, size=19, color=MUTED)
+            canvas.text(1106, y, shown, size=37, color=BLUE if key == "ratio" else INK, bold=True)
+            if key != "ratio":
+                canvas.text(1483, y, "万元", size=17, color=MUTED, align="right")
+                canvas.line(1097, y + 19, 1486, y + 19)
+        canvas.text(49, 540, "占比＝合并净日终市值 ÷ 场外「空头＋支付」日终市值绝对值。", size=17, color=MUTED)
+        canvas.text(49, 573, source_caption(sources), size=17, color=MUTED)

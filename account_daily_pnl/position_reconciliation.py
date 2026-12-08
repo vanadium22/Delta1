@@ -174,6 +174,17 @@ def combine_5524(index, side, swap, exchange, same_otc_dates):
             otc_pnl, exchange_pnl, total([otc_pnl, exchange_pnl]))
 
 
+def exposure_ratio_5524(swap, positions):
+    exchange = exchange_by_index(positions)
+    if swap is None or exchange is None:
+        return {"net": None, "single_side": None, "ratio": None}
+    single_side = total([decimal_value(values[SHORT][2]) for values in swap.values()])
+    single_side = abs(single_side) if single_side is not None else None
+    indexes = swap.keys() | {index for index, _ in exchange}
+    net = total([combine_5524(index, side, swap, exchange, False)[7] for index in sorted(indexes) for side in SIDES])
+    return {"net": net, "single_side": single_side, "ratio": net / single_side if net is not None and single_side else None}
+
+
 def append_table(sheet, start, headers, rows, formats):
     sheet.append([plain_cell(sheet, label, header=True) for label in headers])
     end = start

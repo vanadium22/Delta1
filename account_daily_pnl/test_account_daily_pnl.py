@@ -91,12 +91,14 @@ class DailyReportTests(unittest.TestCase):
             data.close()
 
     def test_full_run_generates_strategy_workbook_and_chart_after_account_series(self):
-        from account_daily_pnl.charts import write_strategy_chart
+        from account_daily_pnl.business_charts import write_strategy_chart
+        from account_daily_pnl.index_enhancement import EXPOSURE_CHART_NAME, HISTORY_CHART_NAME as INDEX_HISTORY
         from account_daily_pnl.strategy_pnl import DESK, ETF, FUTURES, INDEX_ETF, STOCK
-        from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
+        from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME, HISTORY_CHART_NAME
         from account_daily_pnl.test_strategy_pnl import make_report
 
         self.args.skip_strategy = False
+        self.args.chart_start = "2025-12-30"
         self.args.strategy_source_dir = self.root / "strategy-source"
         for stamp, futures, stock, etf in ((BASE_DAY, 40, 100, 200), ("2025-12-30", 15, 165, 234)):
             make_report(self.args.strategy_source_dir, stamp, [
@@ -105,18 +107,14 @@ class DailyReportTests(unittest.TestCase):
                 (DESK, BASE_DAY, "510300.SH", "沪深300ETF", "CNY", etf, 0, 0, 0),
             ])
         with (patch("account_daily_pnl.sources.BctClient", FakeBct),
-              patch("account_daily_pnl.charts.write_strategy_chart", wraps=write_strategy_chart) as render):
+              patch("account_daily_pnl.business_charts.write_strategy_chart", wraps=write_strategy_chart) as render):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
-        render.assert_called_once()
-        self.assertEqual(render.call_args.args, (self.outputs / CHART_NAME, [
-            {"day": "2025-12-30", "daily_total": 99, "ytd_total": 99, "ytd_difference": 25},
-        ]))
-        latest = render.call_args.kwargs["latest"]
-        self.assertEqual(latest["day"], "2025-12-30")
-        for period in ("daily", "annual"):
-            self.assertEqual(tuple(latest[period][key] for key in
-                                   ("actual_futures", "excel_futures", "difference", "replacement", "excel_total")),
-                             (0, -25, 25, 99, 74))
+        self.assertEqual(render.call_count, 2)
+        for call, scope, filename in zip(render.call_args_list, ("annual", "history"), (CHART_NAME, HISTORY_CHART_NAME)):
+            self.assertEqual(call.args, (self.outputs / filename, [
+                {"day": "2025-12-30", "daily": 99, "cumulative": 99, "difference": 25, "cumulative_difference": 25},
+            ]))
+            self.assertEqual(call.kwargs["scope"], scope)
         self.assertTrue((self.outputs / SERIES_FILENAME).is_file())
         self.assertEqual((self.outputs / CHART_NAME).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         book = load_workbook(self.outputs / BOOK_NAME, read_only=True, data_only=True)
@@ -133,7 +131,8 @@ class DailyReportTests(unittest.TestCase):
 
         result = self.root / "workbench-result.json"
         args = ["--data", str(self.root), "--output", str(self.outputs), "--scheduled", "--no-wind",
-                "--strategy-source-dir", str(self.args.strategy_source_dir), "--wa-output", str(result)]
+                "--chart-start", "2025-12-30", "--strategy-source-dir", str(self.args.strategy_source_dir),
+                "--wa-output", str(result)]
         days = ["2025-12-30", "2025-12-31"]
         log = StringIO()
         with (patch.object(app, "trading_days", return_value=(days, days[-1])),
@@ -143,7 +142,7 @@ class DailyReportTests(unittest.TestCase):
         manifest = app.read_json(result)
         mail = manifest["mail"]
         self.assertEqual(mail["subject"], "业务收益分拆 汇总-2025-12-30")
-        self.assertEqual(len(mail["attachments"]), 3)
+        self.assertEqual(len(mail["attachments"]), 6)
         image = manifest["mail"]["attachments"][1]
         self.assertEqual(image["content_id"], "strategy-pnl@daily")
         self.assertTrue(image["also_attach"])
@@ -151,6 +150,10 @@ class DailyReportTests(unittest.TestCase):
         index_image = mail["attachments"][2]
         self.assertEqual(index_image["content_id"], "index-enhancement@daily")
         self.assertEqual(index_image["sha256"], sha256(self.outputs / INDEX_CHART))
+        exposure = mail["attachments"][3]
+        self.assertEqual(exposure["content_id"], "index-exposure@daily")
+        self.assertEqual(exposure["sha256"], sha256(self.outputs / EXPOSURE_CHART_NAME))
+        self.assertEqual([Path(item["path"]).name for item in mail["attachments"][4:]], [HISTORY_CHART_NAME, INDEX_HISTORY])
         self.assertLess(mail["html_body"].index("cid:strategy-pnl"), mail["html_body"].index("cid:index-enhancement"))
         self.assertIn("账户收益截至 2025-12-31，策略台对账截至 2025-12-30", log.getvalue())
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], "2025-12-31")

@@ -11,9 +11,11 @@ from tempfile import TemporaryDirectory
 from openpyxl import load_workbook
 
 from shared_data.io import atomic_json, file_lock, sha256
-from .index_enhancement import CHART_NAME as INDEX_CHART
+from .index_enhancement import CHART_NAME as INDEX_CHART, EXPOSURE_CHART_NAME
+from .index_enhancement import HISTORY_CHART_NAME as INDEX_HISTORY_CHART
 from .index_enhancement import REPORT_NAME as INDEX_REPORT
 from .strategy_reconciliation import BOOK_NAME, CHART_NAME
+from .strategy_reconciliation import HISTORY_CHART_NAME as STRATEGY_HISTORY_CHART
 
 
 RECIPIENT = "meiyifan@swhysc.com"
@@ -24,14 +26,17 @@ def create_manifest(outputs):
     book_path = outputs / BOOK_NAME
     book_fingerprint = sha256(book_path)
     index_report = json.loads((outputs / INDEX_REPORT).read_text(encoding="utf-8"))
-    index_day = index_report["valuation_date"]
-    index_status = "估值日报待补"
+    reporting = index_report.get("reporting")
+    index_day = reporting["profit"]["annual"]["latest"] if reporting else index_report["valuation_date"]
+    index_status = "共同交易日待补" if reporting else "估值日报待补"
     if index_day:
         index_day = date.fromisoformat(index_day).isoformat()
-        index_status = f"估值日 {index_day}"
-        if not index_report.get("otc"):
+        index_status = f"共同交易日 {index_day}" if reporting else f"估值日 {index_day}"
+        if not reporting and not index_report.get("otc"):
             index_status += "，数据待核"
-    if index_report.get("interval_baseline"):
+    if reporting:
+        index_status += f"，年内起算 {reporting['profit']['annual']['start']}"
+    elif index_report.get("interval_baseline"):
         interval_day = date.fromisoformat(index_report["interval_baseline"]["date"]).isoformat()
         index_status += f"，区间累计自 {interval_day} 收盘"
     book = load_workbook(book_path, read_only=True, data_only=True)
@@ -49,24 +54,37 @@ def create_manifest(outputs):
             return str(value)
         raise TypeError(f"不支持的汇总单元格类型：{type(value).__name__}")
 
-    parts = ((book_path, BOOK_NAME, None), (outputs / CHART_NAME, "策略台收益.png", "strategy-pnl@daily"),
-             (outputs / INDEX_CHART, INDEX_CHART, "index-enhancement@daily"))
+    parts = [(book_path, BOOK_NAME, None), (outputs / CHART_NAME, "策略台收益.png", "strategy-pnl@daily"),
+             (outputs / INDEX_CHART, INDEX_CHART, "index-enhancement@daily")]
+    expected = {outputs / INDEX_CHART: index_report.get("chart_sha256")}
+    exposure_day = None
+    if reporting:
+        exposure_day = reporting["exposure"]["latest"]
+        parts.extend(((outputs / EXPOSURE_CHART_NAME, EXPOSURE_CHART_NAME, "index-exposure@daily"),
+                      (outputs / STRATEGY_HISTORY_CHART, STRATEGY_HISTORY_CHART, None),
+                      (outputs / INDEX_HISTORY_CHART, INDEX_HISTORY_CHART, None)))
+        expected.update({outputs / EXPOSURE_CHART_NAME: reporting["exposure"]["sha256"],
+                         outputs / INDEX_HISTORY_CHART: reporting["profit"]["history"]["sha256"]})
     digests = {source: sha256(source) for source, _, _ in parts}
-    index_fingerprint = digests[outputs / INDEX_CHART]
-    if digests[book_path] != book_fingerprint or index_report.get("chart_sha256", index_fingerprint) != index_fingerprint:
+    if digests[book_path] != book_fingerprint or any(digests[path] != checksum for path, checksum in expected.items() if checksum):
         raise ValueError("生成邮件期间报表发生变化，请重试。")
-    subject = f"业务收益分拆 汇总-{max(report_day, index_day or report_day)}"
+    subject = f"业务收益分拆 汇总-{max(filter(None, (report_day, index_day, exposure_day)))}"
     body = f"策略台收益对账日 {report_day}。指数增强收益{index_status}。"
     html = (f'<h2>策略台收益</h2><p>对账日 {report_day}</p>'
             '<p><img src="cid:strategy-pnl@daily" alt="策略台收益" width="860" style="max-width:100%;height:auto"></p>'
             f'<h2>指数增强收益</h2><p>{index_status}</p>'
             '<p><img src="cid:index-enhancement@daily" alt="指数增强收益" width="860" style="max-width:100%;height:auto"></p>')
+    if reporting:
+        exposure_status = f"共同交易日 {exposure_day}" if exposure_day else "共同交易日待补"
+        body += f"5524 敞口{exposure_status}。"
+        html += (f'<h2>5524 敞口占比</h2><p>{exposure_status}</p>'
+                 '<p><img src="cid:index-exposure@daily" alt="5524 敞口占比" width="860" style="max-width:100%;height:auto"></p>')
     identity = json.dumps({"subject": subject, "sheets": content, "html": html,
                            "source": (index_report.get("source") or {}).get("sha256"),
                            "common_source": (index_report.get("common_otc") or {}).get("sha256"),
                            "index_comparison": index_report.get("comparison"),
                            "index_history": {day: value["sha256"] for day, value in index_report.get("history_sources", {}).items()},
-                           "images": [digests[path] for path, _, cid in parts if cid]},
+                           "images": [digests[path] for path, _, _ in parts if path != book_path]},
                           ensure_ascii=False, sort_keys=True, default=serialize).encode("utf-8")
     key = hashlib.sha256(identity).hexdigest()
     archive = outputs / "mail" / key

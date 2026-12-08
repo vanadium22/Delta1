@@ -9,6 +9,7 @@ from shared_data.io import atomic_json, sha256
 
 from .baseline import BASE_DAY
 from .ledger import rounded, total
+from .reporting import REPORTING_START, profit_views
 from .series import SERIES_FILENAME, load_series
 from .sources import write_book
 from .strategy_pnl import (
@@ -19,6 +20,7 @@ from .strategy_pnl import (
 
 BOOK_NAME = "策略台PnL对账.xlsx"
 CHART_NAME = "策略台PnL对账.png"
+HISTORY_CHART_NAME = "策略台历史收益.png"
 METRICS = (
     ("stocks", "个股"),
     ("etf", "全部ETF"),
@@ -229,8 +231,23 @@ def check_strategy_sources(repo, days, *, source_dir=None, local_only=False):
         return {}, [(days[-1], f"日报来源读取失败。{exc}")]
 
 
+def latest_position_check(days, snapshots, account_positions):
+    from .position_reconciliation import net_5526
+
+    for day in reversed(days):
+        report = snapshots.get(day, {}).get("futures_positions")
+        actual = account_positions.get(day, {}).get("5526")
+        if report is None or actual is None:
+            continue
+        positions = net_5526(actual, report)
+        differences = [(code, *values[:3]) for code, values in positions.items() if values[2]]
+        differences.sort(key=lambda row: (-abs(row[3]), row[0]))
+        return {"day": day, "rows": differences, "unknown": sum(row[2] is None for row in positions.values())}
+    return None
+
+
 def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False, source=None,
-                     account_positions=None, swap_exposure=None):
+                     account_positions=None, swap_exposure=None, chart_calendar=None, chart_start=REPORTING_START):
     target = days[-1]
     series = load_series(outputs / SERIES_FILENAME, required_through=target)
     accounts = {row["trading_date"]: row for row in series["rows"] if row["account_id"] == "5526"}
@@ -304,15 +321,17 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
                add_sheets=lambda book: write_position_sheet(book, days, snapshots, account_positions or {},
                                                             swap_exposure or {}))
 
-    from .charts import write_strategy_chart
+    from .business_charts import write_strategy_chart
 
-    chart = outputs / CHART_NAME
-    chart_rows = [{"day": row["day"], "daily_total": row["daily"]["replacement"],
-                   "ytd_total": row["annual"]["replacement"], "ytd_difference": row["annual"]["difference"]}
-                  for row in timeline if row["day"][:4] == report_day[:4]]
-    write_strategy_chart(chart, chart_rows, latest=current)
+    views = profit_views(chart_calendar if chart_calendar is not None else days, chart_start,
+                         {row["day"]: row["daily"]["replacement"] for row in timeline},
+                         {row["day"]: row["daily"]["difference"] for row in timeline})
+    for scope, name in (("annual", CHART_NAME), ("history", HISTORY_CHART_NAME)):
+        start, chart_rows = views[scope]
+        position_check = latest_position_check([row["day"] for row in chart_rows], snapshots, account_positions or {})
+        write_strategy_chart(outputs / name, chart_rows, start=start, scope=scope, positions=position_check)
     print(f"策略台对账：{workbook}", flush=True)
-    print(f"策略台对账图：{chart}", flush=True)
+    print(f"策略台收益图：{outputs / CHART_NAME}、{outputs / HISTORY_CHART_NAME}", flush=True)
     for _, note in [*source_notes[-3:], *snapshot_notes[:3]]:
         print(f"策略台数据检查：{note}", flush=True)
     if current["notes"]:
