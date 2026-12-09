@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>指数跟踪误差</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <script defer src="{{ url_for('static', filename='app.js') }}"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell masthead-row">
+      <div class="title-block"><span class="brand-mark" aria-hidden="true">Δ</span><h1>指数跟踪误差</h1></div>
+      <div class="actions">
+        <span id="source-status" class="source-status">Wind 手动</span>
+        <button type="button" id="ddb" class="quiet">同步 DDB</button>
+        <details id="wind">
+          <summary>使用 Wind</summary>
+          <div class="menu">
+            <button type="button" data-source="wind-live">获取实时行情</button>
+            <button type="button" data-source="wind-close">补齐当日收盘</button>
+            <button type="button" data-source="wind-history">补齐历史区间</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div class="workspace-filter">
+      <form id="settings" class="toolbar">
+        <label>基准指数<input id="benchmark" value="000300.SH" spellcheck="false" required></label>
+        <label>估值日<input type="date" id="as-of" required></label>
+        <label>流水核对至<input type="date" id="coverage"></label>
+        <button type="submit" class="outline">查询</button>
+      </form>
+      <p class="muted" id="market-status" role="status"></p>
+    </div>
+
+    <nav class="navigation" aria-label="应用页面">
+      <button type="button" data-panel="overview" aria-current="page">跟踪总览</button>
+      <button type="button" data-panel="basket">目标篮子</button>
+      <button type="button" data-panel="imports">数据导入</button>
+    </nav>
+
+    <section id="overview" aria-labelledby="overview-title">
+      <div class="section-header">
+        <div><h2 id="overview-title">跟踪总览</h2><p id="overview-note" class="muted"></p></div>
+        <div class="segmented" aria-label="跟踪窗口">
+          <button type="button" data-window="20" aria-pressed="true">近 20 日</button>
+          <button type="button" data-window="60" aria-pressed="false">近 60 日</button>
+        </div>
+      </div>
+      <div class="metrics">
+        <article><span>年化跟踪误差</span><strong id="metric-te">—</strong><small id="metric-status"></small></article>
+        <article><span>区间累计超额</span><strong id="metric-excess">—</strong><small>百分点</small></article>
+        <article><span>最新日超额</span><strong id="metric-active">—</strong><small id="metric-day">基点</small></article>
+      </div>
+      <section class="surface chart-panel" aria-labelledby="chart-heading">
+        <div class="section-header">
+          <h3 id="chart-heading">组合与指数累计收益</h3>
+          <div id="legend" class="legend" hidden><span>组合</span><span>基准指数</span></div>
+        </div>
+        <div id="chart-empty" class="empty">
+          <p>导入日终持仓并同步行情后显示收益曲线。</p>
+          <button type="button" class="outline" data-open-panel="imports">导入 Excel</button>
+        </div>
+        <canvas id="chart" aria-label="组合与基准累计收益趋势" role="img" hidden></canvas>
+      </section>
+      <section class="surface" aria-labelledby="daily-heading">
+        <div class="section-header"><h3 id="daily-heading">每日估值</h3><span class="muted">最近 30 个交易日</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>日期</th><th>组合权益</th><th>组合收益</th><th>指数收益</th><th>日超额</th><th>数据状态</th></tr></thead>
+            <tbody id="daily-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section id="basket" aria-labelledby="basket-title" hidden>
+      <div class="section-header">
+        <div><h2 id="basket-title">目标篮子</h2><p id="basket-note" class="muted"></p></div>
+        <button type="button" class="outline" data-open-panel="imports">更新权重或黑名单</button>
+      </div>
+      <div class="surface">
+        <div class="toolbar">
+          <label>名义本金（万元）<input type="number" min="0" step="any" id="notional" value="10000"></label>
+          <button type="button" class="primary" id="round" aria-pressed="false">一键取整</button>
+          <label>查找证券<input type="search" id="basket-search" placeholder="代码或简称"></label>
+          <label>显示<select id="basket-filter"><option value="all">全部</option><option value="buy">待买</option><option value="blocked">限买</option><option value="missing">缺价格</option></select></label>
+        </div>
+        <p id="basket-summary" class="notice"></p>
+        <div class="table-wrap basket-table">
+          <table>
+            <thead><tr><th>证券</th><th>指数权重</th><th>分配权重</th><th>参考价</th><th>持仓股数</th><th>理论目标</th><th>待买股数</th><th>待买金额</th><th>状态</th></tr></thead>
+            <tbody id="basket-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="imports" aria-labelledby="imports-title" hidden>
+      <div class="section-header">
+        <div><h2 id="imports-title">数据导入</h2><p class="muted">支持 .xlsx 和 .xls。先预览字段和日期，确认后更新数据。</p></div>
+      </div>
+      <div class="import-grid">
+        <article class="surface import-card">
+          <h3>指数权重</h3><p class="muted" id="weights-status">未导入权重</p>
+          <p>识别中证权重表的中英文字段，也支持自定义权重表。</p>
+          <div class="card-actions"><button type="button" class="primary" data-import="weights">导入权重</button><a href="/api/template/weights">模板</a><a href="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000300" target="_blank" rel="noreferrer">中证指数</a></div>
+        </article>
+        <article class="surface import-card">
+          <h3>实盘持仓</h3><p class="muted" id="holdings-status">未导入持仓</p>
+          <p>识别建仓股数和持仓股数。首日可同时录入日终现金。</p>
+          <div class="card-actions"><button type="button" class="primary" data-import="holdings">导入持仓</button><a href="/api/template/holdings">模板</a></div>
+        </article>
+        <article class="surface import-card">
+          <h3>黑名单</h3><p class="muted" id="blacklist-status">未导入黑名单</p>
+          <p>识别「非白」导出的证券代码并去重。每次导入一份完整名单。</p>
+          <div class="card-actions"><button type="button" class="primary" data-import="blacklist">导入黑名单</button><a href="/api/template/blacklist">模板</a></div>
+        </article>
+        <article class="surface import-card">
+          <h3>实盘流水</h3><p class="muted" id="trades-status">未导入流水</p>
+          <p>追加买卖成交。重复成交编号会核对，缺成交价可用行情估算。</p>
+          <div class="card-actions"><button type="button" class="primary" data-import="trades">导入流水</button><a href="/api/template/trades">模板</a></div>
+        </article>
+      </div>
+      <section class="surface" aria-labelledby="history-heading">
+        <div class="section-header"><h3 id="history-heading">导入历史</h3></div>
+        <div class="table-wrap">
+          <table><thead><tr><th>类型</th><th>业务日期</th><th>文件</th><th>记录数</th><th>保存时间</th></tr></thead><tbody id="import-history"></tbody></table>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="upload-dialog" aria-labelledby="upload-title">
+    <div class="dialog-header">
+      <div><h2 id="upload-title">导入 Excel</h2><p class="muted">检查预览后确认保存</p></div>
+      <form method="dialog"><button type="submit" class="outline" aria-label="关闭导入">关闭</button></form>
+    </div>
+    <div class="dialog-body">
+      <label id="dropzone" class="dropzone"><span id="file-label">选择或拖入 Excel 文件</span><small>.xlsx / .xls · 12 MB</small><input type="file" id="excel" accept=".xlsx,.xls"></label>
+      <div class="toolbar">
+        <label id="sheet-field" hidden>工作表<select id="sheet"></select></label>
+        <label id="unit-field" hidden>权重单位<select id="unit"><option value="auto">自动识别</option><option value="percent">百分数，例如 2.54</option><option value="fraction">小数，例如 0.0254</option></select></label>
+      </div>
+      <p id="upload-status" class="notice" role="status"></p>
+      <ul id="review-warnings" class="review-warnings" hidden></ul>
+      <div class="table-wrap" id="preview-table" hidden><table><thead id="preview-head"></thead><tbody id="preview-rows"></tbody></table></div>
+      <p class="muted" id="detected" hidden></p>
+      <form id="confirm-import" class="toolbar" hidden>
+        <label id="import-date-field">业务日期<input type="date" id="import-date"></label>
+        <label id="import-benchmark-field" hidden>指数代码<input id="import-benchmark" spellcheck="false"></label>
+        <label id="import-cash-field" hidden>日终现金（元，可留空）<input type="number" id="import-cash" min="0" step="0.01"></label>
+        <button type="submit" id="confirm-button" class="primary">确认导入</button>
+      </form>
+    </div>
+  </dialog>
+</body>
+</html>

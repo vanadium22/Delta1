@@ -1,0 +1,448 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const settings = {
+  index: "000300.SH", day: "", coverage: "", capital: 100000000, rounded: false,
+  window: 20, report: null, reportRequest: 0,
+};
+const upload = { kind: "", file: null, token: null, request: 0 };
+const kinds = { weights: "指数权重", holdings: "实盘持仓", blacklist: "黑名单", trades: "实盘流水" };
+const format = (value, digits = 0) => value == null ? "—" : new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: digits, maximumFractionDigits: digits,
+}).format(value);
+const pct = (value, digits = 2) => value == null ? "—" : format(value * 100, digits) + "%";
+const signed = (value, digits = 2) => (value > 0 ? "+" : "") + format(value, digits);
+
+async function api(path, body) {
+  const options = {};
+  if (body) {
+    options.method = "POST";
+    options.headers = { "X-Tracking-Request": "1" };
+    if (body instanceof FormData) options.body = body;
+    else {
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
+  }
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) throw new Error(data?.error || "请求失败，请重试");
+  return data;
+}
+
+function text(id, value) {
+  byId(id).textContent = value;
+}
+
+function status(id, message, error = false) {
+  text(id, message);
+  byId(id).classList.toggle("error", error);
+}
+
+function tableRows(id, values, empty, width) {
+  const target = byId(id);
+  target.replaceChildren();
+  if (!values.length) {
+    const row = target.insertRow();
+    const cell = row.insertCell();
+    cell.colSpan = width;
+    cell.textContent = empty;
+    cell.className = "muted";
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const valuesForRow of values) {
+    const row = document.createElement("tr");
+    for (const value of valuesForRow) {
+      const cell = row.insertCell();
+      if (typeof value === "object" && value !== null) {
+        const main = document.createElement("span");
+        main.className = value.className || "";
+        main.textContent = value.text;
+        cell.append(main);
+        if (value.detail) {
+          const detail = document.createElement("small");
+          detail.textContent = value.detail;
+          cell.append(detail);
+        }
+      } else cell.textContent = value ?? "—";
+    }
+    fragment.append(row);
+  }
+  target.append(fragment);
+}
+
+function showPanel(panel) {
+  for (const nav of document.querySelectorAll("[data-panel]")) {
+    const shown = nav.dataset.panel === panel;
+    byId(nav.dataset.panel).hidden = !shown;
+    if (shown) nav.setAttribute("aria-current", "page");
+    else nav.removeAttribute("aria-current");
+  }
+  if (panel === "overview") drawChart();
+}
+
+function renderChart() {
+  const all = settings.report?.daily.slice(0, settings.report.daily.findLastIndex(row => row.active != null) + 1) || [];
+  const selected = [];
+  for (let i = all.length - 1; i >= 0 && selected.length < settings.window; i -= 1) {
+    if (all[i].active == null) break;
+    selected.unshift(all[i]);
+  }
+  byId("chart-empty").hidden = selected.length > 0;
+  if (!selected.length) {
+    byId("chart-empty").querySelector("p").textContent = settings.report?.holdings
+      ? "等待至少两个相邻完整估值日。"
+      : "导入日终持仓并同步行情后显示收益曲线。";
+  }
+  byId("chart").hidden = !selected.length;
+  byId("legend").hidden = !selected.length;
+  return selected;
+}
+
+function drawChart() {
+  const daily = renderChart();
+  const canvas = byId("chart");
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!daily.length || !width || !height) return;
+  const pixelRatio = window.devicePixelRatio || 1;
+  canvas.width = width * pixelRatio;
+  canvas.height = height * pixelRatio;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(pixelRatio, pixelRatio);
+  let fund = 1;
+  let index = 1;
+  const series = [[0, 0]];
+  for (const day of daily) {
+    fund *= 1 + day.portfolio;
+    index *= 1 + day.benchmark;
+    series.push([fund - 1, index - 1]);
+  }
+  const range = series.flat();
+  const max = Math.max(.001, ...range);
+  const min = Math.min(-.001, ...range);
+  const offset = 52;
+  const right = width - 15;
+  const bottom = height - 28;
+  const x = (i) => offset + (right - offset) * i / daily.length;
+  const y = (value) => bottom - (bottom - 12) * (value - min) / (max - min);
+  ctx.font = '12px "Segoe UI", sans-serif';
+  ctx.strokeStyle = "#d7e1e7";
+  ctx.fillStyle = "#526777";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i += 1) {
+    const value = min + (max - min) * i / 4;
+    const plotY = y(value);
+    ctx.fillText(pct(value), offset - 7, plotY + 4);
+    ctx.beginPath();
+    ctx.moveTo(offset, plotY);
+    ctx.lineTo(right, plotY);
+    ctx.stroke();
+  }
+  ctx.textAlign = "left";
+  ctx.fillText("起点", offset, height - 7);
+  ctx.textAlign = "right";
+  ctx.fillText(daily.at(-1).day, right, height - 7);
+  for (const [column, color, dash] of [[1, "#60768f", [5, 4]], [0, "#08685d", []]]) {
+    ctx.setLineDash(dash);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    series.forEach((point, i) => i ? ctx.lineTo(x(i), y(point[column])) : ctx.moveTo(x(0), y(point[column])));
+    ctx.stroke();
+  }
+  canvas.setAttribute("aria-label", "截至 " + daily.at(-1).day + "，组合收益 "
+    + pct(series.at(-1)[0]) + "，基准指数收益 " + pct(series.at(-1)[1]));
+}
+
+function renderOverview() {
+  const data = settings.report;
+  const metric = data.metrics[String(settings.window)];
+  text("metric-te", pct(metric.te));
+  text("metric-excess", signed(metric.excess == null ? null : metric.excess * 100));
+  text("metric-active", signed(metric.latest_active == null ? null : metric.latest_active * 10000, 1));
+  text("metric-status", metric.samples + "/" + settings.window + " 个样本 · " + metric.quality);
+  text("metric-day", (metric.latest_day || "无更新") + " · 基点");
+  const latestDay = data.daily.at(-1);
+  const batchStatus = latestDay && latestDay.issues.length
+    ? " · " + latestDay.day + " " + latestDay.issues[0] : "";
+  text("overview-note", data.benchmark + " · 最近完整估值 " + (data.valued_day || "待补")
+    + batchStatus + (settings.coverage ? "" : " · 流水日期待核对"));
+  tableRows("daily-rows", data.daily.slice(-30).reverse().map(row => [
+    row.day, row.equity == null ? "—" : "¥" + format(row.equity, 2),
+    pct(row.portfolio), pct(row.benchmark), signed(row.active == null ? null : row.active * 10000, 1) + (row.active == null ? "" : " bp"),
+    { text: row.quality, detail: row.issues.join("；"), className: row.quality === "缺口" ? "tag" : "" },
+  ]), "暂无估值记录", 6);
+  drawChart();
+}
+
+function renderBasket() {
+  if (!settings.report) return;
+  const { basket, weights, blacklist, holdings } = settings.report;
+  text("basket-note", [
+    weights ? "权重 " + weights.day : "待导入指数权重",
+    blacklist ? "限买 " + blacklist.count + " 只" : "待导入黑名单",
+    holdings ? "持仓 " + holdings.day : "按空仓试算",
+    basket.live_count ? "含当日实时价 " + basket.live_count + " 只" : "收盘参考 " + (basket.price_day || "待补"),
+  ].join(" · "));
+  const summary = "已算待买额 ¥" + format(basket.buy_amount, 2)
+    + " · 限买存量 " + (basket.reserved == null ? "待估值" : "¥" + format(basket.reserved, 2))
+    + " · 缺价格 " + basket.price_missing + " 只"
+    + (settings.rounded ? " · 取整尾差 ¥" + format(basket.round_tail, 2) : "")
+    + (basket.notional_below_reserved ? " · 保留仓位已超过名义本金" : "")
+    + (basket.locked_missing.length ? " · 限买存量缺价，暂缓分配" : "");
+  text("basket-summary", summary);
+  const filter = byId("basket-filter").value;
+  const query = byId("basket-search").value.trim().toLowerCase();
+  const rows = basket.rows.filter(row =>
+    (!query || row.symbol.toLowerCase().includes(query) || row.name.toLowerCase().includes(query))
+    && (filter === "all" || filter === "blocked" && row.blocked
+      || filter === "buy" && row.buy > 0 || filter === "missing" && row.price == null)
+  );
+  tableRows("basket-rows", rows.map(row => [
+    { text: row.name || row.symbol, detail: row.name ? row.symbol : "" },
+    pct(row.weight, 3), pct(row.allocation, 3), { text: format(row.price, 2), detail: row.price_source ? row.price_day + " " + row.price_source.split(" ")[0] : "" },
+    { text: format(row.held), detail: row.opening == null ? "" : "建仓 " + format(row.opening, 2) + " · " + row.opening_source },
+    format(row.target, row.blocked ? 0 : 2),
+    { text: format(row.buy, settings.rounded || !row.buy ? 0 : 2), className: row.buy > 0 ? "number-positive" : "" },
+    format(row.amount, 2),
+    row.blocked ? { text: "限买 · 保留", detail: row.reason, className: "tag" }
+      : row.target == null ? "待估值" : row.difference < 0 ? "超目标 " + format(-row.difference, 2) + " 股"
+        : row.buy > 0 ? "可买" : row.difference > 0 ? "不足申报量" : "已到目标",
+  ]), "暂无匹配证券", 9);
+}
+
+function renderImports() {
+  const data = settings.report;
+  for (const kind of ["weights", "holdings", "blacklist"]) {
+    const item = data[kind];
+    text(kind + "-status", item ? item.day + " · " + item.count + " 只"
+      + (kind === "blacklist" ? " · 匹配篮子/持仓 " + item.matched + " 只" : "") : "未导入");
+  }
+  text("trades-status", data.trades_count ? "已录入 " + data.trades_count + " 笔" : "未导入");
+  tableRows("import-history", data.imports.map(row => [
+    kinds[row.kind], row.day, row.filename, row.count, new Date(row.saved_at).toLocaleString("zh-CN"),
+  ]), "暂无导入历史", 5);
+}
+
+async function loadReport() {
+  const generation = ++settings.reportRequest;
+  const query = new URLSearchParams({
+    index: settings.index, day: settings.day,
+    notional: String(settings.capital), rounded: settings.rounded ? "1" : "0",
+  });
+  try {
+    const data = await api("/api/dashboard?" + query);
+    if (generation !== settings.reportRequest) return;
+    settings.report = data;
+    settings.index = data.benchmark;
+    settings.day = data.as_of;
+    settings.coverage = data.coverage;
+    byId("as-of").value = data.as_of;
+    byId("as-of").max = data.today;
+    byId("coverage").max = data.today;
+    byId("coverage").value = data.coverage;
+    byId("benchmark").value = data.benchmark;
+    text("source-status", (data.ddb_configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
+    renderOverview();
+    renderBasket();
+    renderImports();
+  } catch (error) {
+    if (generation === settings.reportRequest) status("market-status", error.message, true);
+  }
+}
+
+function chooseImport(kind) {
+  upload.kind = kind;
+  upload.file = null;
+  upload.token = null;
+  upload.request += 1;
+  byId("excel").value = "";
+  byId("sheet").replaceChildren();
+  byId("unit").value = "auto";
+  byId("unit-field").hidden = kind !== "weights";
+  byId("sheet-field").hidden = true;
+  byId("confirm-import").reset();
+  byId("confirm-import").hidden = true;
+  byId("preview-table").hidden = true;
+  byId("review-warnings").hidden = true;
+  byId("detected").hidden = true;
+  text("upload-title", "导入" + kinds[kind]);
+  text("file-label", "选择或拖入 Excel 文件");
+  status("upload-status", "仅选择本项目授权的文件。");
+  byId("upload-dialog").showModal();
+}
+
+async function showPreview(file = upload.file, sheet = byId("sheet").value) {
+  if (!file) return;
+  upload.file = file;
+  upload.token = null;
+  const generation = ++upload.request;
+  const form = new FormData();
+  form.append("file", file);
+  form.append("kind", upload.kind);
+  form.append("unit", byId("unit").value);
+  if (sheet) form.append("sheet", sheet);
+  text("file-label", file.name);
+  status("upload-status", "正在读取 Excel…");
+  byId("confirm-import").hidden = true;
+  byId("preview-table").hidden = true;
+  byId("review-warnings").hidden = true;
+  byId("detected").hidden = true;
+  try {
+    const data = await api("/api/import/preview", form);
+    if (generation !== upload.request) return;
+    upload.token = data.token;
+    byId("sheet").replaceChildren(...data.sheets.map(name => new Option(name, name, false, name === data.sheet)));
+    byId("sheet-field").hidden = !data.sheets.length;
+    const issues = [...data.errors, ...data.warnings];
+    byId("review-warnings").replaceChildren(...issues.map(message => {
+      const node = document.createElement("li");
+      node.textContent = message;
+      return node;
+    }));
+    byId("review-warnings").hidden = !issues.length;
+    const total = data.weight_total == null ? "" : " · 权重合计 " + pct(data.weight_total, 4);
+    status("upload-status", data.errors.length ? "请修正问题后重试" + (data.failed ? " · " + data.failed + " 行有误" : "")
+      : "工作表「" + data.sheet + "」 · " + data.count + " 条有效记录" + total, Boolean(data.errors.length));
+    text("detected", "识别列 " + Object.values(data.headers).join(" · "));
+    byId("detected").hidden = false;
+    const columns = {
+      weights: ["证券代码", "证券简称", "权重", "权重日期"],
+      holdings: ["证券代码", "证券简称", "股数", "持仓日期"],
+      blacklist: ["证券代码", "证券简称", "限买原因"],
+      trades: ["证券代码", "成交日", "成交编号", "方向", "股数", "成交价"],
+    }[upload.kind];
+    const heading = document.createElement("tr");
+    for (const label of columns) {
+      const header = document.createElement("th");
+      header.textContent = label;
+      heading.append(header);
+    }
+    byId("preview-head").replaceChildren(heading);
+    tableRows("preview-rows", data.rows.map(row => {
+      if (upload.kind === "weights") return [row.symbol, row.name, pct(row.weight, 4), row.date];
+      if (upload.kind === "holdings") return [row.symbol, row.name, format(row.quantity), row.date];
+      if (upload.kind === "blacklist") return [row.symbol, row.name, row.reason];
+      return [row.symbol, row.date, row.trade_id, row.side === "buy" ? "买入" : "卖出", format(row.quantity), format(row.price, 2)];
+    }), "空名单", columns.length);
+    byId("preview-table").hidden = false;
+    byId("import-date-field").hidden = upload.kind === "trades";
+    byId("import-date").required = upload.kind !== "trades";
+    byId("import-date").readOnly = upload.kind === "holdings" && Boolean(data.date);
+    byId("import-date").value = data.date || "";
+    byId("import-date").max = upload.kind === "holdings" ? settings.report?.today || "" : "";
+    byId("import-benchmark-field").hidden = upload.kind !== "weights";
+    byId("import-benchmark").value = data.index || settings.index;
+    byId("import-cash-field").hidden = upload.kind !== "holdings";
+    byId("confirm-import").hidden = !data.token;
+  } catch (error) {
+    if (generation === upload.request) status("upload-status", error.message, true);
+  }
+}
+
+async function sync(source, trigger) {
+  let since = "";
+  if (source === "wind-history") {
+    since = window.prompt("输入 Wind 历史补齐起始日期（YYYY-MM-DD）", "");
+    if (!since) return;
+  }
+  const buttons = [byId("ddb"), ...document.querySelectorAll("[data-source]")];
+  for (const button of buttons) button.disabled = true;
+  byId("wind").open = false;
+  const sourceName = source === "ddb" ? "DDB" : trigger.textContent;
+  status("market-status", "正在请求 " + sourceName + "…");
+  try {
+    const data = await api("/api/quotes/" + source, { index: settings.index, day: settings.day, since });
+    status("market-status", sourceName + " · " + data.through + " · 已取 " + data.covered + "/" + data.expected
+      + " 条 · 指数 " + data.index_rows + " 条");
+    await loadReport();
+  } catch (error) {
+    status("market-status", error.message, true);
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+}
+
+for (const nav of document.querySelectorAll("[data-panel], [data-open-panel]")) {
+  nav.addEventListener("click", () => showPanel(nav.dataset.panel || nav.dataset.openPanel));
+}
+for (const button of document.querySelectorAll("[data-window]")) {
+  button.addEventListener("click", () => {
+    settings.window = Number(button.dataset.window);
+    for (const option of document.querySelectorAll("[data-window]")) option.setAttribute("aria-pressed", String(option === button));
+    if (settings.report) renderOverview();
+  });
+}
+for (const button of document.querySelectorAll("[data-import]")) {
+  button.addEventListener("click", () => chooseImport(button.dataset.import));
+}
+byId("settings").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  settings.index = byId("benchmark").value;
+  settings.day = byId("as-of").value;
+  status("market-status", "");
+  try {
+    if (settings.coverage !== byId("coverage").value) {
+      await api("/api/coverage", { date: byId("coverage").value });
+    }
+    await loadReport();
+  } catch (error) {
+    status("market-status", error.message, true);
+  }
+});
+let notionalTimer;
+byId("notional").addEventListener("input", () => {
+  const value = byId("notional").valueAsNumber;
+  if (!Number.isFinite(value) || value < 0) return;
+  settings.capital = value * 10000;
+  clearTimeout(notionalTimer);
+  notionalTimer = setTimeout(loadReport, 230);
+});
+byId("round").addEventListener("click", () => {
+  settings.rounded = !settings.rounded;
+  byId("round").setAttribute("aria-pressed", String(settings.rounded));
+  text("round", settings.rounded ? "取消取整" : "一键取整");
+  loadReport();
+});
+byId("basket-search").addEventListener("input", renderBasket);
+byId("basket-filter").addEventListener("change", renderBasket);
+byId("ddb").addEventListener("click", () => sync("ddb", byId("ddb")));
+for (const button of document.querySelectorAll("[data-source]")) {
+  button.addEventListener("click", () => sync(button.dataset.source, button));
+}
+byId("excel").addEventListener("change", (event) => showPreview(event.target.files[0], ""));
+byId("sheet").addEventListener("change", () => showPreview());
+byId("unit").addEventListener("change", () => showPreview());
+const drop = byId("dropzone");
+drop.addEventListener("dragover", (event) => { event.preventDefault(); drop.classList.add("is-drag"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("is-drag"));
+drop.addEventListener("drop", (event) => {
+  event.preventDefault();
+  drop.classList.remove("is-drag");
+  if (event.dataTransfer.files.length === 1) showPreview(event.dataTransfer.files[0], "");
+  else status("upload-status", "每次请选择一个 Excel 文件", true);
+});
+byId("confirm-import").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!upload.token) return;
+  byId("confirm-button").disabled = true;
+  try {
+    const kind = upload.kind;
+    const index = byId("import-benchmark").value;
+    const result = await api("/api/import/confirm", {
+      token: upload.token, kind, date: byId("import-date").value, index, cash: byId("import-cash").value,
+    });
+    if (kind === "weights") settings.index = index;
+    byId("upload-dialog").close();
+    status("market-status", kinds[kind] + " · " + result.message);
+    await loadReport();
+  } catch (error) {
+    status("upload-status", error.message, true);
+  } finally {
+    byId("confirm-button").disabled = false;
+  }
+});
+new ResizeObserver(drawChart).observe(byId("chart"));
+loadReport();

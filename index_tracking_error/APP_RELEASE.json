@@ -1,0 +1,15 @@
+{
+  "module": "index_tracking_error",
+  "release_date": "2026-12-09",
+  "release_stage": "company-acceptance",
+  "company_entry": "start.cmd",
+  "handoff": "PROJECT_HANDOFF.md",
+  "data_directory": "runtime/",
+  "default_address": "http://127.0.0.1:8787/",
+  "inputs": ["weights", "holdings", "blacklist", "trades"],
+  "tracking_windows": [20, 60],
+  "ddb_diagnostic_entry": "python -m index_tracking_error ddb-check",
+  "daily_entry": "python -m index_tracking_error refresh",
+  "wind_trigger": "manual",
+  "company_checks": ["DDB opens and closes for index and stock", "Excel imports and holding reconciliation", "T-1 coverage", "full basket and rounding", "manual Wind if needed"]
+}

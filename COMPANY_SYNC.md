@@ -14,10 +14,13 @@
 | account_daily_pnl | 三账户场内收益日更、策略台和指数增强收益双图邮件 | [PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md) |
 | index_futures_basis | 独立基差、分红、期限结构及报告；历史 Excel 与简报生成问题可双击 `diagnose_recent_brief.cmd` 测试 | [基差交接](index_futures_basis/PROJECT_HANDOFF.md) |
 | basis_trade_ledger | 基差记账、今日成交和敞口、指数实际持仓、ETF 融券额度、逐笔基差、对冲数量及估值 | [台账交接](basis_trade_ledger/PROJECT_HANDOFF.md) |
+| index_tracking_error | 本地浏览器、Excel 导入、指数跟踪误差和目标篮子 | [跟踪误差交接](index_tracking_error/PROJECT_HANDOFF.md) |
 | index_strategy | 历史 / 实时采集与兼容桌面工具 | [采集接口](index_strategy/instant_dld/README.md) |
 | shared_data | 公共目录、数据登记与原有迁移 | [公共数据说明](SHARED_DATA.md) |
 
 ## 最近发布
+
+- 2026-12-09 指数跟踪误差首版进入公司验收，支持 Excel 预览导入、20／60 日跟踪误差、黑名单与目标篮子取整。公司环境先验证 DDB 股票和指数日线覆盖。[指数跟踪使用说明](index_tracking_error/README.md)
 
 - 2026-12-08 基差台账的顶部「ETF 融券额度」可直接为多只 ETF 补录全局额度，按份额保存，同一标的的各交易组合并计算占用。[台账交接](basis_trade_ledger/PROJECT_HANDOFF.md)。
 

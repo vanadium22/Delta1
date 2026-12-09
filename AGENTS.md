@@ -82,6 +82,8 @@
 
 ## 数据与模块保护
 
+禁止使用 `Z:` 盘个人数据，包括等效 UNC、目录联接、历史路径和缓存副本。数据来源限于用户明确提供的材料、授权的公司数据源和公开数据。
+
 正式源码、说明和无真实数据的模板可提交。原行情、分红、SQLite/Parquet、Excel、缓存、导出、材料、配置、凭据、诊断报告与运行依赖保留原位，不混入发布。验证输出放忽略的 `local_artifacts/validation/<任务日期>/`。
 
 四份既有未跟踪文件不修改、不提交：`dashboard/INDICATOR_REDESIGN_ANALYSIS.md`、`dashboard/NEXT_INDICATOR_REDESIGN_PROMPT.md`、`dashboard/NEXT_PRESENTATION_APP_PROMPT.md`、`dashboard/NEXT_UI_SIMPLIFICATION_PROMPT.md`。其他模块、旧工作区、Excel和实际用户进程按各自边界保留。

@@ -4,6 +4,7 @@
 |---|---|---|
 | 看板日常入口 | dashboard/常用入口/ | 只放打开看板、公司复测及简短说明；委托原脚本，配置/工作目录不迁移 |
 | 日常应用 | dashboard/、securities_lending/、script_making/、statistics_app/、index_futures_basis/、basis_trade_ledger/ | 正式源码、原启动入口、各自交接 |
+| 指数跟踪误差 | index_tracking_error/ | Excel 导入、实盘持仓、跟踪误差及按本金试算目标篮子 |
 | 独立回测项目 | dashboard/backtest/ | 大表回测、临期强平、连续档位因子/CTA 及数据/成交接口；真实输入与输出仅本机 |
 | 基础采集与兼容工具 | index_strategy/ | 历史/实时 SDK 与采集、旧桌面/前端兼容 |
 | 公共数据接口 | shared_data/、SHARED_DATA.md | 公共目录、登记、原有复制校验迁移 |

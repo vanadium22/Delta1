@@ -1,0 +1,8 @@
+/inputs/
+/materials/
+/cache/
+/exports/
+/runtime/
+*.xls
+*.xlsx
+*.xlsm
