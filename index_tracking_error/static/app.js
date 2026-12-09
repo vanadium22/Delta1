@@ -3,9 +3,9 @@
 const byId = (id) => document.getElementById(id);
 const settings = {
   index: "000300.SH", day: "", coverage: "", capital: 100000000, rounded: false,
-  window: 20, report: null, reportRequest: 0,
+  basket: "default", lookback: null, view: "history", window: 20, report: null, reportRequest: 0,
 };
-const upload = { kind: "", file: null, token: null, request: 0 };
+const upload = { kind: "", basket: "", revision: null, file: null, token: null, request: 0 };
 const kinds = { weights: "指数权重", holdings: "实盘持仓", blacklist: "黑名单", trades: "实盘流水" };
 const format = (value, digits = 0) => value == null ? "—" : new Intl.NumberFormat("zh-CN", {
   minimumFractionDigits: digits, maximumFractionDigits: digits,
@@ -65,6 +65,14 @@ function tableRows(id, values, empty, width) {
           detail.textContent = value.detail;
           cell.append(detail);
         }
+        if (value.action) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "outline";
+          button.textContent = value.text;
+          button.addEventListener("click", value.action);
+          main.replaceWith(button);
+        }
       } else cell.textContent = value ?? "—";
     }
     fragment.append(row);
@@ -81,7 +89,7 @@ function showPanel(panel) {
   }
   if (panel === "overview") drawChart();
   if (panel === "connections") loadConnections();
-  else for (const kind of ["ddb", "vpn"]) byId(kind + "-connection").reset();
+  else for (const kind of ["ddb", "vpn", "wind"]) byId(kind + "-connection").reset();
 }
 
 function showConnectionState(kind, info) {
@@ -92,9 +100,12 @@ function showConnectionState(kind, info) {
       : info.source === "saved" ? "本机配置已生效" : info.configured ? "使用既有配置" : "待配置";
     text("ddb-connection-state", state);
     text("source-status", (info.configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
-  } else {
+  } else if (kind === "vpn") {
     byId("vpn-gateway").value = info.gateway;
     text("vpn-connection-state", info.saved ? "本机已加密保存" : "待保存");
+  } else {
+    byId("wind-python").value = info.python;
+    text("wind-connection-state", info.explicit ? "启动参数指定" : info.saved ? "本机配置已生效" : "使用项目默认值");
   }
 }
 
@@ -102,7 +113,7 @@ async function loadConnections() {
   status("connections-status", "");
   try {
     const data = await api("/api/connections");
-    for (const kind of ["ddb", "vpn"]) {
+    for (const kind of ["ddb", "vpn", "wind"]) {
       showConnectionState(kind, data[kind]);
       byId(kind + "-connection-fields").disabled = false;
     }
@@ -142,18 +153,43 @@ async function saveConnection(event, kind) {
   }
 }
 
+async function saveWindPython(event) {
+  event.preventDefault();
+  const fields = byId("wind-connection-fields");
+  const feedback = "wind-connection-feedback";
+  const python = byId("wind-python").value;
+  fields.disabled = true;
+  try {
+    const data = await api("/api/connections/wind", { python });
+    showConnectionState("wind", data.wind);
+    status(feedback, data.wind.explicit ? "已保存，重启并去掉 --wind-python 后使用该设置。"
+      : "已保存，下一次手动请求 Wind 时生效。");
+  } catch (error) {
+    status(feedback, error.message, true);
+  } finally {
+    fields.disabled = false;
+  }
+}
+
+function viewRows() {
+  if (!settings.report) return [];
+  return settings.view === "history" ? settings.report.history.daily : settings.report.daily;
+}
+
 function renderChart() {
-  const all = settings.report?.daily.slice(0, settings.report.daily.findLastIndex(row => row.active != null) + 1) || [];
+  const rows = viewRows();
+  const all = rows.slice(0, rows.findLastIndex(row => row.active != null) + 1);
+  const count = settings.view === "history" ? all.length : settings.window;
   const selected = [];
-  for (let i = all.length - 1; i >= 0 && selected.length < settings.window; i -= 1) {
+  for (let i = all.length - 1; i >= 0 && selected.length < count; i -= 1) {
     if (all[i].active == null) break;
     selected.unshift(all[i]);
   }
   byId("chart-empty").hidden = selected.length > 0;
   if (!selected.length) {
-    byId("chart-empty").querySelector("p").textContent = settings.report?.holdings
-      ? "等待至少两个相邻完整估值日。"
-      : "导入日终持仓并同步行情后显示收益曲线。";
+    byId("chart-empty").querySelector("p").textContent = settings.view === "history"
+      ? settings.report?.history.issue || "导入日终持仓并同步历史行情后显示固定权重回放。"
+      : settings.report?.holdings ? "等待至少两个相邻完整估值日。" : "导入日终持仓并同步行情后显示收益曲线。";
   }
   byId("chart").hidden = !selected.length;
   byId("legend").hidden = !selected.length;
@@ -218,18 +254,38 @@ function drawChart() {
 
 function renderOverview() {
   const data = settings.report;
-  const metric = data.metrics[String(settings.window)];
+  if (!data) return;
+  const historical = settings.view === "history";
+  const metric = historical ? data.history : data.metrics[String(settings.window)];
+  byId("actual-window").hidden = historical;
+  byId("replay-weights").hidden = !historical || !metric.weights.length;
+  if (historical && metric.weights.length) {
+    const weights = metric.weights.map(([code, weight]) => [code, pct(weight, 4)]);
+    if (metric.cash_weight != null) weights.push(["现金", pct(metric.cash_weight, 4)]);
+    tableRows("replay-weight-rows", weights, "", 2);
+  }
   text("metric-te", pct(metric.te));
   text("metric-excess", signed(metric.excess == null ? null : metric.excess * 100));
   text("metric-active", signed(metric.latest_active == null ? null : metric.latest_active * 10000, 1));
-  text("metric-status", metric.samples + "/" + settings.window + " 个样本 · " + metric.quality);
+  text("metric-status", historical ? metric.samples + "/" + metric.days + " 个有效交易日 · 固定权重模拟"
+    : metric.samples + "/" + settings.window + " 个样本 · " + metric.quality);
   text("metric-day", (metric.latest_day || "无更新") + " · 基点");
   const latestDay = data.daily.at(-1);
   const batchStatus = latestDay && latestDay.issues.length
     ? " · " + latestDay.day + " " + latestDay.issues[0] : "";
-  text("overview-note", data.benchmark + " · 最近完整估值 " + (data.valued_day || "待补")
-    + batchStatus + (settings.coverage ? "" : " · 流水日期待核对"));
-  tableRows("daily-rows", data.daily.slice(-30).reverse().map(row => [
+  text("overview-note", historical
+    ? data.benchmark + " · " + data.lookback + " 自然日" + (metric.start ? " · " + metric.start + " 至 " + metric.end : "")
+      + (metric.position_day ? " · 持仓 " + metric.position_day : "")
+      + (metric.quote_day ? " · 权重估值 " + metric.quote_day : "")
+      + (metric.latest_index_day ? " · " + metric.latest_index_day + " 持仓价格未齐" : "")
+      + (metric.weights.length ? " · " + (metric.cash_weight == null ? "股票市值归一化" : "现金权重 " + pct(metric.cash_weight)) : "")
+      + (metric.issue ? " · " + metric.issue : "")
+    : data.benchmark + " · 最近完整估值 " + (data.valued_day || "待补")
+      + batchStatus + (settings.coverage ? "" : " · 流水日期待核对"));
+  text("chart-heading", historical ? metric.samples < metric.days ? "最近连续区间的累计收益"
+    : "固定权重组合与指数累计收益" : "组合与指数累计收益");
+  text("daily-heading", historical ? "历史模拟日收益" : "每日估值");
+  tableRows("daily-rows", viewRows().slice(-30).reverse().map(row => [
     row.day, row.equity == null ? "—" : "¥" + format(row.equity, 2),
     pct(row.portfolio), pct(row.benchmark), signed(row.active == null ? null : row.active * 10000, 1) + (row.active == null ? "" : " bp"),
     { text: row.quality, detail: row.issues.join("；"), className: row.quality === "缺口" ? "tag" : "" },
@@ -283,27 +339,34 @@ function renderImports() {
   text("trades-status", data.trades_count ? "已录入 " + data.trades_count + " 笔" : "未导入");
   tableRows("import-history", data.imports.map(row => [
     kinds[row.kind], row.day, row.filename, row.count, new Date(row.saved_at).toLocaleString("zh-CN"),
-  ]), "暂无导入历史", 5);
+    row.superseded_by ? "已被修正" : { text: "修正", action: () => chooseImport(row.kind, row) },
+  ]), "暂无导入历史", 6);
 }
 
 async function loadReport() {
   const generation = ++settings.reportRequest;
   const query = new URLSearchParams({
-    index: settings.index, day: settings.day,
+    basket: settings.basket, index: settings.index, day: settings.day,
     notional: String(settings.capital), rounded: settings.rounded ? "1" : "0",
   });
+  if (settings.lookback !== null) query.set("lookback", settings.lookback);
   try {
     const data = await api("/api/dashboard?" + query);
     if (generation !== settings.reportRequest) return;
     settings.report = data;
     settings.index = data.benchmark;
+    settings.basket = data.basket_id;
+    settings.lookback = data.lookback;
     settings.day = data.as_of;
     settings.coverage = data.coverage;
     byId("as-of").value = data.as_of;
     byId("as-of").max = data.today;
     byId("coverage").max = data.today;
     byId("coverage").value = data.coverage;
+    byId("lookback").value = data.lookback;
     byId("benchmark").value = data.benchmark;
+    byId("active-basket").replaceChildren(...data.baskets.map(basket =>
+      new Option(basket.name, basket.id, false, basket.id === data.basket_id)));
     text("source-status", (data.ddb_configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
     renderOverview();
     renderBasket();
@@ -313,8 +376,14 @@ async function loadReport() {
   }
 }
 
-function chooseImport(kind) {
+function chooseImport(kind, revision = null) {
+  if (!settings.report) {
+    status("market-status", "正在读取当前篮子，请稍后再导入。");
+    return;
+  }
   upload.kind = kind;
+  upload.basket = settings.basket;
+  upload.revision = revision;
   upload.file = null;
   upload.token = null;
   upload.request += 1;
@@ -328,7 +397,9 @@ function chooseImport(kind) {
   byId("preview-table").hidden = true;
   byId("review-warnings").hidden = true;
   byId("detected").hidden = true;
-  text("upload-title", "导入" + kinds[kind]);
+  text("upload-title", (revision ? "修正" : "导入") + kinds[kind]);
+  const basket = settings.report?.baskets.find(item => item.id === settings.basket);
+  text("upload-context", (basket?.name || "默认篮子") + (revision ? " · 替换 " + revision.filename : " · 检查预览后确认保存"));
   text("file-label", "选择或拖入 Excel 文件");
   status("upload-status", "仅选择本项目授权的文件。");
   byId("upload-dialog").showModal();
@@ -342,6 +413,8 @@ async function showPreview(file = upload.file, sheet = byId("sheet").value) {
   const form = new FormData();
   form.append("file", file);
   form.append("kind", upload.kind);
+  form.append("basket", upload.basket);
+  if (upload.revision) form.append("replace_id", upload.revision.id);
   form.append("unit", byId("unit").value);
   if (sheet) form.append("sheet", sheet);
   text("file-label", file.name);
@@ -391,10 +464,11 @@ async function showPreview(file = upload.file, sheet = byId("sheet").value) {
     byId("import-date-field").hidden = upload.kind === "trades";
     byId("import-date").required = upload.kind !== "trades";
     byId("import-date").readOnly = upload.kind === "holdings" && Boolean(data.date);
-    byId("import-date").value = data.date || "";
+    byId("import-date").value = data.date || upload.revision?.day || "";
     byId("import-date").max = upload.kind === "holdings" ? settings.report?.today || "" : "";
     byId("import-benchmark-field").hidden = upload.kind !== "weights";
-    byId("import-benchmark").value = data.index || settings.index;
+    byId("import-benchmark").value = data.index || upload.revision?.benchmark || settings.index;
+    byId("import-cash").value = upload.revision?.cash ?? "";
     byId("import-cash-field").hidden = upload.kind !== "holdings";
     byId("confirm-import").hidden = !data.token;
   } catch (error) {
@@ -403,6 +477,10 @@ async function showPreview(file = upload.file, sheet = byId("sheet").value) {
 }
 
 async function sync(source, trigger) {
+  if (!settings.report) {
+    status("market-status", "正在读取当前篮子，请稍后再同步。");
+    return;
+  }
   let since = "";
   if (source === "wind-history") {
     since = window.prompt("输入 Wind 历史补齐起始日期（YYYY-MM-DD）", "");
@@ -412,14 +490,27 @@ async function sync(source, trigger) {
   for (const button of buttons) button.disabled = true;
   byId("wind").open = false;
   const sourceName = source === "ddb" ? "DDB" : trigger.textContent;
+  const basket = settings.basket;
+  const lookback = byId("lookback").valueAsNumber;
   status("market-status", "正在请求 " + sourceName + "…");
   try {
-    const data = await api("/api/quotes/" + source, { index: settings.index, day: settings.day, since });
+    if (source === "ddb" && lookback !== settings.lookback) {
+      if (!byId("lookback").reportValidity()) {
+        status("market-status", "请填写有效的历史回看天数。", true);
+        return;
+      }
+      await api("/api/coverage", { basket, date: settings.coverage, index: settings.index, lookback });
+      if (settings.basket !== basket) return;
+      settings.lookback = lookback;
+    }
+    const data = await api("/api/quotes/" + source, { basket, index: settings.index, day: settings.day,
+      lookback: settings.lookback, since });
+    if (settings.basket !== basket) return;
     status("market-status", sourceName + " · " + data.through + " · 已取 " + data.covered + "/" + data.expected
       + " 条 · 指数 " + data.index_rows + " 条");
     await loadReport();
   } catch (error) {
-    status("market-status", error.message, true);
+    if (settings.basket === basket) status("market-status", error.message, true);
   } finally {
     for (const button of buttons) button.disabled = false;
   }
@@ -430,6 +521,14 @@ for (const nav of document.querySelectorAll("[data-panel], [data-open-panel]")) 
 }
 for (const kind of ["ddb", "vpn"]) {
   byId(kind + "-connection").addEventListener("submit", (event) => saveConnection(event, kind));
+}
+byId("wind-connection").addEventListener("submit", saveWindPython);
+for (const button of document.querySelectorAll("[data-view]")) {
+  button.addEventListener("click", () => {
+    settings.view = button.dataset.view;
+    for (const option of document.querySelectorAll("[data-view]")) option.setAttribute("aria-pressed", String(option === button));
+    renderOverview();
+  });
 }
 for (const button of document.querySelectorAll("[data-window]")) {
   button.addEventListener("click", () => {
@@ -443,16 +542,57 @@ for (const button of document.querySelectorAll("[data-import]")) {
 }
 byId("settings").addEventListener("submit", async (event) => {
   event.preventDefault();
-  settings.index = byId("benchmark").value;
-  settings.day = byId("as-of").value;
   status("market-status", "");
   try {
-    if (settings.coverage !== byId("coverage").value) {
-      await api("/api/coverage", { date: byId("coverage").value });
-    }
+    settings.index = byId("benchmark").value;
+    settings.day = byId("as-of").value;
+    settings.lookback = byId("lookback").valueAsNumber;
+    await api("/api/coverage", { basket: settings.basket, date: byId("coverage").value,
+      index: settings.index, lookback: settings.lookback });
     await loadReport();
   } catch (error) {
     status("market-status", error.message, true);
+  }
+});
+function switchBasket(basket) {
+  settings.basket = basket;
+  settings.index = "";
+  settings.lookback = null;
+  settings.report = null;
+  status("market-status", "");
+  return loadReport();
+}
+byId("active-basket").addEventListener("change", event => switchBasket(event.target.value));
+byId("new-basket").addEventListener("click", () => {
+  byId("add-basket").reset();
+  status("new-basket-status", "");
+  byId("basket-dialog").showModal();
+});
+byId("add-basket").addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = byId("create-basket-button");
+  button.disabled = true;
+  try {
+    const basket = await api("/api/baskets", { name: byId("new-basket-name").value, index: byId("new-basket-index").value });
+    byId("basket-dialog").close();
+    await switchBasket(basket.id);
+    showPanel("imports");
+  } catch (error) {
+    status("new-basket-status", error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+byId("stop-app").addEventListener("click", async () => {
+  if (byId("ddb").disabled) {
+    status("stop-status", "请等行情同步结束后退出。", true);
+    return;
+  }
+  try {
+    const result = await api("/api/stop", {});
+    status("stop-status", result.message);
+  } catch (error) {
+    status("stop-status", error.message, true);
   }
 });
 let notionalTimer;
@@ -495,7 +635,7 @@ byId("confirm-import").addEventListener("submit", async (event) => {
     const kind = upload.kind;
     const index = byId("import-benchmark").value;
     const result = await api("/api/import/confirm", {
-      token: upload.token, kind, date: byId("import-date").value, index, cash: byId("import-cash").value,
+      token: upload.token, kind, basket: upload.basket, date: byId("import-date").value, index, cash: byId("import-cash").value,
     });
     if (kind === "weights") settings.index = index;
     byId("upload-dialog").close();

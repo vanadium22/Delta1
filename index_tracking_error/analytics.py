@@ -46,6 +46,8 @@ def simulation(data, benchmark, days, coverage):
         checkpoint = snapshots.get(day)
         issues = []
         reset = False
+        close_rebalance = 0
+        inferred_flow = 0.0
         if not started:
             if checkpoint is None:
                 continue
@@ -71,23 +73,39 @@ def simulation(data, benchmark, days, coverage):
                 quote = quotes.get(("stock", code, day))
                 cost = trade.get("price")
                 if cost is None:
-                    cost = quote and quote.get("open")
+                    cost = quote and quote["close"]
                     estimated = True
-                    issues.append("有成交价用当日开盘参考价估算" if cost else "有流水缺成交价及当日开盘参考价")
+                    issues.append("缺成交价，按当日收盘价估算" if cost else "有流水缺成交价及当日收盘价")
                 positions[code] = positions.get(code, 0) + shares
                 cash = cash - shares * cost - trade["fee"] if cash is not None and cost else None
             positions = {code: size for code, size in positions.items() if size}
             if checkpoint:
                 actual = quantities(checkpoint["rows"])
                 recorded_cash = checkpoint["cash"]
-                discrepant = (actual != positions or recorded_cash is not None and
-                               (cash is None or estimated or abs(cash - recorded_cash) > 0.01))
-                if discrepant:
+                changes = {code: actual.get(code, 0) - positions.get(code, 0)
+                           for code in actual.keys() | positions.keys()}
+                changes = {code: quantity for code, quantity in changes.items() if quantity}
+                missing_settlement = [code for code in changes if ("stock", code, day) not in quotes]
+                if changes and cash is not None and not missing_settlement and not corporate_action:
+                    cash -= fsum(change * quotes["stock", code, day]["close"] for code, change in changes.items())
+                    positions = actual
+                    close_rebalance = len(changes)
+                    closing_cash = recorded_cash if recorded_cash is not None else max(0.0, cash)
+                    inferred_flow = closing_cash - cash
+                    cash = closing_cash
+                    estimated = recorded_cash is None
+                    issues.append(f"{close_rebalance} 只证券的持仓差额按当日收盘价调仓")
+                    if abs(inferred_flow) > 0.01:
+                        issues.append("现金差额按收盘时点资金变动估算")
+                elif changes or recorded_cash is not None and (
+                    cash is None or estimated or abs(cash - recorded_cash) > 0.01
+                ):
                     positions = actual
                     cash = recorded_cash
                     estimated = recorded_cash is None
                     reset = True
-                    issues.append("持仓或现金快照与流水有差异，当日从快照重建基准")
+                    issues.append("调仓缺收盘价，当日从快照重建基准" if missing_settlement else
+                                  "持仓或现金快照与流水有差异，当日从快照重建基准")
         equity = None
         missing = [code for code in positions if ("stock", code, day) not in quotes]
         if any(size < 0 for size in positions.values()):
@@ -109,18 +127,19 @@ def simulation(data, benchmark, days, coverage):
             issues.append("现金或成交价含估算")
         daily = index_daily = active = None
         if (not reset and previous and previous["equity"] is not None and previous["equity"] > 0 and
-                equity is not None and equity > 0):
-            daily = equity / previous["equity"] - 1
+                equity is not None and equity - inferred_flow > 0):
+            daily = (equity - inferred_flow) / previous["equity"] - 1
         if not reset and previous and previous["index_close"] and index_close:
             index_daily = index_close / previous["index_close"] - 1
         if daily is not None and index_daily is not None:
             active = daily - index_daily
         quality = ("基准" if reset and equity and index_close else "缺口" if active is None
+                   else "收盘调仓估算" if close_rebalance
                    else "估算" if estimated or not confirmed or not previous["reconciled"] else "正式")
         item = {"day": day, "equity": equity, "index_close": index_close, "portfolio": daily,
                 "benchmark": index_daily, "active": active, "quality": quality,
                 "reconciled": not estimated and cash is not None,
-                "issues": list(dict.fromkeys(issues)), "missing": missing[:10]}
+                "issues": list(dict.fromkeys(issues)), "missing": missing[:10], "close_rebalance": close_rebalance}
         output.append(item)
         previous = item
     return output
@@ -140,6 +159,68 @@ def metrics(rows, window):
         "latest_active": rows[-1]["active"] if rows else None,
         "latest_day": rows[-1]["day"] if rows else None,
     }
+
+
+def history_replay(data, benchmark, days, start, end):
+    """Replay the most recent quantities at a single closing-weight vector."""
+    positions = current_positions(data)
+    quote = quote_index(data["quotes"])
+    latest = data["snapshots"][-1] if data["snapshots"] else None
+    after_snapshot = [row for row in data["trades"] if latest and row["date"] > latest["day"]]
+    result = {"start": start, "end": end, "quote_day": end if days else None,
+              "position_day": max([latest["day"], *(row["date"] for row in after_snapshot)]) if latest else None,
+              "days": len(days[1:]), "samples": 0, "weights": [], "cash_weight": None,
+              "te": None, "excess": None, "latest_active": None, "latest_day": None, "daily": []}
+    if not positions or not days:
+        result["issue"] = "导入有效持仓并同步历史行情后进行回放"
+        return result
+    missing = [code for code in positions if ("stock", code, end) not in quote]
+    if missing or any(shares < 0 for shares in positions.values()):
+        result["issue"] = f"权重估值日有 {len(missing)} 只持仓缺价" if missing else "当前持仓出现负股数，请核对"
+        return result
+    values = {code: shares * quote["stock", code, end]["close"] for code, shares in positions.items()}
+    cash = latest["cash"] if not after_snapshot else None
+    basis = fsum(values.values()) + (cash or 0.0)
+    if basis <= 0:
+        result["issue"] = "当前持仓市值不足以计算权重"
+        return result
+    weights = {code: value / basis for code, value in values.items()}
+    result["weights"] = sorted(weights.items(), key=lambda entry: (-entry[1], entry[0]))
+    result["cash_weight"] = cash / basis if cash is not None else None
+    for prior, day in zip(days, days[1:]):
+        current_index = quote.get(("index", benchmark, day))
+        previous_index = quote.get(("index", benchmark, prior))
+        omitted = 0
+        changes = []
+        for code, weight in weights.items():
+            yesterday = quote.get(("stock", code, prior))
+            current = quote.get(("stock", code, day))
+            if yesterday and current:
+                denominator = current.get("reference") or yesterday["close"]
+                changes.append(weight * (current["close"] / denominator - 1))
+            else:
+                omitted += 1
+        issues = []
+        if omitted:
+            issues.append(f"{omitted} 只证券缺相邻日行情")
+        if not current_index or not previous_index:
+            issues.append("指数缺相邻日行情")
+        portfolio = None if issues else fsum(changes)
+        index = None if issues else current_index["close"] / previous_index["close"] - 1
+        result["daily"].append({"day": day, "portfolio": portfolio, "benchmark": index,
+                                "active": None if issues else portfolio - index, "equity": None,
+                                "quality": "缺口" if issues else "历史模拟", "issues": issues})
+    valid = [row for row in result["daily"] if row["active"] is not None]
+    result["samples"] = len(valid)
+    if len(valid) >= 2:
+        result["te"] = sqrt(252) * stdev(row["active"] for row in valid)
+    if valid:
+        result.update(latest_day=valid[-1]["day"], latest_active=valid[-1]["active"])
+    if len(valid) == len(result["daily"]) and valid:
+        result["excess"] = prod(1 + row["portfolio"] for row in valid) - prod(1 + row["benchmark"] for row in valid)
+    elif valid:
+        result["issue"] = "窗口含缺价日，跟踪误差使用有效日"
+    return result
 
 
 def order_lot(symbol, size):
@@ -163,8 +244,8 @@ def basket(data, notional, as_of, *, rounded):
             quote = quotes.get(("stock", row["symbol"], anchor["day"]))
             if "price" in row:
                 opening_quotes[row["symbol"]] = (row["price"], "实录")
-            elif quote and quote.get("open"):
-                opening_quotes[row["symbol"]] = (quote["open"], quote["source"].split(" ")[0] + " 估算")
+            elif quote:
+                opening_quotes[row["symbol"]] = (quote["close"], quote["source"].split(" ")[0] + " 收盘估算")
     live = {row["symbol"]: row for row in data["quotes"]
             if row["day"] == as_of and row["source"] == "Wind 实时" and row["asset"] == "stock"}
     price_day = max((day for asset, code, day in quotes if asset == "stock" and code in identifiers), default="")

@@ -44,7 +44,8 @@ button:disabled { opacity: .55; cursor: wait; }
 .toolbar { align-items: flex-end; }
 .toolbar label { display: grid; gap: 3px; font-size: .9rem; color: var(--muted); }
 .toolbar input, .toolbar select { max-width: 100%; color: var(--ink); }
-#benchmark, #notional { max-width: 140px; }
+#benchmark, #notional, #lookback { max-width: 140px; }
+#active-basket { min-width: 120px; max-width: 240px; }
 #market-status { margin-top: 8px; }
 #market-status:empty { display: none; }
 .error { color: #9a2e20; }

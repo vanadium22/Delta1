@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 from math import sqrt
 from pathlib import Path
+import sys
 from statistics import stdev
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -12,6 +13,7 @@ from openpyxl import Workbook
 
 from . import analytics, connection_settings, market
 from .app import create_app
+from .app import window_days
 
 AUTH = {"X-Tracking-Request": "1"}
 
@@ -172,6 +174,17 @@ class MarketRoutingTest(TestCase):
             ("dfs://ods_pkey_y_wind", "ashareeodprices", ["2026-11-10", "2026-12-08"]),
         ])
 
+    def test_ddb_multiple_revisions_use_the_latest_and_refuse_conflicting_ties(self):
+        code, day = "600519.SH", "2026-12-08"
+        row = {"symbol": code, "trade_date": day, "open": 10.0, "close": 11.0, "reference": 9.0,
+               "revision": "2026-12-08 15:30:00", "operation": "I"}
+        newer = {**row, "revision": "2026-12-08 16:00:00", "close": 12.0, "operation": "U"}
+        self.assertEqual(market.verified_daily_rows([newer, row, newer], [code], [day]),
+                         [(code, day, (10, 12, 9))])
+        self.assertEqual(market.verified_daily_rows([row, {**newer, "operation": "D"}], [code], [day]), [])
+        with self.assertRaisesRegex(ValueError, "修订有冲突"):
+            market.verified_daily_rows([newer, {**newer, "close": 13.0}], [code], [day])
+
 
 class ConnectionSettingsTest(TestCase):
     def setUp(self):
@@ -234,3 +247,106 @@ class ConnectionSettingsTest(TestCase):
         self.assertTrue(response.json["ddb"]["saved"])
         client.post("/api/quotes/ddb", json={"day": "2026-11-20"}, headers=AUTH)
         self.assertEqual(Path(self.calls[-1][1]["profile"]), external)
+
+    def test_saved_wind_python_is_used_only_on_a_manual_request(self):
+        app = create_app(self.path / "portfolio.sqlite3", runner=self.runner)
+        client = app.test_client()
+        result = client.post("/api/connections/wind", json={"python": sys.executable}, headers=AUTH)
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertTrue(result.json["wind"]["saved"])
+        self.assertFalse(self.calls)
+        result = client.post("/api/quotes/wind-history", json={"day": "2026-11-20", "since": "2026-11-19"}, headers=AUTH)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.calls[0][0], "history")
+
+
+class BasketVersionTest(TestCase):
+    def test_independent_baskets_and_moving_an_import_replaces_the_old_date(self):
+        with TemporaryDirectory() as tmp:
+            app = create_app(Path(tmp) / "portfolio.sqlite3")
+            client = app.test_client()
+            created = client.post("/api/baskets", json={"name": "另一个篮子", "index": "000905.SH"}, headers=AUTH)
+            self.assertEqual(created.status_code, 201)
+            basket = created.json["id"]
+            workbook = excel(("持仓", [["证券代码", "股数"], [600519, 100]]))
+            preview = client.post("/api/import/preview",
+                                  data={"basket": basket, "kind": "holdings", "file": (BytesIO(workbook), "input.xlsx")},
+                                  headers=AUTH).json
+            confirmation = {"kind": "holdings", "date": "2026-11-17", "token": preview["token"]}
+            self.assertEqual(client.post("/api/import/confirm", json=confirmation, headers=AUTH).status_code, 400)
+            self.assertEqual(client.post("/api/import/confirm", json={**confirmation, "basket": basket}, headers=AUTH).status_code, 200)
+            path = f"/api/dashboard?basket={basket}&day=2026-11-20"
+            first = client.get(path).json
+            self.assertEqual(first["benchmark"], "000905.SH")
+            self.assertEqual(first["holdings"]["day"], "2026-11-17")
+            self.assertIsNone(client.get("/api/dashboard?day=2026-11-20").json["holdings"])
+            correction = excel(("持仓", [["证券代码", "股数"], [600519, 200]]))
+            staged = client.post("/api/import/preview", data={"basket": basket, "kind": "holdings",
+                                 "replace_id": first["imports"][0]["id"], "file": (BytesIO(correction), "revised.xlsx")},
+                                 headers=AUTH).json
+            self.assertEqual(client.post("/api/import/confirm", json={**confirmation, "basket": basket,
+                                         "date": "2026-11-19", "token": staged["token"]}, headers=AUTH).status_code, 200)
+            self.assertIsNone(client.get(f"/api/dashboard?basket={basket}&day=2026-11-18").json["holdings"])
+            revised = client.get(path).json
+            self.assertEqual(revised["basket"]["rows"][0]["held"], 200)
+            self.assertTrue(revised["imports"][1]["superseded_by"])
+            client.post("/api/coverage", json={"basket": basket, "lookback": 90}, headers=AUTH)
+            self.assertEqual(client.get(path).json["lookback"], 90)
+            self.assertEqual(client.get("/api/dashboard?day=2026-11-20").json["lookback"], 365)
+
+
+class ReplayAndCloseRebalanceTest(TestCase):
+    def test_calendar_window_is_inclusive_with_one_prior_trading_close(self):
+        start, days = window_days("2026-12-08", 365)
+        self.assertEqual(start, "2025-12-09")
+        self.assertEqual(days[:2], ["2025-12-08", "2025-12-09"])
+        self.assertEqual(days[-1], "2026-12-08")
+
+    def test_historical_weights_stay_fixed_and_missing_quotes_do_not_renormalize(self):
+        days = ["2026-12-03", "2026-12-04", "2026-12-07", "2026-12-08"]
+        stock_a, stock_b, index = "600519.SH", "600036.SH", "000300.SH"
+        data = {
+            "snapshots": [{"day": "2026-12-09", "cash": None,
+                           "rows": [{"symbol": stock_a, "quantity": 100}, {"symbol": stock_b, "quantity": 100}]}],
+            "trades": [],
+            "quotes": [row for i, day in enumerate(days) for row in (
+                quote("stock", stock_a, day, (20, 20, 25, 30)[i]),
+                quote("stock", stock_b, day, (20, 10, 10, 10)[i]),
+                quote("index", index, day, 4000),
+            )],
+        }
+        replay = analytics.history_replay(data, index, days, days[1], days[-1])
+        rows = replay["daily"]
+        self.assertEqual(replay["weights"], [(stock_a, .75), (stock_b, .25)])
+        self.assertAlmostEqual(rows[0]["portfolio"], -.125)
+        self.assertAlmostEqual(rows[1]["portfolio"], .1875)
+        self.assertAlmostEqual(replay["te"], stdev([-.125, .1875, .15]) * sqrt(252))
+        data["quotes"] = [row for row in data["quotes"] if row["symbol"] != stock_b or row["day"] != days[0]]
+        incomplete = analytics.history_replay(data, index, days, days[1], days[-1])
+        self.assertEqual(incomplete["samples"], 2)
+        self.assertIsNone(incomplete["daily"][0]["active"])
+        self.assertIsNone(incomplete["excess"])
+
+    def test_end_of_day_snapshot_rebalance_attributes_returns_to_prior_holdings(self):
+        days = ["2026-12-04", "2026-12-07", "2026-12-08"]
+        sold, bought, index = "600519.SH", "600036.SH", "000300.SH"
+        data = {
+            "snapshots": [
+                {"day": days[0], "cash": 0, "rows": [{"symbol": sold, "quantity": 100}]},
+                {"day": days[1], "cash": None, "rows": [{"symbol": bought, "quantity": 200}]},
+            ],
+            "trades": [],
+            "quotes": [row for i, day in enumerate(days) for row in (
+                quote("stock", sold, day, (10, 11, 12)[i], opened=5),
+                quote("stock", bought, day, (19, 20, 21)[i], opened=50),
+                quote("index", index, day, 4000),
+            )],
+            "weights": None, "blacklist": None,
+        }
+        rows = analytics.simulation(data, index, days, None)
+        self.assertEqual(rows[1]["quality"], "收盘调仓估算")
+        self.assertEqual(rows[1]["close_rebalance"], 2)
+        self.assertAlmostEqual(rows[1]["portfolio"], .1)
+        self.assertAlmostEqual(rows[2]["portfolio"], .05)
+        initial = {**data, "snapshots": [data["snapshots"][0]]}
+        self.assertEqual(analytics.basket(initial, 1000, days[0], rounded=False)["rows"][0]["opening"], 10)

@@ -12,6 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 CHINA = timezone(timedelta(hours=8))
 CODE = re.compile(r"\d{6}\.(SH|SZ|CSI)")
+DDB_SESSION_BATCH = 30
 
 
 def china_now():
@@ -28,21 +29,35 @@ def local_path(path):
     return resolved
 
 
+def console_python():
+    interpreter = Path(sys.executable)
+    if interpreter.name.lower() == "pythonw.exe":
+        sibling = interpreter.with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return str(interpreter)
+
+
 def connection_defaults():
     shared = ROOT.parents[1] / "project/dolphindb_data"
     connection = shared / "config/connection.local.json"
     sdk = shared / ".venv/Scripts/python.exe"
     company = ROOT / "dashboard/localsetting/ddb.connection.local.json"
-    return (connection if connection.is_file() else company, str(sdk) if sdk.is_file() else sys.executable)
+    return (connection if connection.is_file() else company, str(sdk) if sdk.is_file() else console_python())
 
 
 def run_worker(python, mode, arguments, *, timeout=150):
     interpreter = local_path(python)
+    if mode == "ddb":
+        date_batches = (len(arguments["days"]) + DDB_SESSION_BATCH - 1) // DDB_SESSION_BATCH + 1
+        symbol_batches = (len(arguments["stocks"]) + 99) // 100 + 1
+        timeout = max(timeout, min(900, 45 + 8 * date_batches * symbol_batches))
     try:
         result = subprocess.run(
             [str(interpreter), "-X", "utf8", "-m", "index_tracking_error.market", mode],
             cwd=ROOT, input=json.dumps(arguments), text=True, encoding="utf8",
             capture_output=True, timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         # A vendor SDK can write startup banners to stdout.
         line = next(line for line in reversed(result.stdout.splitlines()) if line.startswith("TRACK_RESULT "))
@@ -79,6 +94,34 @@ def grouped_dates(asset, sample, days):
     return result.values()
 
 
+def verified_daily_rows(records, codes, dates):
+    latest = {}
+    ambiguous = set()
+    allowed = set(codes)
+    sessions = set(dates)
+    for row in records:
+        code, day = str(row["symbol"]), str(row["trade_date"])[:10]
+        key = code, day
+        if code not in allowed or day not in sessions:
+            raise ValueError("DDB 返回了请求范围之外的行情")
+        revision = str(row.get("revision", ""))
+        revision = revision if revision[:1].isdigit() else ""
+        removed = str(row.get("operation", "")).strip().upper() in {"D", "DELETE"}
+        prices = tuple(positive(row.get(field)) for field in ("open", "close", "reference"))
+        payload = (removed, None if removed else prices)
+        current = latest.get(key)
+        if current is None or revision > current[0]:
+            latest[key] = (revision, payload)
+            ambiguous.discard(key)
+        elif revision == current[0] and payload != current[1]:
+            ambiguous.add(key)
+    if ambiguous:
+        code, day = min(ambiguous)
+        raise ValueError(f"DDB {day} {code} 同一行情修订有冲突")
+    return [(code, day, prices) for (code, day), (_, (removed, prices)) in latest.items()
+            if not removed and prices[1] is not None]
+
+
 def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False):
     import numpy as np
     from dashboard.marketdata.ddb_connection import app_endpoint
@@ -93,7 +136,6 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False):
         raise ValueError("DDB 同步只处理已核验的历史交易日")
     client = None
     output = []
-    seen = set()
     try:
         client = open_direct(profile, endpoint=None if profile_endpoint else app_endpoint({}))
         for asset, symbols in (("index", [benchmark]), ("stock", stocks)):
@@ -105,30 +147,35 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False):
                 fields = "S_INFO_WINDCODE as symbol,TRADE_DT as trade_date,S_DQ_OPEN as open,S_DQ_CLOSE as close"
                 if "S_DQ_PRECLOSE" in columns:
                     fields += ",S_DQ_PRECLOSE as reference"
-                client.session.upload({"trackingDays": np.array(sessions, dtype="datetime64[D]")})
-                for offset in range(0, len(symbols), 100):
-                    codes = symbols[offset:offset + 100]
-                    maximum = len(codes) * len(sessions)
-                    client.session.upload({"trackingSymbols": codes})
-                    frame = client.session.run(
-                        f"select top {maximum + 1} {fields} from downloadSource "
-                        "where TRADE_DT in trackingDays, S_INFO_WINDCODE in trackingSymbols"
-                    )
-                    if len(frame) > maximum:
-                        raise ValueError("DDB 返回了重复行情，请核对源表")
-                    for row in frame.to_dict("records"):
-                        code = str(row["symbol"])
-                        day = str(row["trade_date"])[:10]
-                        key = asset, code, day
-                        if code not in codes or day not in sessions or key in seen:
-                            raise ValueError("DDB 返回的行情范围或唯一性异常")
-                        seen.add(key)
-                        close = positive(row["close"])
-                        if close is not None:
+                if "OPDATE" in columns:
+                    fields += ",OPDATE as revision"
+                if "OPMODE" in columns:
+                    fields += ",OPMODE as operation"
+                for start in range(0, len(sessions), DDB_SESSION_BATCH):
+                    batch_days = sessions[start:start + DDB_SESSION_BATCH]
+                    client.session.upload({"trackingDays": np.array(batch_days, dtype="datetime64[D]"),
+                                           "trackingStart": np.datetime64(batch_days[0], "D"),
+                                           "trackingEnd": np.datetime64(batch_days[-1], "D")})
+                    for offset in range(0, len(symbols), 100):
+                        codes = symbols[offset:offset + 100]
+                        maximum = len(codes) * len(batch_days) * 4
+                        client.session.upload({"trackingSymbols": codes})
+                        frame = client.session.run(
+                            f"select top {maximum + 1} {fields} from downloadSource "
+                            "where TRADE_DT between trackingStart:trackingEnd, TRADE_DT in trackingDays, "
+                            "S_INFO_WINDCODE in trackingSymbols"
+                        )
+                        if not hasattr(frame, "columns"):
+                            raise ValueError(f"DDB {source['table']} 在 {batch_days[0]} 至 {batch_days[-1]} "
+                                             "未返回日线表，请重试该区间")
+                        if len(frame) > maximum:
+                            raise ValueError("DDB 返回的行情修订超出批次上限，请缩短同步区间")
+                        for code, day, (opened, closed, reference) in verified_daily_rows(
+                            frame.to_dict("records"), codes, batch_days
+                        ):
                             output.append({"asset": asset, "symbol": code, "day": day,
                                            "source": f"DDB {source['db']}/{source['table']}",
-                                           "open": positive(row["open"]), "close": close,
-                                           "reference": positive(row.get("reference"))})
+                                           "open": opened, "close": closed, "reference": reference})
     except CredentialsUnavailable:
         raise ValueError("DDB 连接配置或登录凭据不可用") from None
     except DDBConnectionError as error:

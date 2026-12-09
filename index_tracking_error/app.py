@@ -18,6 +18,8 @@ from . import analytics, connection_settings, market, store, workbooks
 MODULE = Path(__file__).resolve().parent
 DEFAULT_DB = MODULE / "runtime/portfolio.sqlite3"
 DEFAULT_BENCHMARK = "000300.SH"
+DEFAULT_LOOKBACK = 365
+MAX_LOOKBACK = 1095
 MAX_FILE = 12 * 1024 * 1024
 
 
@@ -42,6 +44,36 @@ def request_day(value):
     return result
 
 
+def requested_lookback(value):
+    days = workbooks.number(value, "历史回看天数", integer=True)
+    if not 2 <= days <= MAX_LOOKBACK:
+        raise ValueError(f"历史回看天数须为 2 至 {MAX_LOOKBACK} 个自然日")
+    return days
+
+
+def window_days(end, lookback):
+    end = date.fromisoformat(end)
+    start = (end - timedelta(days=lookback - 1)).isoformat()
+    eligible = calendar_days(date.fromisoformat(start) - timedelta(days=21), end)
+    prior = [day for day in eligible if day < start]
+    if not prior:
+        raise ValueError("历史窗口前缺少基准交易日")
+    return start, [prior[-1], *(day for day in eligible if day >= start)]
+
+
+def basket_scope(config, identifier):
+    identifier = identifier or "default"
+    if not isinstance(identifier, str) or len(identifier) > 32:
+        raise ValueError("所选篮子不存在")
+    base = config["DATABASE"]
+    basket = store.basket_info(base, identifier)
+    return basket, market.local_path(store.basket_database(base, identifier))
+
+
+def saved_lookback(database):
+    return requested_lookback(store.get_preference(database, "lookback") or DEFAULT_LOOKBACK)
+
+
 def stock_codes(data):
     result = {row["symbol"] for row in (data["weights"] or {"rows": []})["rows"]}
     result.update(row["symbol"] for anchor in data["snapshots"] for row in anchor["rows"] if row["quantity"])
@@ -49,10 +81,11 @@ def stock_codes(data):
     return sorted(result)
 
 
-def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False):
+def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False, database=None, lookback=None):
+    database = database or config["DATABASE"]
     today = market.china_now()
     today_text = today.date().isoformat()
-    snapshot = store.state(config["DATABASE"], index, as_of)
+    snapshot = store.state(database, index, as_of)
     yesterday = (today.date() - timedelta(days=1)).isoformat()
     cutoff = min(as_of, yesterday) if source == "ddb" else as_of
     if source == "wind-close" and as_of == today_text and today.time() < time(15, 15):
@@ -69,12 +102,23 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
         start = workbooks.iso_day(since)
     elif source in ("wind-live", "wind-close"):
         start = cutoff if source == "wind-live" else (end - timedelta(days=20)).isoformat()
-    elif smoke or recent or not snapshot["snapshots"]:
+    elif smoke or recent:
+        start = (end - timedelta(days=8)).isoformat()
+    elif source == "ddb":
+        recent_sessions = calendar_days(end - timedelta(days=21), end)
+        if not recent_sessions:
+            raise ValueError("无法确定最近的沪深交易日")
+        _, historical_days = window_days(recent_sessions[-1], lookback or saved_lookback(database))
+        start = historical_days[0]
+        if snapshot["snapshots"]:
+            start = min(start, max(snapshot["snapshots"][0]["day"], (end - timedelta(days=365)).isoformat()))
+    elif not snapshot["snapshots"]:
         start = (end - timedelta(days=8)).isoformat()
     else:
         start = max(snapshot["snapshots"][0]["day"], (end - timedelta(days=365)).isoformat())
-    if (end - date.fromisoformat(start)).days > 366 or start > cutoff:
-        raise ValueError("行情同步区间无效。单次请选择不超过 366 天的日期范围。")
+    allowed = MAX_LOOKBACK + 21 if source == "ddb" else 366
+    if (end - date.fromisoformat(start)).days > allowed or start > cutoff:
+        raise ValueError("行情同步区间超出可用范围，请核对日期")
     days = calendar_days(start, cutoff)
     if not days:
         raise ValueError("该区间没有已核验交易日")
@@ -83,8 +127,16 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
     if source == "wind-live" and days[-1] != today_text:
         raise ValueError("今天不是已核验的沪深交易日")
     stocks = ["600519.SH"] if smoke else stock_codes(snapshot)
+    stock_set = set(stocks)
     if len(stocks) > 1500:
         raise ValueError("当前篮子超过 1,500 个证券，请核对导入范围")
+    expected_days = days
+    if source == "ddb" and not smoke and not since:
+        cached = {(row["asset"], row["symbol"], row["day"]) for row in snapshot["quotes"]
+                  if row["source"].startswith("DDB")}
+        # Revisiting a recent close allows late source revisions to be picked up.
+        days = [day for day in days if day == days[-1] or ("index", index, day) not in cached
+                or any(("stock", code, day) not in cached for code in stocks)]
     arguments = {"benchmark": index, "stocks": stocks, "days": days}
     if source == "ddb":
         profile, own_endpoint, _ = connection_settings.active_ddb(config)
@@ -92,24 +144,28 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
         rows = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", arguments)
     else:
         mode = source.removeprefix("wind-")
-        rows = config["MARKET_RUNNER"](config["WIND_PYTHON"], mode, arguments)
+        rows = config["MARKET_RUNNER"](connection_settings.wind_python(config), mode, arguments)
     if not rows:
         raise ValueError("行情源未返回有效开收盘。已保留既有行情。")
     if not smoke:
-        store.store_quotes(config["DATABASE"], rows)
+        store.store_quotes(database, rows)
     sources = sorted({row["source"] for row in rows})
     index_rows = sum(row["asset"] == "index" for row in rows)
     if smoke and index_rows in (0, len(rows)):
         raise ValueError(f"DDB 已连接，指数日线 {index_rows} 条，股票日线 {len(rows) - index_rows} 条。请核对缺项源表。")
     covered = {(row["asset"], row["symbol"], row["day"]) for row in rows}
-    expected = len(days) * (len(stocks) + 1)
+    expected = len(expected_days) * (len(stocks) + 1)
+    if source == "ddb" and not smoke and not since:
+        selected = set(expected_days)
+        covered.update(key for key in cached if key[2] in selected and
+                       (key[:2] == ("index", index) or key[0] == "stock" and key[1] in stock_set))
     return {"count": len(rows), "index_rows": index_rows, "stock_rows": len(rows) - index_rows,
             "through": max(row["day"] for row in rows), "expected": expected, "covered": len(covered),
             "sources": sources, "checked": smoke, "sample": rows if smoke else []}
 
 
-def report(config, index, as_of, coverage, notional, rounded):
-    state = store.state(config["DATABASE"], index, as_of)
+def report(config, index, as_of, coverage, notional, rounded, *, database=None, lookback=DEFAULT_LOOKBACK):
+    state = store.state(database or config["DATABASE"], index, as_of)
     if state["snapshots"]:
         start = state["snapshots"][0]["day"]
         market_end = as_of
@@ -129,6 +185,22 @@ def report(config, index, as_of, coverage, notional, rounded):
     valued = next((row for row in reversed(daily) if row["equity"] is not None and row["index_close"]), None)
     metrics_end = next((i + 1 for i in range(len(daily) - 1, -1, -1) if daily[i]["active"] is not None), 0)
     target = analytics.basket(state, notional, as_of, rounded=rounded)
+    current = analytics.current_positions(state)
+    replay_quotes = analytics.quote_index(state["quotes"])
+    index_days = sorted((day for asset, code, day in replay_quotes if (asset, code) == ("index", index)), reverse=True)
+    end = next((day for day in index_days if all(("stock", code, day) in replay_quotes for code in current)),
+               index_days[0] if index_days else None)
+    start, history_days, calendar_issue = None, [], None
+    if end:
+        try:
+            start, history_days = window_days(end, lookback)
+        except ValueError as error:
+            calendar_issue = str(error)
+    replay = analytics.history_replay(state, index, history_days, start, end)
+    if calendar_issue:
+        replay["issue"] = calendar_issue
+    if current and index_days and end < index_days[0]:
+        replay["latest_index_day"] = index_days[0]
     return {
         "benchmark": index, "as_of": as_of, "coverage": coverage, "valued_day": valued["day"] if valued else None,
         "tracked_through": daily[-1]["day"] if daily else None,
@@ -139,7 +211,8 @@ def report(config, index, as_of, coverage, notional, rounded):
                      "cash": anchors[-1]["cash"]} if anchors else None,
         "trades_count": len(state["trades"]),
         "metrics": {str(window): analytics.metrics(daily[:metrics_end], window) for window in (20, 60)},
-        "daily": daily[-120:], "basket": target, "imports": state["recent"],
+        "daily": daily[-120:], "history": replay, "lookback": lookback,
+        "basket": target, "imports": state["recent"],
     }
 
 
@@ -152,9 +225,9 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
     fallback_profile, fallback_python = market.connection_defaults()
     app.config.update(
         DATABASE=market.local_path(database), DDB_PROFILE=market.local_path(ddb_profile or fallback_profile),
-        DDB_PROFILE_EXPLICIT=ddb_profile is not None,
+        DDB_PROFILE_EXPLICIT=ddb_profile is not None, WIND_PYTHON_EXPLICIT=wind_python is not None,
         DDB_PYTHON=str(market.local_path(ddb_python or fallback_python)),
-        WIND_PYTHON=str(market.local_path(wind_python or sys.executable)),
+        WIND_PYTHON=str(market.local_path(wind_python or market.console_python())),
         MARKET_RUNNER=runner, PROFILE_ENDPOINT=profile_endpoint,
         MAX_CONTENT_LENGTH=MAX_FILE + 65536, TRUSTED_HOSTS=["localhost", "127.0.0.1"],
         MAX_FORM_MEMORY_SIZE=512 * 1024,
@@ -194,13 +267,23 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
     @app.get("/api/dashboard")
     def dashboard():
-        index = workbooks.symbol(request.args.get("index") or DEFAULT_BENCHMARK, benchmark=True)
+        basket, database = basket_scope(app.config, request.args.get("basket"))
+        index = workbooks.symbol(request.args.get("index") or basket["benchmark"], benchmark=True)
         day = request_day(request.args.get("day"))
-        coverage = request.args.get("coverage", store.get_preference(app.config["DATABASE"], "coverage"))
+        coverage = request.args.get("coverage", store.get_preference(database, "coverage"))
         coverage = request_day(coverage) if coverage else ""
         capital = workbooks.number(request.args.get("notional", "100000000"), "名义本金")
+        lookback = requested_lookback(request.args.get("lookback") or saved_lookback(database))
         return jsonify(**report(app.config, index, day, coverage, capital,
-                                request.args.get("rounded") == "1"), **enabled_sources(app.config))
+                                request.args.get("rounded") == "1", database=database, lookback=lookback),
+                       basket_id=basket["id"], baskets=store.list_baskets(app.config["DATABASE"]),
+                       **enabled_sources(app.config))
+
+    @app.post("/api/baskets")
+    def add_basket():
+        payload = request.get_json()
+        benchmark = workbooks.symbol(payload.get("index") or DEFAULT_BENCHMARK, benchmark=True)
+        return jsonify(store.create_basket(app.config["DATABASE"], payload.get("name"), benchmark)), 201
 
     @app.get("/api/connections")
     def connections():
@@ -208,18 +291,32 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
     @app.post("/api/connections/<kind>")
     def save_connection(kind):
-        if kind not in connection_settings.PROFILE_FILENAMES:
+        if kind not in (*connection_settings.PROFILE_FILENAMES, "wind"):
             abort(404)
         request.max_content_length = 16 * 1024
         connection_settings.save(app.config, kind, request.get_json(silent=True))
         return jsonify(connection_settings.status(app.config))
 
+    @app.post("/api/stop")
+    def stop_app():
+        callback = app.config.get("STOP_SERVER")
+        if callback is None:
+            raise ValueError("当前运行环境请从启动终端关闭服务")
+        threading.Timer(0.2, callback).start()
+        return jsonify(message="应用已退出，可以关闭这个浏览器标签页")
+
     @app.post("/api/coverage")
     def save_coverage():
-        value = request.get_json().get("date")
+        payload = request.get_json()
+        basket, database = basket_scope(app.config, payload.get("basket"))
+        value = payload.get("date")
         day = request_day(value) if value else ""
-        store.set_preference(app.config["DATABASE"], "coverage", day)
-        return jsonify(date=day)
+        lookback = requested_lookback(payload.get("lookback") or saved_lookback(database))
+        index = workbooks.symbol(payload["index"], benchmark=True) if payload.get("index") else basket["benchmark"]
+        store.set_preference(database, "coverage", day)
+        store.set_preference(database, "lookback", str(lookback))
+        store.set_basket_benchmark(app.config["DATABASE"], basket["id"], index)
+        return jsonify(date=day, lookback=lookback)
 
     @app.get("/api/template/<kind>")
     def download_template(kind):
@@ -233,6 +330,9 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
             raise ValueError("请选择 Excel 文件")
         filename = PurePosixPath(upload.filename.replace("\\", "/")).name[:160]
         kind = request.form.get("kind")
+        _, database = basket_scope(app.config, request.form.get("basket"))
+        replace = request.form.get("replace_id")
+        replace_id = workbooks.number(replace, "导入编号", integer=True, positive=True) if replace else None
         raw = upload.read(MAX_FILE + 1)
         if len(raw) > MAX_FILE:
             abort(413)
@@ -250,13 +350,14 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         token = None
         records = document["records"]
         if not document["errors"]:
-            token = store.stage(app.config["DATABASE"], kind, filename, document)
+            token = store.stage(database, kind, filename, document, replace_id)
         return jsonify(**{key: value for key, value in document.items() if key != "records"},
                        rows=records[:12], count=len(records), token=token, filename=filename)
 
     @app.post("/api/import/confirm")
     def import_confirm():
         payload = request.get_json()
+        basket, database = basket_scope(app.config, payload.get("basket"))
         kind = payload.get("kind")
         if kind not in workbooks.KINDS or not isinstance(payload.get("token"), str):
             raise ValueError("请先预览导入文件")
@@ -270,16 +371,22 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         benchmark = workbooks.symbol(payload.get("index"), benchmark=True) if kind == "weights" else ""
         cash = payload.get("cash")
         cash = workbooks.number(cash, "日终现金") if kind == "holdings" and cash not in (None, "") else None
-        return jsonify(store.commit(app.config["DATABASE"], payload["token"], day, benchmark, cash, kind))
+        result = store.commit(database, payload["token"], day, benchmark, cash, kind)
+        if result["saved"] and kind == "weights":
+            store.set_basket_benchmark(app.config["DATABASE"], basket["id"], benchmark)
+        return jsonify(result)
 
     @app.post("/api/quotes/<source>")
     def market_refresh(source):
         if source not in ("ddb", "wind-live", "wind-close", "wind-history"):
             abort(404)
         payload = request.get_json()
-        index = workbooks.symbol(payload.get("index") or DEFAULT_BENCHMARK, benchmark=True)
+        basket, database = basket_scope(app.config, payload.get("basket"))
+        index = workbooks.symbol(payload.get("index") or basket["benchmark"], benchmark=True)
+        lookback = requested_lookback(payload.get("lookback") or saved_lookback(database))
         return jsonify(refresh(app.config, index, request_day(payload.get("day")), source,
-                               since=payload.get("since", ""), recent=payload.get("recent") is True))
+                               since=payload.get("since", ""), recent=payload.get("recent") is True,
+                               database=database, lookback=lookback))
 
     return app
 
@@ -292,7 +399,9 @@ def main():
     parser.add_argument("--ddb-python")
     parser.add_argument("--wind-python")
     parser.add_argument("--profile-endpoint", action="store_true", help="按已授权的连接配置端点连接")
-    parser.add_argument("--index", default=DEFAULT_BENCHMARK)
+    parser.add_argument("--index")
+    parser.add_argument("--basket", default="default", help="篮子 ID，缺省使用默认篮子")
+    parser.add_argument("--lookback", type=int)
     parser.add_argument("--as-of")
     parser.add_argument("--since")
     parser.add_argument("--recent", action="store_true")
@@ -302,18 +411,26 @@ def main():
     app = create_app(args.database, ddb_profile=args.ddb_profile, ddb_python=args.ddb_python,
                      wind_python=args.wind_python, profile_endpoint=args.profile_endpoint)
     if args.action == "serve":
-        if args.open:
-            threading.Timer(0.75, webbrowser.open, args=(f"http://127.0.0.1:{args.port}/",)).start()
-        app.run("127.0.0.1", args.port, debug=False, use_reloader=False)
+        from werkzeug.serving import make_server
+        with make_server("127.0.0.1", args.port, app, threaded=True) as server:
+            app.config["STOP_SERVER"] = server.shutdown
+            if args.open:
+                threading.Timer(0.4, webbrowser.open, args=(f"http://127.0.0.1:{args.port}/",)).start()
+            server.serve_forever()
     else:
         try:
-            result = refresh(app.config, workbooks.symbol(args.index, benchmark=True), request_day(args.as_of),
-                             "ddb", since=args.since or "", smoke=args.action == "ddb-check", recent=args.recent)
+            basket, database = basket_scope(app.config, args.basket)
+            lookback = requested_lookback(args.lookback) if args.lookback is not None else saved_lookback(database)
+            index = workbooks.symbol(args.index or basket["benchmark"], benchmark=True)
+            result = refresh(app.config, index, request_day(args.as_of), "ddb", since=args.since or "",
+                             smoke=args.action == "ddb-check", recent=args.recent, database=database, lookback=lookback)
             if args.action == "refresh":
-                coverage = store.get_preference(app.config["DATABASE"], "coverage")
-                summary = report(app.config, workbooks.symbol(args.index, benchmark=True),
-                                 request_day(args.as_of), coverage, 0, False)
-                result.update(valued_day=summary["valued_day"], metrics=summary["metrics"])
+                coverage = store.get_preference(database, "coverage")
+                summary = report(app.config, index, request_day(args.as_of), coverage, 0, False,
+                                 database=database, lookback=lookback)
+                result.update(valued_day=summary["valued_day"], metrics=summary["metrics"],
+                              history={key: value for key, value in summary["history"].items()
+                                       if key not in ("daily", "weights")})
         except ValueError as error:
             parser.exit(1, f"{error}\n")
         import json

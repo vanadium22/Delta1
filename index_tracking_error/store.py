@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+import uuid
 
 
 def utc_now():
@@ -43,7 +44,21 @@ def initialize(path):
             create table if not exists preferences (
                 name text primary key, value text not null
             );
+            create table if not exists baskets (
+                id text primary key, name text not null collate nocase unique, benchmark text not null
+            );
+            insert or ignore into baskets values ('default', '默认篮子', '000300.SH');
         """)
+        db.execute("begin immediate")
+        if not any(row["name"] == "superseded_by" for row in db.execute("pragma table_info(imports)")):
+            db.execute("alter table imports add column superseded_by integer")
+            db.execute("""
+                update imports as earlier
+                set superseded_by = (select max(id) from imports where kind=earlier.kind
+                    and day=earlier.day and benchmark=earlier.benchmark and id>earlier.id)
+                where kind<>'trades'
+            """)
+        db.commit()
     finally:
         db.close()
 
@@ -78,19 +93,70 @@ def set_preference(path, name, value):
                    (name, value))
 
 
-def stage(path, kind, filename, document):
+def list_baskets(path):
+    with transaction(path) as db:
+        return [dict(row) for row in db.execute("select * from baskets order by rowid")]
+
+
+def basket_info(path, identifier):
+    with transaction(path) as db:
+        row = db.execute("select * from baskets where id=?", (identifier,)).fetchone()
+    if row is None:
+        raise ValueError("所选篮子不存在")
+    return dict(row)
+
+
+def basket_database(path, identifier):
+    if identifier == "default":
+        return path
+    basket_info(path, identifier)
+    return Path(path).parent / "baskets" / (identifier + ".sqlite3")
+
+
+def create_basket(path, name, benchmark):
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 60:
+        raise ValueError("请填写 1 至 60 字的篮子名称")
+    name = name.strip()
+    identifier = uuid.uuid4().hex
+    target = Path(path).parent / "baskets" / (identifier + ".sqlite3")
     with transaction(path, update=True) as db:
+        if db.execute("select 1 from baskets where name=?", (name,)).fetchone():
+            raise ValueError("这个篮子名称已存在")
+        initialize(target)
+        db.execute("insert into baskets values (?,?,?)", (identifier, name, benchmark))
+    return {"id": identifier, "name": name, "benchmark": benchmark}
+
+
+def set_basket_benchmark(path, identifier, benchmark):
+    with transaction(path, update=True) as db:
+        db.execute("update baskets set benchmark=? where id=?", (benchmark, identifier))
+
+
+def replacement_row(db, identifier, kind):
+    row = db.execute("select * from imports where id=? and kind=? and superseded_by is null",
+                     (identifier, kind)).fetchone()
+    if row is None:
+        raise ValueError("这批导入已被修正或不在当前篮子，请刷新历史")
+    return row
+
+
+def stage(path, kind, filename, document, replace_id=None):
+    with transaction(path, update=True) as db:
+        if replace_id is not None:
+            replacement_row(db, replace_id, kind)
         expires = (datetime.now(UTC) - timedelta(hours=2)).isoformat(timespec="seconds")
         db.execute("delete from drafts where created < ?", (expires,))
         token = secrets.token_urlsafe(24)
         db.execute("insert into drafts values (?,?,?,?,?,?)",
-                   (token, utc_now(), version(db), kind, filename, json.dumps(document, ensure_ascii=False)))
+                   (token, utc_now(), version(db), kind, filename,
+                    json.dumps({**document, "replace_id": replace_id}, ensure_ascii=False)))
     return token
 
 
-def existing_trades(db):
+def existing_trades(db, exclude=None):
     trades = {}
-    for result in db.execute("select rows from imports where kind='trades' order by id"):
+    for result in db.execute("select rows from imports where kind='trades' and superseded_by is null "
+                             "and id<>? order by id", (exclude or 0,)):
         for row in json.loads(result["rows"]):
             trades[row["date"], row["trade_id"]] = row
     return trades
@@ -106,10 +172,15 @@ def commit(path, token, day, benchmark, cash, expected_kind):
         kind = draft["kind"]
         if kind != expected_kind:
             raise ValueError("导入类型已变化，请重新预览")
+        if draft["base_version"] != version(db):
+            raise ValueError("有其他导入已生效，请刷新预览后再确认")
+        replace_id = document.get("replace_id")
+        if replace_id is not None:
+            replacement_row(db, replace_id, kind)
         rows = document["records"]
         if kind == "trades":
             day = max(row["date"] for row in rows)
-            existing = existing_trades(db)
+            existing = existing_trades(db, replace_id)
             new_rows = []
             for row in rows:
                 key = row["date"], row["trade_id"]
@@ -132,33 +203,39 @@ def commit(path, token, day, benchmark, cash, expected_kind):
         basis = json.dumps(sorted(rows, key=lambda row: (row["symbol"], row.get("date", ""), row.get("trade_id", ""))),
                            ensure_ascii=False, sort_keys=True)
         signature = hashlib.sha256(json.dumps([kind, day, benchmark, cash, basis]).encode()).hexdigest()
-        prior = db.execute("select id from imports where digest=?", (signature,)).fetchone()
-        if prior or kind == "trades" and not rows:
+        duplicate = db.execute("select id from imports where kind=? and day=? and benchmark=? and cash is ?"
+                               " and rows=? and superseded_by is null", (kind, day, benchmark, cash, basis)).fetchone()
+        if replace_id is None and (duplicate or kind == "trades" and not rows):
             db.execute("delete from drafts where token=?", (token,))
             return {"saved": False, "count": 0, "message": "相同数据已导入"}
-        if draft["base_version"] != version(db):
-            raise ValueError("有其他导入已生效，请刷新预览后再确认")
-        db.execute("insert into imports(kind,day,benchmark,filename,digest,saved_at,cash,rows) values (?,?,?,?,?,?,?,?)",
-                   (kind, day, benchmark, draft["filename"], signature, utc_now(), cash, basis))
+        if db.execute("select id from imports where digest=?", (signature,)).fetchone():
+            signature = hashlib.sha256(f"{signature}:{version(db)}".encode()).hexdigest()
+        saved = db.execute("insert into imports(kind,day,benchmark,filename,digest,saved_at,cash,rows) "
+                           "values (?,?,?,?,?,?,?,?)",
+                           (kind, day, benchmark, draft["filename"], signature, utc_now(), cash, basis)).lastrowid
+        if kind != "trades":
+            db.execute("update imports set superseded_by=? where id<>? and superseded_by is null "
+                       "and kind=? and day=? and benchmark=?", (saved, saved, kind, day, benchmark))
+        if replace_id is not None:
+            db.execute("update imports set superseded_by=? where id=?", (saved, replace_id))
         db.execute("delete from drafts where token=?", (token,))
-        return {"saved": True, "count": len(rows), "message": f"已导入 {len(rows)} 条记录"}
+        verb = "已修正，录入" if replace_id is not None else "已导入"
+        return {"saved": True, "count": len(rows), "message": f"{verb} {len(rows)} 条记录"}
 
 
 def state(path, benchmark, day):
     with transaction(path) as db:
         recent = [dict(row) for row in db.execute(
-            "select id,kind,day,benchmark,filename,saved_at,json_array_length(rows) as count,"
+            "select id,kind,day,benchmark,filename,saved_at,cash,superseded_by,json_array_length(rows) as count,"
             "json_extract(rows, '$[0].date') as row_date from imports order by id desc limit 24")]
         snapshots = []
-        for row in db.execute("select * from imports where kind='holdings' and day<=? order by day,id", (day,)):
+        for row in db.execute("select * from imports where kind='holdings' and superseded_by is null "
+                              "and day<=? order by day,id", (day,)):
             snap = {"day": row["day"], "cash": row["cash"], "rows": json.loads(row["rows"])}
-            if snapshots and snapshots[-1]["day"] == snap["day"]:
-                snapshots[-1] = snap
-            else:
-                snapshots.append(snap)
+            snapshots.append(snap)
         selected = {}
         for kind in ("weights", "blacklist"):
-            row = db.execute("select * from imports where kind=? and day<=? and benchmark=? "
+            row = db.execute("select * from imports where kind=? and day<=? and benchmark=? and superseded_by is null "
                              "order by day desc,id desc limit 1",
                              (kind, day, benchmark if kind == "weights" else "")).fetchone()
             selected[kind] = {"day": row["day"], "rows": json.loads(row["rows"])} if row else None

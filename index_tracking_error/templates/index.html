@@ -29,8 +29,11 @@
   <main class="shell">
     <div class="workspace-filter">
       <form id="settings" class="toolbar">
+        <label>篮子<select id="active-basket"><option value="default">默认篮子</option></select></label>
+        <button type="button" class="outline" id="new-basket">新建篮子</button>
         <label>基准指数<input id="benchmark" value="000300.SH" spellcheck="false" required></label>
         <label>估值日<input type="date" id="as-of" required></label>
+        <label>历史回看（自然日）<input type="number" id="lookback" min="2" max="1095" step="1" value="365" required></label>
         <label>流水核对至<input type="date" id="coverage"></label>
         <button type="submit" class="outline">查询</button>
       </form>
@@ -47,7 +50,11 @@
     <section id="overview" aria-labelledby="overview-title">
       <div class="section-header">
         <div><h2 id="overview-title">跟踪总览</h2><p id="overview-note" class="muted"></p></div>
-        <div class="segmented" aria-label="跟踪窗口">
+        <div class="segmented" aria-label="跟踪方式">
+          <button type="button" data-view="history" aria-pressed="true">历史回放</button>
+          <button type="button" data-view="actual" aria-pressed="false">实盘跟踪</button>
+        </div>
+        <div class="segmented" id="actual-window" aria-label="实盘跟踪窗口" hidden>
           <button type="button" data-window="20" aria-pressed="true">近 20 日</button>
           <button type="button" data-window="60" aria-pressed="false">近 60 日</button>
         </div>
@@ -68,6 +75,12 @@
         </div>
         <canvas id="chart" aria-label="组合与基准累计收益趋势" role="img" hidden></canvas>
       </section>
+      <details class="surface" id="replay-weights" hidden>
+        <summary>回放使用的固定权重</summary>
+        <div class="table-wrap">
+          <table><thead><tr><th>证券</th><th>权重</th></tr></thead><tbody id="replay-weight-rows"></tbody></table>
+        </div>
+      </details>
       <section class="surface" aria-labelledby="daily-heading">
         <div class="section-header"><h3 id="daily-heading">每日估值</h3><span class="muted">最近 30 个交易日</span></div>
         <div class="table-wrap">
@@ -130,7 +143,7 @@
       <section class="surface" aria-labelledby="history-heading">
         <div class="section-header"><h3 id="history-heading">导入历史</h3></div>
         <div class="table-wrap">
-          <table><thead><tr><th>类型</th><th>业务日期</th><th>文件</th><th>记录数</th><th>保存时间</th></tr></thead><tbody id="import-history"></tbody></table>
+          <table><thead><tr><th>类型</th><th>业务日期</th><th>文件</th><th>记录数</th><th>保存时间</th><th>版本</th></tr></thead><tbody id="import-history"></tbody></table>
         </div>
       </section>
     </section>
@@ -172,13 +185,24 @@
           <p class="muted">保存后可使用公司现有方式手动连接。</p>
           <p id="vpn-connection-feedback" class="notice" role="status"></p>
         </form>
+        <form id="wind-connection" class="surface connection-card" method="post" autocomplete="off">
+          <div class="section-header"><h3>Wind Python</h3><span id="wind-connection-state" class="muted">正在读取</span></div>
+          <fieldset id="wind-connection-fields" disabled>
+            <label>解释器完整路径<input id="wind-python" type="text" maxlength="1000" spellcheck="false"></label>
+            <p class="muted">填写已安装 WindPy 的 python.exe 路径。留空使用项目默认值。</p>
+            <div class="card-actions"><button type="submit" class="primary">保存 Wind Python</button></div>
+          </fieldset>
+          <p id="wind-connection-feedback" class="notice" role="status"></p>
+        </form>
       </div>
+      <button type="button" class="outline" id="stop-app">退出应用</button>
+      <p id="stop-status" class="notice" role="status"></p>
     </section>
   </main>
 
   <dialog id="upload-dialog" aria-labelledby="upload-title">
     <div class="dialog-header">
-      <div><h2 id="upload-title">导入 Excel</h2><p class="muted">检查预览后确认保存</p></div>
+      <div><h2 id="upload-title">导入 Excel</h2><p class="muted" id="upload-context">检查预览后确认保存</p></div>
       <form method="dialog"><button type="submit" class="outline" aria-label="关闭导入">关闭</button></form>
     </div>
     <div class="dialog-body">
@@ -198,6 +222,20 @@
         <button type="submit" id="confirm-button" class="primary">确认导入</button>
       </form>
     </div>
+  </dialog>
+  <dialog id="basket-dialog" aria-labelledby="new-basket-title">
+    <div class="dialog-header">
+      <h2 id="new-basket-title">新建篮子</h2>
+      <form method="dialog"><button type="submit" class="outline">关闭</button></form>
+    </div>
+    <form class="dialog-body" id="add-basket" method="post">
+      <div class="toolbar">
+        <label>篮子名称<input id="new-basket-name" maxlength="60" required></label>
+        <label>基准指数<input id="new-basket-index" value="000300.SH" spellcheck="false" required></label>
+        <button type="submit" id="create-basket-button" class="primary">创建篮子</button>
+      </div>
+      <p id="new-basket-status" class="notice" role="status"></p>
+    </form>
   </dialog>
 </body>
 </html>
