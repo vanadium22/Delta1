@@ -2,6 +2,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -21,7 +22,8 @@ from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, daily_trades_t
 from .quotes import MarketQuotes, compatible_marks, local_closes
 from .store import Ledger, data_paths
 from .trade_reference import capture_snapshot, wind_discount
-from .wind_close import WIND_CLOSE, discount_quote, download_closes
+from .wind_close import TEST_ETF, WIND_CLOSE, discount_quote, download_closes, probe_python, verify_connection
+from .wind_environment import discover_python, python_path
 
 
 CONFIG = dict(name='验证组', etf='123456.SH', futures='IF2912.CFE', index='000300.SH',
@@ -201,6 +203,25 @@ class PersistenceTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.root / 'basis_trade_ledger' / 'ledger.sqlite'
         self.db = Ledger(self.path)
+
+    def test_wind_python_preference_is_local_and_persists(self):
+        self.assertEqual(self.db.wind_python(), '')
+        expected = str(python_path(sys.executable))
+        self.assertEqual(self.db.set_wind_python(sys.executable), expected)
+        with self.assertRaises(ValueError):
+            self.db.set_wind_python(self.root / 'missing' / 'python.exe')
+        self.assertEqual(Ledger(self.path).wind_python(), expected)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows drive boundary')
+    def test_wind_discovery_does_not_open_forbidden_or_network_paths(self):
+        with patch('basis_trade_ledger.wind_environment.Path.lstat', side_effect=AssertionError('path was accessed')):
+            self.assertIsNone(python_path(r'Z:\python.exe'))
+            self.assertIsNone(python_path(r'\\server\share\python.exe'))
+        with patch('basis_trade_ledger.wind_environment.candidates',
+                   return_value=[sys.executable, sys.executable, self.root / 'missing' / 'python.exe']):
+            probe = Mock(return_value=True)
+            self.assertEqual(discover_python({}, '', probe), [str(python_path(sys.executable))])
+            probe.assert_called_once()
 
     def test_company_trade_snapshot_round_trip_and_revisions_keep_original_quote_time(self):
         group = self.db.create(CONFIG)
@@ -759,6 +780,44 @@ class RealtimeTest(unittest.TestCase):
         fetch.assert_called_once()
         market.refresh(self.CODES, force=True)
         self.assertEqual(fetch.call_count, 2)
+        market.wind_python = str(python_path(sys.executable))
+        market.refresh(self.CODES)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(fetch.call_args.args[2]['ledger_wind_python'], market.wind_python)
+
+    def test_wind_probe_and_realtime_diagnostics_use_the_selected_python(self):
+        from .wind_settings import connection_message
+
+        sdk = self.paths.repo_root / 'WindPy.py'
+        sdk.write_text('''import os
+from types import SimpleNamespace as R
+class Wind:
+    def start(self, **kwargs):
+        return R(ErrorCode=int(os.environ.get('LEDGER_TEST_WIND_ERROR', '0')))
+    def wsq(self, code, fields):
+        assert code == '510500.SH'
+        if 'rt_iopv' in fields:
+            return R(ErrorCode=-40522001)
+        assert fields == 'rt_discount_ratio,rt_last,iopv,rt_date,rt_time'
+        return R(ErrorCode=0, Codes=[code], Fields=['RT_DISCOUNT_RATIO','RT_LAST','IOPV','RT_DATE','RT_TIME'],
+                 Data=[[-0.5], [4.975], [5.0], [20261209], [100321]])
+    def stop(self):
+        pass
+w = Wind()
+''', encoding='utf-8')
+        with patch.dict('os.environ', PYTHONPATH=str(sdk.parent), LEDGER_TEST_WIND_ERROR='0'):
+            self.assertTrue(probe_python(sys.executable))
+            report = verify_connection(sys.executable)
+            self.assertEqual(report['quote']['code'], TEST_ETF)
+            self.assertEqual(report['attempts'][0]['error_code'], -40522001)
+            received = datetime.fromisoformat(FILL_AT).replace(tzinfo=SHANGHAI)
+            message = connection_message(report, received)
+            for expected in ('实时连接通过', '现价 4.975', 'IOPV 5.0', 'rt_discount_ratio 原始值 -0.5', '正值为溢价'):
+                self.assertIn(expected, message)
+            self.assertIn('参考快照', connection_message(report, received + timedelta(minutes=5)))
+            with patch.dict('os.environ', LEDGER_TEST_WIND_ERROR='-40520014'):
+                report = verify_connection(sys.executable)
+                self.assertEqual(report, {'error': 'wind_connection', 'wind_code': -40520014})
 
     def test_wind_worker_validates_daily_identity_and_filters_missing_close(self):
         sdk = self.paths.repo_root / 'WindPy.py'

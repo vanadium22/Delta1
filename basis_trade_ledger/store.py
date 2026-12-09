@@ -8,6 +8,7 @@ from shared_data.paths import DataPaths
 
 from .model import LEGS, borrow_etf_code, code, group_config, group_index, now, number, plan_config, trade_data
 from .trade_reference import clean_snapshot
+from .wind_environment import python_path
 
 
 BORROW_LIMIT_PREFIX = 'borrow-limit:'
@@ -101,6 +102,19 @@ class Ledger:
             row = con.execute('''SELECT groups.id FROM groups JOIN preferences ON groups.id=preferences.value
                                  WHERE key='recent' AND groups.deleted IS NULL''').fetchone()
             return int(row[0]) if row else None
+
+    def wind_python(self):
+        with self.connection() as con:
+            row = con.execute("SELECT value FROM preferences WHERE key='wind-python'").fetchone()
+            return row[0] if row else ''
+
+    def set_wind_python(self, value):
+        path = python_path(value)
+        if not path:
+            raise ValueError('请选择本机已存在的 python.exe')
+        with self.connection(write=True) as con:
+            con.execute("INSERT OR REPLACE INTO preferences VALUES ('wind-python', ?)", (str(path),))
+        return str(path)
 
     def borrow_limits(self):
         with self.connection() as con:

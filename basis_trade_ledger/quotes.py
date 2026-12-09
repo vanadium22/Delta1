@@ -131,9 +131,11 @@ def effective_marks(config, base_marks, update, at):
 
 
 class MarketQuotes:
-    def __init__(self, paths, *, clock=now, client_factory=None, phase=None, wind_fetcher=download_closes):
+    def __init__(self, paths, *, clock=now, client_factory=None, phase=None, wind_fetcher=download_closes, wind_python=''):
         self.paths, self.clock, self.client_factory, self.phase = paths, clock, client_factory, phase
         self.wind_fetcher = wind_fetcher
+        self.wind_python = wind_python
+        self.wind_source = None
         self.client = None
         self.direct = {}
         self.references = {}
@@ -254,6 +256,12 @@ class MarketQuotes:
         return {s: self.references[s] for s in codes if s in self.references}
 
     def _after_close(self, codes, day, profile, config, refs, saved, force, on_cached):
+        source = self.wind_python or config.get('overview_wind_python') or config.get('wind_python')
+        if source != self.wind_source:
+            self.wind_source = source
+            self.wind_pending.clear()
+        if self.wind_python:
+            config = dict(config, ledger_wind_python=self.wind_python)
         deadline = monotonic()
         confirmed = (WIND_CLOSE, WIND_LOCAL_CLOSE)
 

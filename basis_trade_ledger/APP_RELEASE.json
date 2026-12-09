@@ -24,6 +24,7 @@
   "hedge_quantity_clipboard": true,
   "trade_time_basis_and_exposure": true,
   "group_live_basis_cards": true,
+  "wind_python_settings": true,
   "handoff": "PROJECT_HANDOFF.md",
   "data": {"path_relative_to_shared_root": "basis_trade_ledger/ledger.sqlite", "schema_version": 2},
   "company_checks": ["连续交易时段网厅直连和实际合约覆盖", "Dashboard 与台账同时打开时，补采看板原先未订阅的 ETF", "公司 WindPy 终端盘后收盘价", "公司 WindPy 盘中折溢价、ETF 现价和 IOPV 同批取值"]

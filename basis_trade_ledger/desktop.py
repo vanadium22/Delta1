@@ -16,13 +16,15 @@ from .hedge_widget import HedgePage
 from .model import LEGS, borrow_etf_code, calculate, date_time, group_is_active, now, number, revalue
 from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, filtered, index_section, portfolio_values, section_title
 from .portfolio_widget import DailyTradesPage, PortfolioFilters, PortfolioPage
-from .quotes import POLL_MS, MarketQuotes, compatible_marks, dashboard_profile, effective_marks, newer_closes
+from .quotes import POLL_MS, MarketQuotes, compatible_marks, effective_marks, newer_closes
 from .store import GROUP_EDIT_FIELDS, TRADED_FIELDS
 from .trade_reference import PAIR_SECONDS, capture_snapshot, distance
 from .widgets import (GROUP_FIELDS, PLAN_FIELDS, TRADE_BASIS_COLUMN, BasisDialog, FormDialog, ImportDialog, MetricCard,
                       Table, TradeEditor, audit_display, button, card, fmt, label, trade_display, trade_journal_display,
                       trade_table)
 from .wind_close import WIND_CLOSE, WIND_LOCAL_CLOSE, download_discount
+from .wind_environment import wind_config
+from .wind_settings import WindSettingsDialog
 
 
 LEDGER_STYLE = """
@@ -110,13 +112,15 @@ class LedgerWindow(QMainWindow):
         self.job = None
         self.quote_job = None
         self.discount_job = None
+        self.wind_generation = 0
         self.discount_retry = {}
         self.discount_history = deque(maxlen=140)
         self.trade_quote_history = deque(maxlen=400)
         self.portfolio_job = None
         self.closing = False
-        self.market = MarketQuotes(paths)
-        self.portfolio_market = MarketQuotes(paths)
+        self.wind_python = ledger.wind_python()
+        self.market = MarketQuotes(paths, wind_python=self.wind_python)
+        self.portfolio_market = MarketQuotes(paths, wind_python=self.wind_python)
         self.portfolio_scope = None
         self.portfolio_records = None
         self.portfolio_update = None
@@ -145,6 +149,7 @@ class LedgerWindow(QMainWindow):
         toolbar.addStretch()
         toolbar.addWidget(button('今日成交', self.open_daily_trades))
         toolbar.addWidget(button('ETF 融券额度', self.open_borrow_limits))
+        toolbar.addWidget(button('WindPy 设置', self.open_wind_settings))
         self.import_button = button('导入 Excel', self.pick_workbook)
         toolbar.addWidget(self.import_button)
         self.export_button = button('导出 Excel', lambda: None)
@@ -493,6 +498,21 @@ class LedgerWindow(QMainWindow):
         self.show_portfolio(ALL_GROUPS)
         self.portfolio_page.tabs.setCurrentWidget(self.portfolio_page.borrow_page)
         self.render_group_list()
+
+    def open_wind_settings(self):
+        dialog = WindSettingsDialog(self.ledger, self.paths, Task, self)
+        if not dialog.exec():
+            return
+        self.wind_python = dialog.saved_python
+        self.market.wind_python = self.portfolio_market.wind_python = self.wind_python
+        self.wind_generation += 1
+        self.discount_retry.clear()
+        self.discount_history.clear()
+        if self.group_id and self.portfolio_scope is None:
+            self.render_strategy_basis()
+        if self.auto_quotes.isChecked():
+            self.poll_market()
+        self.statusBar().showMessage('WindPy 环境已保存', 5000)
 
     def open_daily_group(self, group_id):
         if self.has_filtered_groups():
@@ -1174,20 +1194,25 @@ class LedgerWindow(QMainWindow):
             return
         if not market_phase(now())['continuous'] or not symbol.endswith(('.SZ', '.SH')):
             return
+        python = self.wind_python
+        generation = self.wind_generation
 
         def fetch():
-            profile, config, _ = dashboard_profile(self.paths)
-            return download_discount(symbol, config, profile)
+            config = {'ledger_wind_python': python} if python else wind_config(self.paths)
+            return download_discount(symbol, config)
 
         task = self.discount_job = Task(fetch, self)
 
         def finished():
             self.discount_job = None
             task.deleteLater()
-            self.discount_retry[symbol] = monotonic() + (6 if task.result else 60)
             if self.closing:
                 self.close()
-            elif task.result:
+                return
+            if generation != self.wind_generation:
+                return
+            self.discount_retry[symbol] = monotonic() + (6 if task.result else 60)
+            if task.result:
                 self.discount_history.append(task.result)
                 if self.group_id and self.portfolio_scope is None and borrow_etf_code(self.config['etf']) == symbol:
                     self.render_strategy_basis()
