@@ -7,11 +7,12 @@ import sqlite3
 from shared_data.paths import DataPaths
 
 from .model import LEGS, borrow_etf_code, code, group_config, group_index, now, number, plan_config, trade_data
-from .trade_reference import clean_snapshot
+from .trade_reference import basis_priority, basis_symbols, clean_snapshot
 from .wind_environment import python_path
 
 
 BORROW_LIMIT_PREFIX = 'borrow-limit:'
+BASIS_REFERENCE_PREFIX = 'strategy-basis:'
 TRADED_FIELDS = ('etf', 'futures', 'multiplier')
 GROUP_EDIT_FIELDS = ('name', *LEGS, 'multiplier')
 
@@ -66,8 +67,8 @@ class Ledger:
             con.execute(statement)
 
     @contextmanager
-    def connection(self, write=False):
-        with closing(sqlite3.connect(self.path, timeout=3)) as con, con:
+    def connection(self, write=False, timeout=3):
+        with closing(sqlite3.connect(self.path, timeout=timeout)) as con, con:
             con.row_factory = sqlite3.Row
             con.execute('PRAGMA foreign_keys=ON')
             if write:
@@ -115,6 +116,23 @@ class Ledger:
         with self.connection(write=True) as con:
             con.execute("INSERT OR REPLACE INTO preferences VALUES ('wind-python', ?)", (str(path),))
         return str(path)
+
+    def strategy_basis_references(self, config):
+        key = BASIS_REFERENCE_PREFIX + ':'.join(basis_symbols(config))
+        with self.connection() as con:
+            return {name.removeprefix(key + ':'): json.loads(value) for name, value in con.execute(
+                'SELECT key,value FROM preferences WHERE key IN (?,?)', (key + ':live', key + ':close'))}
+
+    def save_strategy_basis(self, config, sample):
+        key = BASIS_REFERENCE_PREFIX + ':'.join((*basis_symbols(config), sample['kind']))
+        with self.connection(write=True, timeout=.05) as con:
+            row = con.execute('SELECT value FROM preferences WHERE key=?', (key,)).fetchone()
+            previous = json.loads(row[0]) if row else None
+            if previous and basis_priority(previous) > basis_priority(sample):
+                return previous
+            if previous != sample:
+                con.execute('INSERT OR REPLACE INTO preferences VALUES (?, ?)', (key, encode(sample)))
+            return sample
 
     def borrow_limits(self):
         with self.connection() as con:

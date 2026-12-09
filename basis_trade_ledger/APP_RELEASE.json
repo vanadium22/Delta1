@@ -24,6 +24,7 @@
   "hedge_quantity_clipboard": true,
   "trade_time_basis_and_exposure": true,
   "group_live_basis_cards": true,
+  "group_basis_close_and_last_complete_fallback": true,
   "wind_python_settings": true,
   "handoff": "PROJECT_HANDOFF.md",
   "data": {"path_relative_to_shared_root": "basis_trade_ledger/ledger.sqlite", "schema_version": 2},

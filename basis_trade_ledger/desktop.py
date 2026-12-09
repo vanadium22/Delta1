@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGrid
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QScrollArea, QSizePolicy, QStackedWidget, QTabWidget,
     QVBoxLayout, QWidget)
 
+from dashboard.marketdata.overview_sessions import latest_completed_session
+from dashboard.session_clock import market_phase
 from script_making.desktop_theme import STYLE
 
 from .hedge_widget import HedgePage
@@ -18,7 +20,8 @@ from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, filtered, inde
 from .portfolio_widget import DailyTradesPage, PortfolioFilters, PortfolioPage
 from .quotes import POLL_MS, MarketQuotes, compatible_marks, effective_marks, newer_closes
 from .store import GROUP_EDIT_FIELDS, TRADED_FIELDS
-from .trade_reference import PAIR_SECONDS, capture_snapshot, distance
+from .trade_reference import (CLOSE_START, basis_priority, capture_snapshot, closing_strategy_basis, closing_tick, distance,
+                              strategy_basis_snapshot)
 from .widgets import (GROUP_FIELDS, PLAN_FIELDS, TRADE_BASIS_COLUMN, BasisDialog, FormDialog, ImportDialog, MetricCard,
                       Table, TradeEditor, audit_display, button, card, fmt, label, trade_display, trade_journal_display,
                       trade_table)
@@ -116,6 +119,7 @@ class LedgerWindow(QMainWindow):
         self.discount_retry = {}
         self.discount_history = deque(maxlen=140)
         self.trade_quote_history = deque(maxlen=400)
+        self.strategy_basis_cache = {}
         self.portfolio_job = None
         self.closing = False
         self.wind_python = ledger.wind_python()
@@ -263,7 +267,6 @@ class LedgerWindow(QMainWindow):
             panel = MetricCard(caption, variant=variant)
             panel.layout().setContentsMargins(14, 6, 14, 8)
             panel.layout().setSpacing(2)
-            panel.context.hide()
             self.strategy_basis_cards[key] = panel
             strategy_basis.addWidget(panel, 1)
         detail.addLayout(strategy_basis)
@@ -761,6 +764,7 @@ class LedgerWindow(QMainWindow):
     def load_group(self):
         self.config, trades, self.base_quotes, self.audit = self.ledger.open_group(self.group_id)
         self.saved_closes = self.ledger.closing_marks(self.group_id)
+        self.strategy_basis_cache = self.ledger.strategy_basis_references(self.strategy_config())
         self.quotes = self.effective_quotes()
         result = calculate(self.config, trades, self.quotes)
         posted = sum(row['status'] == 'posted' for row in trades)
@@ -1156,27 +1160,76 @@ class LedgerWindow(QMainWindow):
                   if compatible_marks(current_index, current_future) else None)
         actual_detail = ('等待匹配的指数和期货报价' if actual is None else
                          f"指数 {current_index.get('time') or '时间缺失'} · 期货 {current_future.get('time') or '时间缺失'}")
-
-        at = now().isoformat()
+        clock = now()
+        continuous = market_phase(clock)['continuous']
         config = self.strategy_config()
-        current = [self.quotes, *(quotes for group, quotes in reversed(self.trade_quote_history) if group == self.group_id)]
-        corrected, detail = None, '等待同一时点的指数、期货与经 IOPV 核对的 Wind 折溢价'
-        for quotes in current:
-            index, future = quotes.get('index'), quotes.get('futures')
-            if not (index and future and index.get('code') == config['index'] and future.get('code') == config['futures']):
-                continue
-            if distance(index.get('time'), at) > 15 or distance(index.get('time'), future.get('time')) > PAIR_SECONDS:
-                continue
-            match = capture_snapshot(config, [quotes], self.discount_history, index['time']).get('discount')
-            if match and distance(match['time'], future['time']) <= PAIR_SECONDS:
-                corrected = Decimal(str(index['price'])) * (1 + Decimal(match['ratio'])) - Decimal(str(future['price']))
-                detail = f"同点指数基差 {fmt(Decimal(str(index['price'])) - Decimal(str(future['price'])), 4)} 点 · 折溢价 {fmt(100 * Decimal(match['ratio']), 4)}% · {match['time']}"
-                break
-        for key, value, tooltip in (('index', actual, actual_detail), ('etf', corrected, detail)):
+        day = None if continuous else self.basis_close_day(clock)
+        if continuous:
+            candidate = self.live_strategy_basis(config, clock.isoformat())
+        elif day:
+            reference = dict(self.quotes)
+            if self.market_update:
+                for leg in ('index', 'futures'):
+                    mark = self.market_update.reference.get(config[leg])
+                    if mark and closing_tick(mark.get('time'), day):
+                        reference[leg] = mark
+            candidate = closing_strategy_basis(config, self.saved_closes, reference, self.discount_history, day)
+        else:
+            candidate = None
+        if candidate:
+            saved = self.strategy_basis_cache.get(candidate['kind'])
+            if saved and basis_priority(saved) > basis_priority(candidate):
+                candidate = saved
+            elif candidate != saved:
+                try:
+                    candidate = self.ledger.save_strategy_basis(config, candidate)
+                except sqlite3.Error:
+                    pass  # Keep the verified value visible if another window is writing the database.
+                self.strategy_basis_cache[candidate['kind']] = candidate
+        close = self.strategy_basis_cache.get('close')
+        if candidate is None and day and close and close['time'][:10] == day:
+            candidate = close
+        recent = max(self.strategy_basis_cache.values(), key=basis_priority, default=None)
+        if candidate and recent and recent['time'][:10] > candidate['time'][:10]:
+            candidate = None
+        sample = candidate or recent
+        actual_context = ''
+        context = ''
+        detail = '等待可配对的指数、期货与经 IOPV 核对的 Wind 折溢价'
+        if sample:
+            label = ('收盘参考' if sample['kind'] == 'close' else '实时' if sample['live'] else '同点参考') if candidate else '最近完整'
+            shown = sample['time'][:10] if sample['kind'] == 'close' and candidate else sample['time'][:19].replace('T', ' ')
+            context = f'{label} · {shown}'
+            detail = (f"{context} · 指数基差 {fmt(sample['index_basis'], 4)} 点 · 折溢价 {fmt(100 * Decimal(sample['ratio']), 4)}%\n"
+                      f"指数 {sample['index_source']} {sample['index_time']} · 期货 {sample['futures_source']} {sample['futures_time']}\n"
+                      f"Wind 折溢价 {sample['time']}")
+            if actual is None or candidate and sample['kind'] == 'close':
+                actual, actual_context, actual_detail = sample['index_basis'], context, detail
+        corrected = sample['corrected_basis'] if sample else None
+        for key, value, context, tooltip in (('index', actual, actual_context, actual_detail),
+                                             ('etf', corrected, context, detail)):
             panel = self.strategy_basis_cards[key]
-            panel.set_metric(value, '', digits=4, missing='待补')
+            panel.set_metric(value, context, digits=4, missing='待补')
             panel.setToolTip(tooltip)
             panel.value.setToolTip(tooltip)
+
+    @staticmethod
+    def basis_close_day(at):
+        try:
+            return latest_completed_session(at, ready_at=CLOSE_START)
+        except (ValueError, OSError):
+            return None
+
+    def live_strategy_basis(self, config, at):
+        current = [self.quotes, *(quotes for group, quotes in reversed(self.trade_quote_history) if group == self.group_id)]
+        for quotes in current:
+            index, future = quotes.get('index'), quotes.get('futures')
+            if not (index and future) or distance(index.get('time'), at) > 15:
+                continue
+            for discount in reversed(self.discount_history):
+                if sample := strategy_basis_snapshot(config, index, future, discount):
+                    return sample
+        return None
 
     def render_current_quotes(self):
         if self.group_id and not self.closing:
@@ -1186,14 +1239,24 @@ class LedgerWindow(QMainWindow):
                 self.trade_quote_history.append(entry)
             self.render_result(revalue(self.config, self.result, self.quotes))
 
-    def refresh_discount(self):
-        from dashboard.session_clock import market_phase
-
+    def refresh_discount(self, *, force=False):
+        at = now()
+        phase = market_phase(at)
         symbol = borrow_etf_code(self.config['etf'])
-        if self.discount_job or monotonic() < self.discount_retry.get(symbol, 0):
+        if self.discount_job or not symbol.endswith(('.SZ', '.SH')):
             return
-        if not market_phase(now())['continuous'] or not symbol.endswith(('.SZ', '.SH')):
+        continuous = phase['continuous']
+        if not continuous and phase['phase'] not in ('post_close', 'closed_day', 'pre_open'):
             return
+        day = None if continuous else self.basis_close_day(at)
+        if not continuous and not day:
+            return
+        retry_key = symbol, day
+        if not force:
+            if monotonic() < self.discount_retry.get(retry_key, 0):
+                return
+            if day and any(mark['code'] == symbol and closing_tick(mark['time'], day) for mark in self.discount_history):
+                return
         python = self.wind_python
         generation = self.wind_generation
 
@@ -1211,8 +1274,9 @@ class LedgerWindow(QMainWindow):
                 return
             if generation != self.wind_generation:
                 return
-            self.discount_retry[symbol] = monotonic() + (6 if task.result else 60)
-            if task.result:
+            usable = task.result and (continuous or closing_tick(task.result['time'], day))
+            self.discount_retry[retry_key] = monotonic() + (6 if continuous and usable else 60)
+            if usable:
                 self.discount_history.append(task.result)
                 if self.group_id and self.portfolio_scope is None and borrow_etf_code(self.config['etf']) == symbol:
                     self.render_strategy_basis()
@@ -1242,7 +1306,7 @@ class LedgerWindow(QMainWindow):
     def refresh_quotes(self, *, force=True):
         if not self.group_id or self.closing or self.portfolio_scope is not None or not (self.group_active or force):
             return
-        self.refresh_discount()
+        self.refresh_discount(force=force)
         if self.quote_job:
             self.refresh_pending |= force
             return
@@ -1255,7 +1319,7 @@ class LedgerWindow(QMainWindow):
 
         def refresh():
             result = self.market.refresh(codes, force=force, on_cached=task.partial.emit, saved_closes=saved_closes,
-                                         subscribe=subscribe)
+                                         subscribe=subscribe, previous_close=True)
             if result.closes:
                 self.ledger.set_marks(group_id, result.closes, 'local')
             return result

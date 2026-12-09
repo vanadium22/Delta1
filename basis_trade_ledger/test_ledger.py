@@ -21,7 +21,7 @@ from .model import SHANGHAI, calculate, group_config, now, revalue, trade_data
 from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, daily_trades_text, filtered, group_rollup, index_section, portfolio_values
 from .quotes import MarketQuotes, compatible_marks, local_closes
 from .store import Ledger, data_paths
-from .trade_reference import capture_snapshot, wind_discount
+from .trade_reference import capture_snapshot, closing_strategy_basis, wind_discount
 from .wind_close import TEST_ETF, WIND_CLOSE, discount_quote, download_closes, probe_python, verify_connection
 from .wind_environment import discover_python, python_path
 
@@ -159,6 +159,24 @@ class LedgerMathTest(unittest.TestCase):
         self.assertIsNone(wind_discount(dict(sample, raw='0.0006')))
         self.assertIsNone(wind_discount(dict(sample, raw='0.00055')))
 
+    def test_closing_basis_rejects_cross_day_and_intraday_discounts(self):
+        day = '2026-12-09'
+        at = day + ' 15:00:30'
+        config = self.config
+        closes = {config[leg]: dict(code=config[leg], time=day, price=price, source=WIND_CLOSE)
+                  for leg, price in (('index', 6000), ('futures', 6010))}
+        discount = wind_discount(fill_snapshot(at)['discount'])
+        sample = closing_strategy_basis(config, closes, {}, [discount], day)
+        self.assertEqual((sample['kind'], Decimal(sample['index_basis']), round(Decimal(sample['corrected_basis']), 4)),
+                         ('close', -10, -40))
+        self.assertIsNone(closing_strategy_basis(config, closes, {}, [dict(discount, time=FILL_AT)], day))
+        wrong = dict(closes, **{config['futures']: dict(closes[config['futures']], time='2026-12-08')})
+        self.assertIsNone(closing_strategy_basis(config, wrong, {}, [discount], day))
+        reference = {leg: dict(closes[config[leg]], time=day + ' 15:00:00', kind='reference')
+                     for leg in ('index', 'futures')}
+        nearby = closing_strategy_basis(config, {}, reference, [discount], day)
+        self.assertEqual(nearby['corrected_basis'], sample['corrected_basis'])
+
 
 class HedgeSizeTest(unittest.TestCase):
     def test_next_trade_offsets_only_existing_group_net_at_current_index_value(self):
@@ -226,6 +244,21 @@ class PersistenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.db.set_wind_python(self.root / 'missing' / 'python.exe')
         self.assertEqual(Ledger(self.path).wind_python(), expected)
+
+    def test_last_complete_basis_persists_by_exact_contract_and_rejects_out_of_order_write(self):
+        newer = dict(kind='live', time='2026-12-09T14:30:01+08:00', corrected_basis='-10')
+        older = dict(kind='live', time='2026-12-09T14:30:00+08:00', corrected_basis='-11')
+        self.assertEqual(self.db.save_strategy_basis(CONFIG, newer), newer)
+        self.assertEqual(self.db.save_strategy_basis(CONFIG, older), newer)
+        reopened = Ledger(self.path)
+        self.assertEqual(reopened.strategy_basis_references(CONFIG), {'live': newer})
+        self.assertEqual(reopened.strategy_basis_references(dict(CONFIG, futures='IF3001.CFE')), {})
+        final = dict(kind='close', time='2026-12-09T15:00:30+08:00', index_time='2026-12-09',
+                     futures_time='2026-12-09', corrected_basis='-5')
+        preview = dict(final, time='2026-12-09T15:00:58+08:00', index_time='2026-12-09T15:00:00',
+                       futures_time='2026-12-09T15:00:00', corrected_basis='-6')
+        self.assertEqual(self.db.save_strategy_basis(CONFIG, final), final)
+        self.assertEqual(self.db.save_strategy_basis(CONFIG, preview), final)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows drive boundary')
     def test_wind_discovery_does_not_open_forbidden_or_network_paths(self):
@@ -800,6 +833,17 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(fetch.call_count, 3)
         self.assertEqual(fetch.call_args.args[2]['ledger_wind_python'], market.wind_python)
 
+    def test_pre_open_reads_only_last_completed_close_for_detail_opt_in(self):
+        clock = self.CLOCK.replace(hour=8, minute=30)
+        fetch = Mock(return_value=({self.CODES[0]: 5, self.CODES[1]: 105}, ''))
+        market = MarketQuotes(self.paths, clock=lambda: clock, wind_fetcher=fetch)
+        self.addCleanup(market.close)
+        self.assertFalse(market.refresh(self.CODES).closes)
+        fetch.assert_not_called()
+        update = market.refresh(self.CODES, previous_close=True)
+        self.assertEqual({mark['time'] for mark in update.closes}, {'2026-11-23'})
+        self.assertEqual(fetch.call_args.args[1], '2026-11-23')
+
     def test_wind_probe_and_realtime_diagnostics_use_the_selected_python(self):
         from .wind_settings import connection_message
 
@@ -890,7 +934,7 @@ class DesktopQuoteScopeTest(unittest.TestCase):
         deadline = monotonic() + 8
         while monotonic() < deadline:
             self.app.processEvents()
-            if self.window.quote_job is None and self.window.portfolio_job is None:
+            if self.window.quote_job is None and self.window.portfolio_job is None and self.window.discount_job is None:
                 return
             sleep(0.01)
         self.fail('后台行情请求未结束')
@@ -956,7 +1000,41 @@ class DesktopQuoteScopeTest(unittest.TestCase):
             window.discount_history.clear()
             window.render_strategy_basis()
             self.assertEqual(cards['index'].value.text(), '-10.0000')
-            self.assertEqual(cards['etf'].value.text(), '待补')
+            self.assertEqual(cards['etf'].value.text(), '-40.0000')
+            self.assertIn('最近完整', cards['etf'].context.text())
+
+    def test_after_hours_fetches_discount_and_reopens_with_last_complete_basis(self):
+        window = self.window
+        window.auto_quotes.setChecked(False)
+        day = '2026-12-09'
+        clock = datetime.fromisoformat(day + ' 18:00:00').replace(tzinfo=SHANGHAI)
+        self.ledger.set_marks(self.group, [dict(code=CONFIG[leg], price=price, time=day, source=WIND_CLOSE)
+                                          for leg, price in (('index', 6000), ('futures', 6010))], 'local')
+        discount = wind_discount(fill_snapshot(day + ' 15:00:30')['discount'])
+        with patch('basis_trade_ledger.desktop.now', return_value=clock), \
+             patch('basis_trade_ledger.desktop.download_discount', return_value=discount) as download:
+            window.select_group(self.group)
+            card = window.strategy_basis_cards['etf']
+            self.assertEqual(card.value.text(), '待补')
+            type(window).refresh_discount(window)
+            self.drain_quotes()
+            download.assert_called_once()
+            self.assertEqual(card.value.text(), '-40.0000')
+            self.assertEqual(card.context.text(), f'收盘参考 · {day}')
+        window.discount_history.clear()
+        window.strategy_basis_cache.clear()
+        with patch('basis_trade_ledger.desktop.now', return_value=clock + timedelta(days=1)):
+            window.load_group()
+            self.assertEqual(card.value.text(), '-40.0000')
+            self.assertEqual(card.context.text(), f'最近完整 · {day} 15:00:30')
+        closing = self.ledger.strategy_basis_references(window.strategy_config())['close']
+        today_noon = clock.replace(hour=12) + timedelta(days=1)
+        live = dict(closing, time='2026-12-10T11:29:30+08:00', kind='live', corrected_basis='-20')
+        self.ledger.save_strategy_basis(window.strategy_config(), live)
+        with patch('basis_trade_ledger.desktop.now', return_value=today_noon):
+            window.load_group()
+            self.assertEqual(card.value.text(), '-20.0000')
+            self.assertEqual(card.context.text(), '最近完整 · 2026-12-10 11:29:30')
 
     def test_detail_unsubscribes_on_full_close_and_resumes_with_a_draft(self):
         window = self.window

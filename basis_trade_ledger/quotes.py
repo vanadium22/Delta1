@@ -153,7 +153,7 @@ class MarketQuotes:
             self.client = None
 
     def refresh(self, codes, *, force=False, on_cached=None, saved_closes=None, cache_only=False, allow_wind=True,
-                subscribe=True, subscription_codes=None):
+                subscribe=True, subscription_codes=None, previous_close=False):
         from dashboard.marketdata.quote_quality import quote_quality
         from dashboard.session_clock import market_phase
         from index_strategy.instant_dld.reader import RealtimeReader
@@ -236,13 +236,14 @@ class MarketQuotes:
                     labels.append(f'等 {len(missing)} 个标的')
                 message = ' · '.join(filter(None, (reason, cache_message, subscription_status, '待实时价 ' + '、'.join(labels))))
         refs = self._references(codes)
-        if allow_wind and phase.get('phase') in ('post_close', 'closed_day'):
+        session = phase.get('phase')
+        if allow_wind and (session in ('post_close', 'closed_day') or previous_close and session == 'pre_open'):
             from dashboard.marketdata.overview_sessions import latest_completed_session
             try:
                 day = latest_completed_session(at)
             except ValueError:
                 day = None
-            if day and (phase['phase'] == 'closed_day' or day == at.astimezone(SHANGHAI).date().isoformat()):
+            if day and (session != 'post_close' or day == at.astimezone(SHANGHAI).date().isoformat()):
                 return self._after_close(codes, day, profile, config, refs, saved_closes or {}, force, on_cached)
             if day and not force:
                 return QuoteUpdate({}, refs, [], '等候当日 Wind 收盘数据')

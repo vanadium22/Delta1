@@ -1,5 +1,5 @@
 """Time-matched reference prices for the index hedge and trade journal."""
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from .model import SHANGHAI, borrow_etf_code
@@ -8,6 +8,8 @@ from .model import SHANGHAI, borrow_etf_code
 PAIR_SECONDS = 3
 DISCOUNT_TOLERANCE = Decimal('0.000005')
 WIND_RATIO_STEP = Decimal('0.0001')
+CLOSE_START = time(15)
+CLOSE_END = time(15, 1)
 
 
 def quote_time(value):
@@ -23,6 +25,66 @@ def quote_time(value):
 def distance(first, second):
     first, second = quote_time(first), quote_time(second)
     return abs((first - second).total_seconds()) if first and second else float('inf')
+
+
+def basis_symbols(config):
+    return borrow_etf_code(config['etf']), config['index'], config['futures']
+
+
+def basis_priority(sample):
+    day = sample['time'][:10]
+    daily_marks = sum(sample.get(key) == day for key in ('index_time', 'futures_time'))
+    return day, daily_marks, sample['time']
+
+
+def closing_tick(stamp, day):
+    value = quote_time(stamp)
+    return bool(value and value.date().isoformat() == day and CLOSE_START <= value.time() <= CLOSE_END)
+
+
+def strategy_basis_snapshot(config, index, futures, discount, *, day=None):
+    if not (index and futures and discount):
+        return None
+    expected = basis_symbols(config)
+    if (discount.get('code'), index.get('code'), futures.get('code')) != expected:
+        return None
+    if any(mark.get('date_status') == 'receipt_date_inferred_unverified' for mark in (index, futures)):
+        return None
+    stamp = quote_time(discount.get('time'))
+    if not stamp:
+        return None
+    if day:
+        if not closing_tick(discount['time'], day) or any(
+                mark.get('time') != day and not closing_tick(mark.get('time'), day) for mark in (index, futures)):
+            return None
+    elif any(distance(first.get('time'), second.get('time')) > PAIR_SECONDS
+             for first, second in ((index, futures), (index, discount), (futures, discount))):
+        return None
+    spot, future, ratio = (decimal_value(value) for value in (index.get('price'), futures.get('price'), discount.get('ratio')))
+    if not (spot and spot > 0 and future and future > 0 and ratio is not None):
+        return None
+    actual = spot - future
+    return dict(time=stamp.isoformat(), kind='close' if day else 'live', live=index.get('kind') == futures.get('kind') == 'live',
+                index_basis=str(actual), corrected_basis=str(spot * (1 + ratio) - future), ratio=str(ratio),
+                index_source=index.get('source') or '', index_time=index['time'],
+                futures_source=futures.get('source') or '', futures_time=futures['time'])
+
+
+def closing_strategy_basis(config, closes, reference, discounts, day):
+    _, index_code, future_code = basis_symbols(config)
+
+    def close_for(leg, symbol):
+        stored = closes.get(symbol)
+        if stored and stored.get('time') == day:
+            return stored
+        mark = reference.get(leg)
+        return mark if mark and mark.get('kind') != 'manual' and closing_tick(mark.get('time'), day) else None
+
+    index, future = close_for('index', index_code), close_for('futures', future_code)
+    for discount in reversed(discounts):
+        if snapshot := strategy_basis_snapshot(config, index, future, discount, day=day):
+            return snapshot
+    return None
 
 
 def decimal_value(value):
