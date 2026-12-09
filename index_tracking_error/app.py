@@ -99,7 +99,7 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
     sources = sorted({row["source"] for row in rows})
     index_rows = sum(row["asset"] == "index" for row in rows)
     if smoke and index_rows in (0, len(rows)):
-        raise ValueError("DDB 已连接，但指数和股票行情未同时返回，请核对两类源表")
+        raise ValueError(f"DDB 已连接，指数日线 {index_rows} 条，股票日线 {len(rows) - index_rows} 条。请核对缺项源表。")
     covered = {(row["asset"], row["symbol"], row["day"]) for row in rows}
     expected = len(days) * (len(stocks) + 1)
     return {"count": len(rows), "index_rows": index_rows, "stock_rows": len(rows) - index_rows,

@@ -9,6 +9,12 @@
   "inputs": ["weights", "holdings", "blacklist", "trades"],
   "tracking_windows": [20, 60],
   "ddb_diagnostic_entry": "python -m index_tracking_error ddb-check",
+  "ddb_stock_daily_source": {
+    "from": "2026-11-10",
+    "database": "dfs://ods_pkey_y_wind",
+    "table": "ashareeodprices",
+    "verified_through": "2026-12-08"
+  },
   "daily_entry": "python -m index_tracking_error refresh",
   "wind_trigger": "manual",
   "company_checks": ["DDB opens and closes for index and stock", "Excel imports and holding reconciliation", "T-1 coverage", "full basket and rounding", "manual Wind if needed"]

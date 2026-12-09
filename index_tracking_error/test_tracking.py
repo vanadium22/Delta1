@@ -8,7 +8,7 @@ from unittest import TestCase
 
 from openpyxl import Workbook
 
-from . import analytics
+from . import analytics, market
 from .app import create_app
 
 AUTH = {"X-Tracking-Request": "1"}
@@ -160,3 +160,12 @@ class TrackingMathTest(TestCase):
         self.assertEqual(rows[2]["quality"], "基准")
         self.assertIsNone(rows[2]["active"])
         self.assertEqual(rows[3]["quality"], "正式")
+
+
+class MarketRoutingTest(TestCase):
+    def test_stock_uses_pkey_for_recent_dates_and_keeps_the_legacy_history(self):
+        groups = list(market.grouped_dates("stock", "600519.SH", ["2026-11-09", "2026-11-10", "2026-12-08"]))
+        self.assertEqual([(plan["db"], plan["table"], days) for plan, days in groups], [
+            ("dfs://ods_tsdb_m_wind", "ashareeodprices", ["2026-11-09"]),
+            ("dfs://ods_pkey_y_wind", "ashareeodprices", ["2026-11-10", "2026-12-08"]),
+        ])

@@ -65,13 +65,16 @@ def positive(value):
 
 
 def grouped_dates(asset, sample, days):
-    from dashboard.marketdata.overview_daily import daily_source
+    from dashboard.marketdata.overview_daily import PKEY_DAILY_START, daily_source
 
     result = {}
     if asset == "stock" and not sample.endswith((".SH", ".SZ")):
         raise ValueError("股票行情仅支持深沪证券代码")
     for day in days:
         source = daily_source(sample, asset, day)
+        if asset == "stock" and day >= PKEY_DAILY_START:
+            # The legacy stock copy has gaps after the PKEY routing cutover.
+            source = {**source, "db": "dfs://ods_pkey_y_wind"}
         result.setdefault((source["db"], source["table"]), (source, []))[1].append(day)
     return result.values()
 

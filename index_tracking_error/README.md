@@ -65,9 +65,19 @@ $trackingPython = 'D:\conda\envs\swhy_delta1\python.exe'
 
 代码复用现有公司端点、只读查询和本机保护的连接文件。可通过 `--ddb-profile`、`--ddb-python` 指定已授权配置和 SDK Python。按已有公司流程准备网络。Wind 终端及 Python 可用时，可用 `--wind-python` 显式指定解释器。
 
+项目优先读取仓库同级目录 `dolphindb_data/config/connection.local.json`，找不到时读取仓库内 `dashboard/localsetting/ddb.connection.local.json`。如果看板已经有其他路径的 DDB 配置，用 `--ddb-profile` 指向该本机文件即可。DDB SDK 优先复用同级项目的 `.venv`，也可用 `--ddb-python` 指定已有 SDK 的解释器。前端和 `ddb-check` 沿用当前网络路由。需要公司数据 VPN 时先按现有流程登录。
+
+从仓库根目录打印当前所选路径，输出仅包含路径与文件存在状态。
+
+```powershell
+& 'D:\conda\envs\swhy_delta1\python.exe' -c "from index_tracking_error.market import connection_defaults; p,sdk=connection_defaults(); print(p,p.is_file()); print(sdk)"
+```
+
 ```powershell
 python -m index_tracking_error ddb-check
 python -m index_tracking_error refresh --index 000300.SH
 ```
 
 `ddb-check` 只查询指数和一只公开股票的少量日线，不写行情缓存。`refresh` 供 Windows 任务计划或人工执行，更新 DDB 缓存并输出最新估值日及 20／60 日指标。若需要补历史，使用 `--since YYYY-MM-DD`。该入口不会触发 Wind。
+
+2026-12-09 经默认数据 VPN 只读核验，指数和股票日线均覆盖至 2026-12-08。股票日线自 2026-11-10 使用 PKEY，较早日期继续使用历史源。旧版如果只返回指数行情，更新后重启服务再点「同步 DDB」。
