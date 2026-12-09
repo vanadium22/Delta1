@@ -92,11 +92,19 @@ dialog::backdrop { background: #142d4377; }
 .dropzone small { color: var(--muted); }
 .dropzone input { min-height: 33px; max-width: 100%; padding: 4px; }
 .review-warnings { margin: 0; padding: 7px 10px 7px 28px; background: var(--warn-bg); color: var(--warn); border-radius: 7px; }
+.connection-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.connection-card { min-width: 0; }
+.connection-card fieldset { border: 0; margin: 0 0 8px; padding: 0; min-width: 0; display: grid; gap: 12px; }
+.connection-card label { display: grid; gap: 4px; min-width: 0; font-size: .9rem; color: var(--muted); }
+.connection-card input { width: 100%; color: var(--ink); }
+.connection-card input[readonly] { background: var(--subtle); }
+.connection-card .notice:empty, #connections-status:empty { display: none; }
+.endpoint-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(86px, 25%); gap: 10px; }
 @media (max-width: 620px) {
   .shell { width: calc(100% - 24px); }
   .metrics article { padding: 10px; }
   .metrics small { font-size: .78rem; }
-  .import-grid { grid-template-columns: minmax(0, 1fr); }
+  .import-grid, .connection-grid { grid-template-columns: minmax(0, 1fr); }
   .source-status { display: none; }
   .chart-panel canvas { height: 177px; }
 }

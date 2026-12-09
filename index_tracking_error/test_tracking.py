@@ -1,14 +1,16 @@
 from datetime import date, timedelta
 from io import BytesIO
+import json
 from math import sqrt
 from pathlib import Path
 from statistics import stdev
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from . import analytics, market
+from . import analytics, connection_settings, market
 from .app import create_app
 
 AUTH = {"X-Tracking-Request": "1"}
@@ -169,3 +171,66 @@ class MarketRoutingTest(TestCase):
             ("dfs://ods_tsdb_m_wind", "ashareeodprices", ["2026-11-09"]),
             ("dfs://ods_pkey_y_wind", "ashareeodprices", ["2026-11-10", "2026-12-08"]),
         ])
+
+
+class ConnectionSettingsTest(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name).resolve()
+        self.calls = []
+        self.sealed = {}
+
+    def runner(self, python, mode, arguments):
+        self.calls.append((mode, arguments))
+        return [quote("index", arguments["benchmark"], arguments["days"][-1], 4000)]
+
+    def fake_protect(self, path, value):
+        self.sealed[path.name] = value.copy()
+        metadata = {key: item for key, item in value.items() if key not in ("id", "username", "password")}
+        metadata["protected_credentials"] = {"scheme": connection_settings.PROTECTED_SCHEME, "data": "test-opaque-blob"}
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(metadata), encoding="utf8")
+
+    def test_credentials_are_write_only_and_ddb_sync_uses_the_saved_endpoint(self):
+        app = create_app(self.path / "portfolio.sqlite3", runner=self.runner)
+        client = app.test_client()
+        payload = {"account": "fixture-user", "password": "fixture-password", "host": "db.example.test", "port": 8905}
+        with patch.object(connection_settings, "save_config", side_effect=self.fake_protect):
+            self.assertEqual(client.post("/api/connections/ddb", json=payload, headers=AUTH).status_code, 200)
+            self.assertEqual(client.post("/api/connections/vpn", json=payload, headers=AUTH).status_code, 200)
+        self.assertFalse(self.calls)
+        state = client.get("/api/connections")
+        self.assertEqual(state.json["ddb"]["source"], "saved")
+        self.assertEqual(state.json["ddb"]["host"], "db.example.test")
+        self.assertTrue(state.json["vpn"]["saved"])
+        for secret in (b"fixture-user", b"fixture-password", b"test-opaque-blob"):
+            self.assertNotIn(secret, state.data)
+        self.assertEqual(self.sealed["ddb.connection.local.json"]["password"], "fixture-password")
+        vpn = self.sealed["vpn.connection.local.json"]
+        self.assertEqual(vpn["url"], vpn["endpoint"])
+        self.assertEqual(len(vpn["certificate_sha256"]), 64)
+        self.assertEqual(client.post("/api/quotes/ddb", json={"day": "2026-11-20"}, headers=AUTH).status_code, 200)
+        mode, args = self.calls[-1]
+        self.assertEqual(mode, "ddb")
+        self.assertTrue(args["profile_endpoint"])
+        self.assertEqual(Path(args["profile"]), self.path / "connections/ddb.connection.local.json")
+        self.assertNotIn("password", args)
+
+    def test_explicit_override_and_validation_preserve_the_running_configuration(self):
+        external = self.path / "launch-profile.local.json"
+        external.write_text('{"host":"existing.example.test","port":8904}', encoding="utf8")
+        app = create_app(self.path / "portfolio.sqlite3", ddb_profile=external, runner=self.runner)
+        client = app.test_client()
+        payload = {"account": "fixture-user", "password": "fixture-password", "host": "db.example.test", "port": 8905}
+        with patch.object(connection_settings, "save_config", side_effect=self.fake_protect):
+            invalid_origin = {**AUTH, "Origin": "https://other.example.test"}
+            self.assertEqual(client.post("/api/connections/ddb", json=payload, headers=invalid_origin).status_code, 403)
+            self.assertEqual(client.post("/api/connections/ddb", json={**payload, "password": ""}, headers=AUTH).status_code, 400)
+            self.assertEqual(client.post("/api/connections/ddb", json={**payload, "port": 0}, headers=AUTH).status_code, 400)
+            self.assertFalse(self.sealed)
+            response = client.post("/api/connections/ddb", json=payload, headers=AUTH)
+        self.assertEqual(response.json["ddb"]["source"], "explicit")
+        self.assertTrue(response.json["ddb"]["saved"])
+        client.post("/api/quotes/ddb", json={"day": "2026-11-20"}, headers=AUTH)
+        self.assertEqual(Path(self.calls[-1][1]["profile"]), external)

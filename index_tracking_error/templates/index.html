@@ -41,6 +41,7 @@
       <button type="button" data-panel="overview" aria-current="page">跟踪总览</button>
       <button type="button" data-panel="basket">目标篮子</button>
       <button type="button" data-panel="imports">数据导入</button>
+      <button type="button" data-panel="connections">连接设置</button>
     </nav>
 
     <section id="overview" aria-labelledby="overview-title">
@@ -132,6 +133,46 @@
           <table><thead><tr><th>类型</th><th>业务日期</th><th>文件</th><th>记录数</th><th>保存时间</th></tr></thead><tbody id="import-history"></tbody></table>
         </div>
       </section>
+    </section>
+
+    <section id="connections" aria-labelledby="connection-heading" hidden>
+      <div class="section-header">
+        <div>
+          <h2 id="connection-heading">连接设置</h2>
+          <p class="muted">账号密码由当前 Windows 用户加密保存在本机。</p>
+        </div>
+      </div>
+      <p id="connections-status" class="notice" role="status"></p>
+      <div class="connection-grid">
+        <form id="ddb-connection" class="surface connection-card" method="post" autocomplete="off">
+          <div class="section-header">
+            <h3>DolphinDB</h3><span id="ddb-connection-state" class="muted">正在读取</span>
+          </div>
+          <fieldset id="ddb-connection-fields" disabled>
+            <div class="endpoint-fields">
+              <label>主机地址<input id="ddb-host" type="text" maxlength="253" spellcheck="false" required></label>
+              <label>端口<input id="ddb-port" type="number" min="1" max="65535" step="1" required></label>
+            </div>
+            <label>DDB 账号<input id="ddb-account" type="text" maxlength="256" spellcheck="false" required></label>
+            <label>DDB 密码<input id="ddb-password" type="password" autocomplete="new-password" maxlength="1024" required></label>
+            <div class="card-actions"><button type="submit" class="primary">保存 DDB</button></div>
+          </fieldset>
+          <p id="ddb-connection-feedback" class="notice" role="status"></p>
+        </form>
+        <form id="vpn-connection" class="surface connection-card" method="post" autocomplete="off">
+          <div class="section-header">
+            <h3>公司数据 VPN</h3><span id="vpn-connection-state" class="muted">正在读取</span>
+          </div>
+          <fieldset id="vpn-connection-fields" disabled>
+            <label>VPN 网关<input id="vpn-gateway" type="text" readonly></label>
+            <label>VPN 账号<input id="vpn-account" type="text" maxlength="256" spellcheck="false" required></label>
+            <label>VPN 密码<input id="vpn-password" type="password" autocomplete="new-password" maxlength="1024" required></label>
+            <div class="card-actions"><button type="submit" class="primary">保存 VPN</button></div>
+          </fieldset>
+          <p class="muted">保存后可使用公司现有方式手动连接。</p>
+          <p id="vpn-connection-feedback" class="notice" role="status"></p>
+        </form>
+      </div>
     </section>
   </main>
 

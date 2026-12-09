@@ -80,6 +80,66 @@ function showPanel(panel) {
     else nav.removeAttribute("aria-current");
   }
   if (panel === "overview") drawChart();
+  if (panel === "connections") loadConnections();
+  else for (const kind of ["ddb", "vpn"]) byId(kind + "-connection").reset();
+}
+
+function showConnectionState(kind, info) {
+  if (kind === "ddb") {
+    byId("ddb-host").value = info.host;
+    byId("ddb-port").value = info.port;
+    const state = info.source === "explicit" ? "启动参数指定"
+      : info.source === "saved" ? "本机配置已生效" : info.configured ? "使用既有配置" : "待配置";
+    text("ddb-connection-state", state);
+    text("source-status", (info.configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
+  } else {
+    byId("vpn-gateway").value = info.gateway;
+    text("vpn-connection-state", info.saved ? "本机已加密保存" : "待保存");
+  }
+}
+
+async function loadConnections() {
+  status("connections-status", "");
+  try {
+    const data = await api("/api/connections");
+    for (const kind of ["ddb", "vpn"]) {
+      showConnectionState(kind, data[kind]);
+      byId(kind + "-connection-fields").disabled = false;
+    }
+  } catch (error) {
+    status("connections-status", error.message, true);
+  }
+}
+
+async function saveConnection(event, kind) {
+  event.preventDefault();
+  const fields = byId(kind + "-connection-fields");
+  const password = byId(kind + "-password");
+  const account = byId(kind + "-account");
+  const feedback = kind + "-connection-feedback";
+  const values = { account: account.value, password: password.value };
+  if (kind === "ddb") {
+    values.host = byId("ddb-host").value.trim();
+    values.port = byId("ddb-port").valueAsNumber;
+  }
+  password.value = "";
+  fields.disabled = true;
+  status(feedback, "正在加密保存…");
+  try {
+    const data = await api("/api/connections/" + kind, values);
+    account.value = "";
+    showConnectionState(kind, data[kind]);
+    const message = kind === "vpn" ? "已加密保存。请按公司流程手动连接 VPN。"
+      : data.ddb.source === "explicit" ? "已加密保存。去掉 --ddb-profile 并重启后使用该设置。"
+        : "已加密保存。下次同步 DDB 时生效。";
+    status(feedback, message);
+  } catch (error) {
+    status(feedback, error.message, true);
+  } finally {
+    values.password = "";
+    values.account = "";
+    fields.disabled = false;
+  }
 }
 
 function renderChart() {
@@ -367,6 +427,9 @@ async function sync(source, trigger) {
 
 for (const nav of document.querySelectorAll("[data-panel], [data-open-panel]")) {
   nav.addEventListener("click", () => showPanel(nav.dataset.panel || nav.dataset.openPanel));
+}
+for (const kind of ["ddb", "vpn"]) {
+  byId(kind + "-connection").addEventListener("submit", (event) => saveConnection(event, kind));
 }
 for (const button of document.querySelectorAll("[data-window]")) {
   button.addEventListener("click", () => {

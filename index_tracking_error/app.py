@@ -12,7 +12,7 @@ from zipfile import BadZipFile
 from flask import Flask, abort, jsonify, render_template, request, send_file
 from openpyxl.utils.exceptions import InvalidFileException
 
-from . import analytics, market, store, workbooks
+from . import analytics, connection_settings, market, store, workbooks
 
 
 MODULE = Path(__file__).resolve().parent
@@ -30,7 +30,7 @@ def calendar_days(start, end):
 
 
 def enabled_sources(config):
-    profile = config["DDB_PROFILE"]
+    profile, _, _ = connection_settings.active_ddb(config)
     return {"ddb_configured": profile.is_file(), "today": market.china_now().date().isoformat()}
 
 
@@ -87,7 +87,8 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
         raise ValueError("当前篮子超过 1,500 个证券，请核对导入范围")
     arguments = {"benchmark": index, "stocks": stocks, "days": days}
     if source == "ddb":
-        arguments.update(profile=str(config["DDB_PROFILE"]), profile_endpoint=config["PROFILE_ENDPOINT"])
+        profile, own_endpoint, _ = connection_settings.active_ddb(config)
+        arguments.update(profile=str(profile), profile_endpoint=own_endpoint)
         rows = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", arguments)
     else:
         mode = source.removeprefix("wind-")
@@ -151,6 +152,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
     fallback_profile, fallback_python = market.connection_defaults()
     app.config.update(
         DATABASE=market.local_path(database), DDB_PROFILE=market.local_path(ddb_profile or fallback_profile),
+        DDB_PROFILE_EXPLICIT=ddb_profile is not None,
         DDB_PYTHON=str(market.local_path(ddb_python or fallback_python)),
         WIND_PYTHON=str(market.local_path(wind_python or sys.executable)),
         MARKET_RUNNER=runner, PROFILE_ENDPOINT=profile_endpoint,
@@ -161,8 +163,10 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
     @app.before_request
     def require_local_ui():
-        if request.method == "POST" and request.headers.get("X-Tracking-Request") != "1":
-            abort(403)
+        if request.method == "POST":
+            origin = request.headers.get("Origin")
+            if request.headers.get("X-Tracking-Request") != "1" or origin not in (None, request.host_url.rstrip("/")):
+                abort(403)
 
     @app.after_request
     def response_headers(response):
@@ -170,7 +174,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; "
-            "object-src 'none'; base-uri 'none'"
+            "object-src 'none'; base-uri 'none'; form-action 'self'"
         )
         return response
 
@@ -180,6 +184,8 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
     @app.errorhandler(413)
     def too_large(_error):
+        if request.endpoint == "save_connection":
+            return jsonify(error="连接设置内容过长"), 413
         return jsonify(error="文件超过 12 MB，请删去无关工作表后重试"), 413
 
     @app.get("/")
@@ -195,6 +201,18 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         capital = workbooks.number(request.args.get("notional", "100000000"), "名义本金")
         return jsonify(**report(app.config, index, day, coverage, capital,
                                 request.args.get("rounded") == "1"), **enabled_sources(app.config))
+
+    @app.get("/api/connections")
+    def connections():
+        return jsonify(connection_settings.status(app.config))
+
+    @app.post("/api/connections/<kind>")
+    def save_connection(kind):
+        if kind not in connection_settings.PROFILE_FILENAMES:
+            abort(404)
+        request.max_content_length = 16 * 1024
+        connection_settings.save(app.config, kind, request.get_json(silent=True))
+        return jsonify(connection_settings.status(app.config))
 
     @app.post("/api/coverage")
     def save_coverage():

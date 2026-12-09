@@ -9,6 +9,7 @@
   "inputs": ["weights", "holdings", "blacklist", "trades"],
   "tracking_windows": [20, 60],
   "ddb_diagnostic_entry": "python -m index_tracking_error ddb-check",
+  "connection_settings": {"entry": "连接设置", "storage": "runtime/connections/", "protection": "Windows current-user DPAPI"},
   "ddb_stock_daily_source": {
     "from": "2026-11-10",
     "database": "dfs://ods_pkey_y_wind",

@@ -63,14 +63,23 @@ $trackingPython = 'D:\conda\envs\swhy_delta1\python.exe'
 
 ## DDB 只读联调和日更入口
 
-代码复用现有公司端点、只读查询和本机保护的连接文件。可通过 `--ddb-profile`、`--ddb-python` 指定已授权配置和 SDK Python。按已有公司流程准备网络。Wind 终端及 Python 可用时，可用 `--wind-python` 显式指定解释器。
+在前端进入「连接设置」。DolphinDB 栏预填公司主机和端口，填写账号密码后点「保存 DDB」。下次点击「同步 DDB」或运行 `ddb-check` 即使用保存的本机配置。若启动时明确传入 `--ddb-profile`，启动参数优先。
 
-项目优先读取仓库同级目录 `dolphindb_data/config/connection.local.json`，找不到时读取仓库内 `dashboard/localsetting/ddb.connection.local.json`。如果看板已经有其他路径的 DDB 配置，用 `--ddb-profile` 指向该本机文件即可。DDB SDK 优先复用同级项目的 `.venv`，也可用 `--ddb-python` 指定已有 SDK 的解释器。前端和 `ddb-check` 沿用当前网络路由。需要公司数据 VPN 时先按现有流程登录。
-
-从仓库根目录打印当前所选路径，输出仅包含路径与文件存在状态。
+公司数据 VPN 栏显示默认网关。填账号密码后点「保存 VPN」，之后按公司既有流程手动登录。使用仓库同级的公司公共 VPN 工具时，可以显式选取此页保存的配置和预设信任信息：
 
 ```powershell
-& 'D:\conda\envs\swhy_delta1\python.exe' -c "from index_tracking_error.market import connection_defaults; p,sdk=connection_defaults(); print(p,p.is_file()); print(sdk)"
+$vpnProfile = Join-Path (Get-Location) 'index_tracking_error/runtime/connections/vpn.connection.local.json'
+& $trackingPython '../dolphindb_data/sslvpn.py' --connect --vpn-config $vpnProfile --trust-file $vpnProfile
+```
+
+两份凭据位于本项目 `runtime/connections/`，账号与密码由当前 Windows 用户的 DPAPI 加密。同一 Windows 用户可在本机使用。页面只返回保存状态、网关和主机端口。
+
+首次未保存项目 DDB 配置时，程序读取仓库同级目录的 `dolphindb_data/config/connection.local.json`，其次读取仓库内的 `dashboard/localsetting/ddb.connection.local.json`。DDB SDK 优先复用同级项目的 `.venv`，也可用 `--ddb-python` 指定已有 SDK 的解释器。Wind 终端及 Python 可用时，可用 `--wind-python` 显式指定解释器。
+
+从仓库根目录检查程序当前使用哪个 DDB 路径，输出为路径、文件存在状态和 SDK 路径。
+
+```powershell
+& $trackingPython -c "from index_tracking_error.app import create_app; from index_tracking_error.connection_settings import active_ddb; c=create_app().config; p,_,source=active_ddb(c); print(p,p.is_file(),source); print(c['DDB_PYTHON'])"
 ```
 
 ```powershell
