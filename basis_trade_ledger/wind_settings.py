@@ -46,8 +46,9 @@ def connection_message(report, at):
         recent = distance(sample.get('time'), at.isoformat()) <= 30
         units = {'percent': '百分数', 'ratio': '小数', 'zero': '零值'}
         signs = {1: '正值为溢价', -1: '正值为折价', 0: '正负号待非零样本确认'}
+        unit = '小数（原值按四位核对）' if quote.get('rounded_ratio') else units[quote['unit']]
         lines.insert(0, '实时连接通过' if recent else 'Wind 已连接 · 报价为参考快照')
-        lines.append(f"按 IOPV 核对 {Decimal(quote['ratio']) * 100:+.4f}%  ·  {units[quote['unit']]}  ·  {signs[quote['sign']]}")
+        lines.append(f"按 IOPV 核对 {Decimal(quote['ratio']) * 100:+.4f}%  ·  {unit}  ·  {signs[quote['sign']]}")
     else:
         lines.insert(0, 'Wind 已连接 · 行情缺项或折溢价口径未通过核对')
     return '\n'.join(lines)

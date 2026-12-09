@@ -1,12 +1,13 @@
 """Time-matched reference prices for the index hedge and trade journal."""
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from .model import SHANGHAI, borrow_etf_code
 
 
 PAIR_SECONDS = 3
 DISCOUNT_TOLERANCE = Decimal('0.000005')
+WIND_RATIO_STEP = Decimal('0.0001')
 
 
 def quote_time(value):
@@ -42,11 +43,17 @@ def wind_discount(sample):
     measured = (price - nav) / nav
     matches = [(unit, sign) for unit, scaled in (('ratio', raw), ('percent', raw / 100)) for sign in (1, -1)
                if abs(sign * scaled - measured) <= DISCOUNT_TOLERANCE]
+    rounded_ratio = False
+    if not matches and raw and abs(abs(raw) - abs(measured)) <= WIND_RATIO_STEP / 2:
+        rounded = measured.quantize(WIND_RATIO_STEP, rounding=ROUND_HALF_UP)
+        if abs(raw) == abs(rounded):
+            matches.append(('ratio', 1 if raw == rounded else -1))
+            rounded_ratio = True
     if len(matches) != 1 and not (matches and raw == measured == 0):
         return None
     unit, sign = matches[0] if len(matches) == 1 else ('zero', 0)
     return dict(code=str(sample.get('code') or ''), time=sample['time'], price=str(price), iopv=str(nav), raw=str(raw),
-                unit=unit, sign=sign, ratio=str(measured), source='Wind WSQ · IOPV 核对')
+                unit=unit, sign=sign, ratio=str(measured), rounded_ratio=rounded_ratio, source='Wind WSQ · IOPV 核对')
 
 
 def clean_snapshot(snapshot, at, *, etf_code=None):

@@ -144,6 +144,21 @@ class LedgerMathTest(unittest.TestCase):
         sdk.wsq.return_value.Codes = ['510500.SH']
         self.assertIsNone(discount_quote(sdk, CONFIG['etf']))
 
+    def test_wind_four_decimal_ratio_matches_without_rounding_the_basis_input(self):
+        from .wind_settings import connection_message
+
+        sample = dict(code='510500.SH', time=FILL_AT, price='100.0536', iopv='100', raw='0.0005', nav_field='rt_iopv')
+        quote = wind_discount(sample)
+        self.assertEqual((quote['unit'], quote['sign'], Decimal(quote['ratio'])), ('ratio', 1, Decimal('0.000536')))
+        self.assertTrue(quote['rounded_ratio'])
+        report = dict(attempts=[sample], quote=quote)
+        at = datetime.fromisoformat(FILL_AT).replace(tzinfo=SHANGHAI)
+        self.assertIn('+0.0536%  ·  小数（原值按四位核对）  ·  正值为溢价', connection_message(report, at))
+        discount = wind_discount(dict(sample, price='99.9464', raw='-0.0005'))
+        self.assertEqual((discount['sign'], Decimal(discount['ratio'])), (1, Decimal('-0.000536')))
+        self.assertIsNone(wind_discount(dict(sample, raw='0.0006')))
+        self.assertIsNone(wind_discount(dict(sample, raw='0.00055')))
+
 
 class HedgeSizeTest(unittest.TestCase):
     def test_next_trade_offsets_only_existing_group_net_at_current_index_value(self):
