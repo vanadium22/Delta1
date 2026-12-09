@@ -6,8 +6,9 @@ from time import monotonic
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon
-from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QGridLayout, QHBoxLayout,
-    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QScrollArea, QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QScrollArea, QSizePolicy, QStackedWidget, QTabWidget,
+    QVBoxLayout, QWidget)
 
 from script_making.desktop_theme import STYLE
 
@@ -31,6 +32,11 @@ QLabel#title { font-size: 34px; font-weight: 800; }
 QLabel#dialogTitle { font-size: 25px; }
 QFrame#pnlCard, QFrame#hedgeLeg { background: #ffffff; border: 1px solid #d9e4ef; border-radius: 12px; }
 QFrame#positionCard { background: #f0f7ff; border: 1px solid #d4e4f7; border-radius: 12px; }
+QFrame#indexBasisCard { background: #e0edff; border: 1px solid #adc9f6; border-left: 4px solid #4274be; border-radius: 12px; }
+QFrame#etfBasisCard { background: #def2ed; border: 1px solid #a6d6ca; border-left: 4px solid #248575; border-radius: 12px; }
+QFrame#indexBasisCard QLabel#pnlCaption, QFrame#indexBasisCard QLabel#metricValue { color: #163c72; }
+QFrame#etfBasisCard QLabel#pnlCaption, QFrame#etfBasisCard QLabel#metricValue { color: #14574f; }
+QFrame#indexBasisCard QLabel#metricValue, QFrame#etfBasisCard QLabel#metricValue { font-size: 39px; }
 QFrame#pnlHero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #14335a, stop:1 #215873);
                  border: 1px solid #244d71; border-radius: 12px; }
 QFrame#pnlHero QLabel#pnlCaption, QFrame#pnlHero QLabel#pnlContext { color: #e0edf8; }
@@ -245,6 +251,18 @@ class LedgerWindow(QMainWindow):
         header.addWidget(button('手填估值', self.manual_marks))
         detail.addLayout(header)
 
+        strategy_basis = QHBoxLayout()
+        self.strategy_basis_cards = {}
+        for key, caption, variant in (('index', '当前指数基差 · 点', 'indexBasisCard'),
+                                      ('etf', 'ETF 折溢价修正基差 · 点', 'etfBasisCard')):
+            panel = MetricCard(caption, variant=variant)
+            panel.layout().setContentsMargins(14, 6, 14, 8)
+            panel.layout().setSpacing(2)
+            panel.context.hide()
+            self.strategy_basis_cards[key] = panel
+            strategy_basis.addWidget(panel, 1)
+        detail.addLayout(strategy_basis)
+
         metrics = QHBoxLayout()
         self.metrics = {}
         self.metric_cards = {}
@@ -269,6 +287,7 @@ class LedgerWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         trades = QWidget()
+        trades.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(trades)
         self.editor = TradeEditor()
         self.editor.save_requested.connect(self.save_trade)
@@ -288,8 +307,14 @@ class LedgerWindow(QMainWindow):
         self.trade_table.itemSelectionChanged.connect(self.update_trade_actions)
         self.trade_table.cellClicked.connect(self.open_basis_cell)
         self.trade_table.cellDoubleClicked.connect(self.open_trade_cell)
+        self.trade_table.setMinimumHeight(118)
         layout.addWidget(self.trade_table, 1)
-        self.tabs.addTab(trades, '成交流水')
+        trade_scroll = QScrollArea()
+        trade_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        trade_scroll.setWidgetResizable(True)
+        trade_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        trade_scroll.setWidget(trades)
+        self.tabs.addTab(trade_scroll, '成交流水')
         self.tabs.addTab(self.valuation_page(), '持仓与估值')
         self.hedge = HedgePage()
         self.hedge_scroll = QScrollArea()
@@ -318,8 +343,6 @@ class LedgerWindow(QMainWindow):
         layout.addWidget(label('基差（点）', 'sectionTitle'))
         self.basis_cells = self.metric_grid(layout, (('买基差', '买入成交'), ('卖基差', '卖出成交'),
             ('all', '全部成交'), ('net', '净成交'), ('cost_basis', '持仓成本'), ('market_basis', '持仓市值')))
-        self.strategy_basis_cells = self.metric_grid(layout, (('index', '指数实际基差（点）'),
-                                                             ('etf', 'ETF 折溢价修正基差（点）')))
         title = QHBoxLayout()
         title.addWidget(label('参考底仓与计划', 'sectionTitle'))
         title.addStretch()
@@ -1111,10 +1134,8 @@ class LedgerWindow(QMainWindow):
         current_index, current_future = self.quotes.get('index'), self.quotes.get('futures')
         actual = (Decimal(str(current_index['price'])) - Decimal(str(current_future['price']))
                   if compatible_marks(current_index, current_future) else None)
-        actual_cell = self.strategy_basis_cells['index']
-        actual_cell.setText(fmt(actual, 4, '待补'))
-        actual_cell.setToolTip('指数 − 期货' if actual is None else
-                               f"指数 {current_index.get('time')} · 期货 {current_future.get('time')}")
+        actual_detail = ('等待匹配的指数和期货报价' if actual is None else
+                         f"指数 {current_index.get('time') or '时间缺失'} · 期货 {current_future.get('time') or '时间缺失'}")
 
         at = now().isoformat()
         config = self.strategy_config()
@@ -1131,9 +1152,11 @@ class LedgerWindow(QMainWindow):
                 corrected = Decimal(str(index['price'])) * (1 + Decimal(match['ratio'])) - Decimal(str(future['price']))
                 detail = f"同点指数基差 {fmt(Decimal(str(index['price'])) - Decimal(str(future['price'])), 4)} 点 · 折溢价 {fmt(100 * Decimal(match['ratio']), 4)}% · {match['time']}"
                 break
-        corrected_cell = self.strategy_basis_cells['etf']
-        corrected_cell.setText(fmt(corrected, 4, '待补'))
-        corrected_cell.setToolTip(detail)
+        for key, value, tooltip in (('index', actual, actual_detail), ('etf', corrected, detail)):
+            panel = self.strategy_basis_cards[key]
+            panel.set_metric(value, '', digits=4, missing='待补')
+            panel.setToolTip(tooltip)
+            panel.value.setToolTip(tooltip)
 
     def render_current_quotes(self):
         if self.group_id and not self.closing:

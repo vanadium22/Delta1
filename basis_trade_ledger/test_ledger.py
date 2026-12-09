@@ -863,8 +863,12 @@ class DesktopQuoteScopeTest(unittest.TestCase):
         window.populate_groups()
         with patch('basis_trade_ledger.desktop.now', return_value=timestamp), patch.object(window, 'refresh_quotes'):
             window.select_group(group)
-            self.assertEqual(window.strategy_basis_cells['index'].text(), '-10.0000')
-            self.assertEqual(window.strategy_basis_cells['etf'].text(), '-40.0000')
+            cards = window.strategy_basis_cards
+            self.assertIs(cards['index'].parentWidget(), window.panes.currentWidget())
+            self.assertIs(cards['etf'].parentWidget(), window.panes.currentWidget())
+            self.assertEqual(cards['index'].value.text(), '-10.0000')
+            self.assertEqual(cards['etf'].value.text(), '-40.0000')
+            self.assertIn('折溢价 -0.5000%', cards['etf'].value.toolTip())
             for field, value in dict(time=FILL_AT, shares='240100', etf_price='5', lots='1', futures_price='6010').items():
                 window.editor.fields[field].setText(value)
             window.editor.post.click()
@@ -875,6 +879,10 @@ class DesktopQuoteScopeTest(unittest.TestCase):
             window.hedge.render()
             self.assertEqual(window.hedge.etf.value.text(), '239,900')
             self.assertEqual(window.hedge.residual.value.text(), '0.00')
+            window.discount_history.clear()
+            window.render_strategy_basis()
+            self.assertEqual(cards['index'].value.text(), '-10.0000')
+            self.assertEqual(cards['etf'].value.text(), '待补')
 
     def test_detail_unsubscribes_on_full_close_and_resumes_with_a_draft(self):
         window = self.window
