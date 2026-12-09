@@ -4,18 +4,13 @@ from decimal import Decimal
 
 from dashboard.native.instruments import UNDERLYINGS
 
-from .model import DIRECTIONS, LEGS, ZERO, borrow_etf_code, calculate, group_is_active, now, revalue
+from .model import DIRECTIONS, LEGS, ZERO, borrow_etf_code, calculate, group_index as index_section, group_is_active, now, revalue
 from .quotes import effective_marks
 from .wind_close import WIND_CLOSE, WIND_LOCAL_CLOSE
 
 
 ALL_GROUPS = '*'
 INDEX_NAMES = {value[0]: value[1] for value in UNDERLYINGS.values()}
-
-
-def index_section(config):
-    reference = UNDERLYINGS.get(config['futures'][:2], ('',))
-    return config.get('index') or reference[0]
 
 
 def section_title(section):

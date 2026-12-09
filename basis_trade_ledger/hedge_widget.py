@@ -31,10 +31,7 @@ class HedgePage(QWidget):
             self.method.addItem(caption, key)
         self.direction = QComboBox()
         self.direction.addItems(['买基差', '卖基差'])
-        self.basis = QComboBox()
-        self.basis.addItem('期货估值价', 'futures')
-        self.basis.addItem('跟踪指数（原表口径）', 'index')
-        for combo, minimum in ((self.method, 7), (self.direction, 4), (self.basis, 8)):
+        for combo, minimum in ((self.method, 7), (self.direction, 4)):
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(minimum)
         self.qty_label = label('输入期货手数', 'fieldCaption')
@@ -42,7 +39,7 @@ class HedgePage(QWidget):
         self.step = text_input(name='hedgeEtfStep')
         self.step.setText('100')
         self.input_fields = ((label('换算方式', 'fieldCaption'), self.method),
-                (label('方向', 'fieldCaption'), self.direction), (label('折算基准', 'fieldCaption'), self.basis),
+                (label('方向', 'fieldCaption'), self.direction),
                 (self.qty_label, self.qty), (label('ETF 份额步长', 'fieldCaption'), self.step))
         self.input_columns = 0
         self.arrange_inputs(3)
@@ -78,13 +75,12 @@ class HedgePage(QWidget):
         layout.addStretch()
         self.method.currentIndexChanged.connect(self.change_method)
         self.direction.currentTextChanged.connect(self.render)
-        self.basis.currentIndexChanged.connect(self.render)
         self.qty.textEdited.connect(self.edit_quantity)
         self.step.textEdited.connect(self.render)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.arrange_inputs(5 if event.size().width() >= 820 else 3)
+        self.arrange_inputs(4 if event.size().width() >= 650 else 2)
 
     def arrange_inputs(self, columns):
         if columns == self.input_columns:
@@ -95,7 +91,7 @@ class HedgePage(QWidget):
             self.input_grid.addWidget(caption, 2 * row, col)
             self.input_grid.addWidget(field, 2 * row + 1, col)
         for col in range(len(self.input_fields)):
-            self.input_grid.setColumnStretch(col, (4, 2, 4, 2, 2)[col] if col < columns else 0)
+            self.input_grid.setColumnStretch(col, (4, 2, 2, 2)[col] if col < columns else 0)
 
     def set_context(self, group_id, config, positions, quotes, capacity=None):
         self.config, self.positions, self.quotes = config, positions, quotes
@@ -107,7 +103,6 @@ class HedgePage(QWidget):
             self.planned = {'futures': str(int(plan)) if plan else '1', 'etf': str(int(base)) if base else ''}
             self.method.setCurrentIndex(0)
             self.direction.setCurrentIndex(self.default_direction)
-            self.basis.setCurrentIndex(0)
             self.step.setText('100')
             self.change_method()
         else:
@@ -146,13 +141,11 @@ class HedgePage(QWidget):
     def render(self):
         if not self.config:
             return
-        basis_leg = self.basis.currentData()
-        etf_mark, basis_mark = self.quotes.get('etf'), self.quotes.get(basis_leg)
+        etf_mark, basis_mark = self.quotes.get('etf'), self.quotes.get('index')
         self.show_price('etf', 'ETF', self.config['etf'], etf_mark, 4)
-        self.show_price('basis', '期货' if basis_leg == 'futures' else '跟踪指数',
-                        self.config[basis_leg], basis_mark, 2)
-        if not self.config[basis_leg]:
-            self.clear_result('当前组缺少跟踪指数代码，可选期货估值价折算。')
+        self.show_price('basis', '跟踪指数', self.config['index'], basis_mark, 2)
+        if not self.config['index']:
+            self.clear_result('请在交易组配置中填写跟踪指数代码。')
             return
         if not (etf_mark and basis_mark):
             self.clear_result('等待两侧报价。可点「刷新报价」或进入「手填估值」。')
@@ -162,10 +155,12 @@ class HedgePage(QWidget):
             return
         current_etf = self.positions['etf'].quantity if self.positions is not None else ZERO
         current_futures = self.positions['futures'].quantity if self.positions is not None else ZERO
+        method = self.method.currentData()
+        offset = method == 'futures' and self.positions is not None
         try:
-            result = hedge_size(self.method.currentData(), etf_price=etf_mark['price'], basis_price=basis_mark['price'],
+            result = hedge_size(method, etf_price=etf_mark['price'], basis_price=basis_mark['price'],
                 multiplier=self.config['multiplier'], quantity=self.qty.text(), direction=self.direction.currentText(),
-                etf_step=self.step.text(), current_etf=current_etf, current_futures=current_futures)
+                etf_step=self.step.text(), current_etf=current_etf, current_futures=current_futures, offset_existing=offset)
         except (ValueError, ArithmeticError) as exc:
             self.clear_result(str(exc))
             return
@@ -175,10 +170,14 @@ class HedgePage(QWidget):
         exposure = '净多' if result.residual > 0 else '净空' if result.residual < 0 else '多空对等'
         self.residual.set_metric(result.residual, exposure)
         live = etf_mark.get('kind') == basis_mark.get('kind') == 'live'
-        method = self.method.currentData()
-        scope = '调整后的组内净敞口' if method.startswith('adjust_') else '本笔增量净敞口'
+        scope = '预计成交后组内净敞口' if offset or method.startswith('adjust_') else '本笔增量净敞口'
         quality = '同步实时折算' if live else '参考价折算'
-        self.status.setText(f'{quality}　·　{scope}　·　按最接近的份额步长或整手取整')
+        sizing = ''
+        if offset:
+            sizing = f'　·　标准配比 {fmt(result.standard_etf)} 份　·　当前敞口 {fmt(result.existing_residual)} 元'
+            if result.etf * result.standard_etf < 0:
+                sizing += '　·　抵消敞口后 ETF 方向反转，请核对数量'
+        self.status.setText(f'{quality}　·　{scope}{sizing}　·　按最接近的份额步长或整手取整')
 
     def show_borrow_projection(self, order, current_etf):
         if self.capacity is None:

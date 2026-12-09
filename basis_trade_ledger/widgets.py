@@ -137,19 +137,26 @@ class Table(QTableWidget):
             self.setUpdatesEnabled(True)
 
 
-TRADE_BASIS_COLUMN = 3
+TRADE_BASIS_COLUMN = 7
 
 
 class TradeTable(Table):
     def __init__(self):
-        super().__init__(('成交时间', '方向', '状态', '等价基差', 'ETF 份额', 'ETF 均价', 'ETF 金额', '期货手数',
+        super().__init__(('成交时间', '方向', '状态', '指数基差', 'ETF 修正基差', '新增敞口', '成交后敞口',
+                          '等价基差', 'ETF 份额', 'ETF 均价', 'ETF 金额', '期货手数',
                           '期货价', '费用', '本笔已实现', '来源', '备注'),
-                         (179, 100, 92, 99, 99, 103, 115, 91, 93, 82, 110, 110, 135), number_columns=range(3, 11))
+                         (145, 79, 76, 80, 101, 85, 91, 99, 99, 103, 115, 91, 93, 82, 110, 110, 135),
+                         number_columns=range(3, 15))
+        for col, hint in enumerate(('开仓时的指数点位减期货成交价，单位为点',
+                                    '开仓时的 ETF 成交价按参考净值折点，单位为点',
+                                    '本笔两腿成交的有符号指数名义敞口，单位为元',
+                                    '以本笔成交时的行情估算组内累计敞口，单位为元'), 3):
+            self.horizontalHeaderItem(col).setToolTip(hint)
 
     def fill(self, rows):
         super().fill(rows)
         for i, row in enumerate(rows):
-            for col in range(TRADE_BASIS_COLUMN, 11):
+            for col in self.number_columns:
                 self.item(i, col).setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             basis = self.item(i, TRADE_BASIS_COLUMN)
             if row[TRADE_BASIS_COLUMN] != '—':
@@ -175,6 +182,15 @@ def trade_display(row):
     return (timestamp, row['direction'], status, fmt(row.get('basis'), 4), fmt(row.get('shares'), 0), fmt(row.get('etf_price'), 6),
             fmt(row.get('amount')), fmt(row.get('lots'), 0), fmt(row.get('futures_price'), 4), fmt(row.get('fee')),
             fmt(row.get('realized')), origin, row.get('note'))
+
+
+def trade_journal_display(row):
+    cells = trade_display(row)
+    basis_missing = '待补' if row.get('opens_pair') else '—'
+    exposure_missing = '待补' if row['status'] == 'posted' else '—'
+    return (*cells[:3], fmt(row.get('index_basis'), 4, basis_missing), fmt(row.get('corrected_basis'), 4, basis_missing),
+            fmt(row.get('added_exposure'), missing=exposure_missing), fmt(row.get('group_exposure'), missing=exposure_missing),
+            *cells[3:])
 
 
 class FormDialog(QDialog):
@@ -432,7 +448,7 @@ class ImportDialog(QDialog):
                                f"期货净仓 {fmt(result['futures'].quantity, 0)} 手　"
                                f"已实现 {fmt(result['realized'])} 元", 'sectionTitle'))
         table = trade_table()
-        table.fill([trade_display(row) for row in result['rows']])
+        table.fill([trade_journal_display(row) for row in result['rows']])
         layout.addWidget(table)
         self.tabs.addTab(rows, f'流水（{len(group.trades)}）')
         if group.marks is not None and not group.audit['warnings']:

@@ -2,6 +2,7 @@
 from collections import defaultdict
 from datetime import datetime, time
 from decimal import Decimal
+import json
 from math import isfinite
 import os
 from pathlib import Path
@@ -9,7 +10,8 @@ from tempfile import NamedTemporaryFile
 from unicodedata import east_asian_width
 
 from .excel import Preview
-from .model import LEGS, NUMBERS, code, group_config, number, trade_data
+from .model import LEGS, NUMBERS, code, group_config, group_index, number, trade_data
+from .trade_reference import clean_snapshot
 
 
 ABOUT = '台账说明'
@@ -26,7 +28,9 @@ TRADE = (('group', '组编号'), ('order', '组内顺序'), ('time', '成交时�
 MARK = (('group', '组编号'), ('code', '标的代码'), ('price', '估值价'), ('kind', '价格类型'),
         ('source', '价格来源'), ('time', '价格时间'), ('imported', '快照读取时间'))
 HISTORY = (*TRADE, ('reason', '更正原因'))
-SHEETS = {'交易组': GROUP, '成交流水': TRADE, '估值快照': MARK, '更正记录': HISTORY}
+SNAPSHOTS = '成交行情'
+SNAPSHOT = (('group', '组编号'), ('order', '组内顺序'), ('version', '版本'), ('snapshot', '成交行情快照'))
+SHEETS = {'交易组': GROUP, '成交流水': TRADE, '估值快照': MARK, '更正记录': HISTORY, SNAPSHOTS: SNAPSHOT}
 STATES = {'已入账': 'posted', '草稿': 'draft'}
 MODES = {'均价': 'etf_price', '金额': 'amount'}
 KINDS = {'手填': 'manual', '本地收盘': 'local', '导入快照': 'excel'}
@@ -126,7 +130,7 @@ def parse_exchange(workbook, name, digest, imported):
                     symbol = code(values['code'])
                     kind = KINDS.get(_text(values['kind']) or '导入快照')
                     price = number(values['price'], '估值价')
-                    if not kind or not symbol or symbol not in {cfg[leg] for leg in LEGS} or price is None:
+                    if not kind or not symbol or symbol not in {cfg['etf'], cfg['futures'], group_index(cfg)} or price is None:
                         raise ValueError('价格类型、代码或估值价无效')
                     if (symbol, kind) in marks[key]:
                         raise ValueError('同组的标的代码和价格类型重复')
@@ -148,6 +152,19 @@ def parse_exchange(workbook, name, digest, imported):
                             or not reason or not trade['updated'] or trade['status'] != 'posted'):
                         raise ValueError('更正记录须引用现有交易的较早已入账版本，并提供保存时间和更正原因')
                     history[key][order][version] = dict(trade, reason=reason)
+        for source, values in _rows(workbook, SNAPSHOTS, required=False):
+            key = _text(values['group'])
+            order = _sequence(values['order'], '组内顺序')
+            version = _sequence(values['version'], '版本')
+            current = entries[key].get(order)
+            target = current if current and current['version'] == version else history[key][order].get(version)
+            if not target or target['status'] != 'posted' or 'trade_snapshot' in target:
+                raise ValueError('成交行情须唯一对应已入账的流水版本')
+            raw = json.loads(_text(values['snapshot']))
+            snapshot = clean_snapshot(raw, target['time'], etf_code=groups[key][0]['etf'])
+            if not snapshot or set(raw) != set(snapshot):
+                raise ValueError('成交行情无效或与成交时间不匹配')
+            target['trade_snapshot'] = snapshot
     except (TypeError, ValueError) as exc:
         raise ValueError(f'{source} · {exc}') from exc
 
@@ -158,9 +175,10 @@ def parse_exchange(workbook, name, digest, imported):
         revisions = {position: [r for _, r in sorted(history[key][order].items())]
                      for position, order in enumerate(ordered, 1) if history[key].get(order)}
         quotes = {}
+        symbols = dict(cfg, index=group_index(cfg))
         for leg in LEGS:
-            quote = next((marks[key][(cfg[leg], kind)] for kind in ('manual', 'local', 'excel')
-                          if (cfg[leg], kind) in marks[key]), None)
+            quote = next((marks[key][(symbols[leg], kind)] for kind in ('manual', 'local', 'excel')
+                          if (symbols[leg], kind) in marks[key]), None)
             if quote:
                 quotes[leg] = quote
         warnings = [f"待核配对 · {trade['origin']}" for trade in trades if trade.get('source_status') == '待核配对']
@@ -178,16 +196,25 @@ def _rows_for_export(groups):
         for order, trade in enumerate(group['trades'], 1):
             order_map[trade['id']] = order
             result['成交流水'].append(_encode_trade(trade, key, order))
+            if trade.get('trade_snapshot'):
+                result[SNAPSHOTS].append(_encode_snapshot(trade, key, order))
         for mark in group['marks']:
             result['估值快照'].append(dict(mark, group=key, kind=MARK_NAMES[mark['kind']]))
         for revision in group['revisions']:
             result['更正记录'].append(_encode_trade(revision, key, order_map[revision['id']]))
+            if revision.get('trade_snapshot'):
+                result[SNAPSHOTS].append(_encode_snapshot(revision, key, order_map[revision['id']]))
     return result
 
 
 def _encode_trade(trade, group, order):
     return dict(trade, group=group, order=order, etf_input='金额' if trade.get('etf_input') == 'amount' else '均价',
                 status='草稿' if trade['status'] == 'draft' else '已入账')
+
+
+def _encode_snapshot(trade, group, order):
+    return dict(group=group, order=order, version=trade['version'],
+                snapshot=json.dumps(trade['trade_snapshot'], ensure_ascii=False, default=str))
 
 
 def _write_cell(cell, key, value):
@@ -230,6 +257,8 @@ def export_exchange(path, groups):
     about.row_dimensions[1].height = 26
     records = _rows_for_export(groups)
     for sheet, layout in SHEETS.items():
+        if sheet == SNAPSHOTS and not records[sheet]:
+            continue
         tab = workbook.create_sheet(sheet)
         tab.append([caption for _, caption in layout])
         for index, (key, caption) in enumerate(layout, 1):

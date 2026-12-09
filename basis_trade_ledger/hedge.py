@@ -21,6 +21,8 @@ class HedgeSize:
     etf_notional: Decimal
     futures_notional: Decimal
     residual: Decimal
+    standard_etf: Decimal | None
+    existing_residual: Decimal
 
 
 def projected_borrow(order, current_etf, used, limit):
@@ -38,14 +40,15 @@ def _nearest(quantity, unit):
 
 
 def hedge_size(method, *, etf_price, basis_price, multiplier, quantity=None, direction='买基差',
-               etf_step=100, current_etf=ZERO, current_futures=ZERO):
+               etf_step=100, current_etf=ZERO, current_futures=ZERO, offset_existing=False):
     cash_unit = number(etf_price, 'ETF 价格')
-    basis = number(basis_price, '折算基准价格')
+    basis = number(basis_price, '跟踪指数点位')
     factor = number(multiplier, '合约乘数', integer=True)
     if not (cash_unit and basis and factor):
-        raise ValueError('待补齐 ETF 价格、折算基准价格和合约乘数')
+        raise ValueError('待补齐 ETF 价格、跟踪指数点位和合约乘数')
     futures_unit = basis * factor
     existing_etf = existing_futures = ZERO
+    standard_etf = None
     if method in ('futures', 'etf'):
         if direction not in ('买基差', '卖基差'):
             raise ValueError('请选择买基差或卖基差')
@@ -54,7 +57,10 @@ def hedge_size(method, *, etf_price, basis_price, multiplier, quantity=None, dir
             raise ValueError('填写计划手数或份额后即可换算')
         etf_side, futures_side = DIRECTIONS[direction]
         if method == 'futures':
-            raw_etf, raw_futures = anchor * etf_side * futures_unit / cash_unit, anchor * futures_side
+            standard_etf, raw_futures = anchor * etf_side * futures_unit / cash_unit, anchor * futures_side
+            if offset_existing:
+                existing_etf, existing_futures = Decimal(current_etf), Decimal(current_futures)
+            raw_etf = standard_etf - (existing_etf * cash_unit + existing_futures * futures_unit) / cash_unit
         else:
             raw_etf, raw_futures = anchor * etf_side, anchor * futures_side * cash_unit / futures_unit
     elif method in ('adjust_etf', 'adjust_futures'):
@@ -76,5 +82,7 @@ def hedge_size(method, *, etf_price, basis_price, multiplier, quantity=None, dir
         etf = _nearest(raw_etf, step)
     if method in ('etf', 'adjust_futures'):
         futures = _nearest(raw_futures, Decimal(1))
-    residual = (existing_etf + etf) * cash_unit + (existing_futures + futures) * futures_unit
-    return HedgeSize(etf, futures, raw_etf, raw_futures, abs(etf) * cash_unit, abs(futures) * futures_unit, residual)
+    existing_residual = existing_etf * cash_unit + existing_futures * futures_unit
+    residual = existing_residual + etf * cash_unit + futures * futures_unit
+    return HedgeSize(etf, futures, raw_etf, raw_futures, abs(etf) * cash_unit, abs(futures) * futures_unit,
+                     residual, standard_etf, existing_residual)

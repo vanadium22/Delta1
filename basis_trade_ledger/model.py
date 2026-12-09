@@ -52,6 +52,12 @@ def borrow_etf_code(value):
     return symbol
 
 
+def group_index(config):
+    from dashboard.native.instruments import UNDERLYINGS
+
+    return config.get('index') or UNDERLYINGS.get(config['futures'][:2], ('',))[0]
+
+
 def date_time(value):
     value = str(value or '').strip()
     if not value:
@@ -151,6 +157,8 @@ class Position:
 
 
 def calculate(config, trades, quotes):
+    from .trade_reference import trade_values
+
     etf, futures = Position(), Position()
     multiplier = Decimal(config['multiplier'])
     fees = ZERO
@@ -178,10 +186,17 @@ def calculate(config, trades, quotes):
             for key in ('etf_price', 'shares', 'amount', 'lots', 'futures_price', 'fee'))
         fees += fee
         row['realized'] = -fee
+        etf_change, futures_change = shares * etf_sign, lots * futures_sign
+        opens_pair = (etf_sign and futures_sign and shares > max(ZERO, -etf_sign * etf.quantity)
+                      and lots > max(ZERO, -futures_sign * futures.quantity))
         if etf_sign:
-            row['realized'] += etf.apply(shares * etf_sign, price, 1)
+            row['realized'] += etf.apply(etf_change, price, 1)
         if futures_sign:
-            row['realized'] += futures.apply(lots * futures_sign, futures_price, multiplier)
+            row['realized'] += futures.apply(futures_change, futures_price, multiplier)
+        row['opens_pair'] = bool(opens_pair)
+        row.update(trade_values(trade.get('trade_snapshot') or {}, price if opens_pair else None,
+                                futures_price if opens_pair else None, etf_change, futures_change,
+                                etf.quantity, futures.quantity, multiplier))
         if etf_sign and futures_sign:
             row['basis_detail'] = add_basis(trade['direction'], amount, lots, futures_price)
             row['basis'] = row['basis_detail']['value']

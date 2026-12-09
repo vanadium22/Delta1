@@ -1,6 +1,6 @@
 {
   "module": "basis_trade_ledger",
-  "release_date": "2026-12-08",
+  "release_date": "2026-12-09",
   "release_stage": "local-validation",
   "excel_exchange_version": 1,
   "realtime_poll_seconds": 3,
@@ -19,8 +19,10 @@
   "wind_close_after": "15:10 Asia/Shanghai",
   "company_entry": "start.cmd",
   "desktop_shortcut_entry": "create_desktop_shortcut.cmd",
-  "hedge_bases": ["futures", "index"],
+  "hedge_bases": ["index"],
+  "hedge_offsets_group_exposure": true,
+  "trade_time_basis_and_exposure": true,
   "handoff": "PROJECT_HANDOFF.md",
   "data": {"path_relative_to_shared_root": "basis_trade_ledger/ledger.sqlite", "schema_version": 2},
-  "company_checks": ["连续交易时段网厅直连和实际合约覆盖", "Dashboard 与台账同时打开时，补采看板原先未订阅的 ETF", "公司 WindPy 终端盘后收盘价"]
+  "company_checks": ["连续交易时段网厅直连和实际合约覆盖", "Dashboard 与台账同时打开时，补采看板原先未订阅的 ETF", "公司 WindPy 终端盘后收盘价", "公司 WindPy 盘中折溢价、ETF 现价和 IOPV 同批取值"]
 }

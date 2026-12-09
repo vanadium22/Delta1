@@ -1,5 +1,8 @@
+from collections import deque
+from decimal import Decimal
 from pathlib import Path
 import sqlite3
+from time import monotonic
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon
@@ -12,11 +15,13 @@ from .hedge_widget import HedgePage
 from .model import LEGS, borrow_etf_code, calculate, date_time, group_is_active, now, number, revalue
 from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, filtered, index_section, portfolio_values, section_title
 from .portfolio_widget import DailyTradesPage, PortfolioFilters, PortfolioPage
-from .quotes import POLL_MS, MarketQuotes, compatible_marks, effective_marks, newer_closes
+from .quotes import POLL_MS, MarketQuotes, compatible_marks, dashboard_profile, effective_marks, newer_closes
 from .store import GROUP_EDIT_FIELDS, TRADED_FIELDS
+from .trade_reference import PAIR_SECONDS, capture_snapshot, distance
 from .widgets import (GROUP_FIELDS, PLAN_FIELDS, TRADE_BASIS_COLUMN, BasisDialog, FormDialog, ImportDialog, MetricCard,
-                      Table, TradeEditor, audit_display, button, card, fmt, label, trade_display, trade_table)
-from .wind_close import WIND_CLOSE, WIND_LOCAL_CLOSE
+                      Table, TradeEditor, audit_display, button, card, fmt, label, trade_display, trade_journal_display,
+                      trade_table)
+from .wind_close import WIND_CLOSE, WIND_LOCAL_CLOSE, download_discount
 
 
 LEDGER_STYLE = """
@@ -98,6 +103,10 @@ class LedgerWindow(QMainWindow):
         self.rows = []
         self.job = None
         self.quote_job = None
+        self.discount_job = None
+        self.discount_retry = {}
+        self.discount_history = deque(maxlen=140)
+        self.trade_quote_history = deque(maxlen=400)
         self.portfolio_job = None
         self.closing = False
         self.market = MarketQuotes(paths)
@@ -309,6 +318,8 @@ class LedgerWindow(QMainWindow):
         layout.addWidget(label('基差（点）', 'sectionTitle'))
         self.basis_cells = self.metric_grid(layout, (('买基差', '买入成交'), ('卖基差', '卖出成交'),
             ('all', '全部成交'), ('net', '净成交'), ('cost_basis', '持仓成本'), ('market_basis', '持仓市值')))
+        self.strategy_basis_cells = self.metric_grid(layout, (('index', '指数实际基差（点）'),
+                                                             ('etf', 'ETF 折溢价修正基差（点）')))
         title = QHBoxLayout()
         title.addWidget(label('参考底仓与计划', 'sectionTitle'))
         title.addStretch()
@@ -735,11 +746,12 @@ class LedgerWindow(QMainWindow):
         self.trade_count.setText(f'组内流水   ·   已入账 {posted}   ·   草稿 {drafts}')
         self.trade_table.clearSelection()
         self.trade_table.setCurrentCell(-1, -1)
-        self.trade_table.fill([trade_display(row) for row in self.rows])
+        self.trade_table.fill([trade_journal_display(row) for row in self.rows])
         self.update_trade_actions()
         self.panes.setCurrentIndex(1)
 
     def render_result(self, result):
+        config = self.strategy_config()
         for key, panel in self.metric_cards.items():
             if key in ('etf', 'futures'):
                 quantity = result[key].quantity
@@ -788,9 +800,9 @@ class LedgerWindow(QMainWindow):
                     tooltip += '\n源日期按接收日推定'
                 if not mark['time'] and mark.get('imported'):
                     tooltip += f"\n读取 {mark['imported']}"
-            elif not self.config[leg]:
+            elif not config[leg]:
                 source = '未配置'
-            position_rows.append((LEG_NAMES[leg], self.config[leg], fmt(position.quantity, 0) if position else '—',
+            position_rows.append((LEG_NAMES[leg], config[leg], fmt(position.quantity, 0) if position else '—',
                 fmt(position.price, 6 if leg == 'etf' else 4) if position else '—',
                 fmt(mark['price'], 6 if leg == 'etf' else 4) if mark else '—',
                 fmt(result[leg + '_float'], missing='待估值') if position else '—', source))
@@ -802,7 +814,8 @@ class LedgerWindow(QMainWindow):
             cell.setText(fmt(market_value if key == 'market_basis' else result.get(key, result['basis'].get(key)), 4))
         for key, cell in self.plan_cells.items():
             cell.setText(fmt(result.get(key, self.config.get(key)), 0 if key in ('base_shares', 'plan_lots') else 2))
-        self.hedge.set_context(self.group_id, self.config, result, self.quotes, self.detail_borrow_capacity())
+        self.render_strategy_basis()
+        self.hedge.set_context(self.group_id, config, result, self.quotes, self.detail_borrow_capacity())
 
     def edit_group(self):
         group_id = self.group_id
@@ -894,8 +907,14 @@ class LedgerWindow(QMainWindow):
         row = self.editor.entry or {}
         values = self.editor.values()
         try:
+            snapshot = None
+            if status == 'posted':
+                values['time'] = values['time'] or now().isoformat(timespec='seconds')
+                config = self.strategy_config()
+                history = [self.quotes, *(quotes for group, quotes in self.trade_quote_history if group == self.group_id)]
+                snapshot = capture_snapshot(config, history, self.discount_history, date_time(values['time']))
             self.ledger.save_trade(self.group_id, values, status, trade_id=row.get('id'),
-                                   version=row.get('version'), reason=values['reason'], expected=self.config)
+                                   version=row.get('version'), reason=values['reason'], expected=self.config, snapshot=snapshot)
         except (ValueError, sqlite3.Error) as exc:
             self.editor_error.setText(str(exc))
             self.editor_error.show()
@@ -977,8 +996,9 @@ class LedgerWindow(QMainWindow):
 
     def manual_marks(self):
         fields, current = [], {}
+        config = self.strategy_config()
         for leg in LEGS:
-            symbol = self.config[leg]
+            symbol = config[leg]
             if not symbol:
                 continue
             fields.extend(((leg, symbol, '手填估值价'), (leg + '_time', '行情时间', '留空使用保存时间')))
@@ -991,16 +1011,17 @@ class LedgerWindow(QMainWindow):
             for leg in LEGS:
                 if leg not in values:
                     continue
-                symbol = self.config[leg]
+                symbol = config[leg]
                 price = number(values[leg], symbol + ' 估值价')
                 if price is None:
                     clear.append(symbol)
                 else:
                     try:
-                        timestamp = date_time(values[leg + '_time']) or now().isoformat(sep=' ', timespec='seconds')
+                        entered = date_time(values[leg + '_time'])
                     except ValueError:
                         raise ValueError(f'{symbol} 行情时间请用 YYYY-MM-DD HH:MM') from None
-                    marks.append(dict(code=symbol, price=price, time=timestamp, source='手填估值'))
+                    timestamp = entered or now().isoformat(sep=' ', timespec='seconds')
+                    marks.append(dict(code=symbol, price=price, time=timestamp, source='手填估值', explicit_time=bool(entered)))
             self.ledger.set_marks(self.group_id, marks, 'manual', clear=clear)
 
         dialog = FormDialog('手填估值', fields, current, commit, self,
@@ -1080,13 +1101,76 @@ class LedgerWindow(QMainWindow):
         audit_display(self.audit, QVBoxLayout(dialog))
         dialog.exec()
 
+    def strategy_config(self):
+        return dict(self.config, index=index_section(self.config))
+
     def effective_quotes(self):
-        return effective_marks(self.config, self.base_quotes, self.market_update, now())
+        return effective_marks(self.strategy_config(), self.base_quotes, self.market_update, now())
+
+    def render_strategy_basis(self):
+        current_index, current_future = self.quotes.get('index'), self.quotes.get('futures')
+        actual = (Decimal(str(current_index['price'])) - Decimal(str(current_future['price']))
+                  if compatible_marks(current_index, current_future) else None)
+        actual_cell = self.strategy_basis_cells['index']
+        actual_cell.setText(fmt(actual, 4, '待补'))
+        actual_cell.setToolTip('指数 − 期货' if actual is None else
+                               f"指数 {current_index.get('time')} · 期货 {current_future.get('time')}")
+
+        at = now().isoformat()
+        config = self.strategy_config()
+        current = [self.quotes, *(quotes for group, quotes in reversed(self.trade_quote_history) if group == self.group_id)]
+        corrected, detail = None, '等待同一时点的指数、期货与经 IOPV 核对的 Wind 折溢价'
+        for quotes in current:
+            index, future = quotes.get('index'), quotes.get('futures')
+            if not (index and future and index.get('code') == config['index'] and future.get('code') == config['futures']):
+                continue
+            if distance(index.get('time'), at) > 15 or distance(index.get('time'), future.get('time')) > PAIR_SECONDS:
+                continue
+            match = capture_snapshot(config, [quotes], self.discount_history, index['time']).get('discount')
+            if match and distance(match['time'], future['time']) <= PAIR_SECONDS:
+                corrected = Decimal(str(index['price'])) * (1 + Decimal(match['ratio'])) - Decimal(str(future['price']))
+                detail = f"同点指数基差 {fmt(Decimal(str(index['price'])) - Decimal(str(future['price'])), 4)} 点 · 折溢价 {fmt(100 * Decimal(match['ratio']), 4)}% · {match['time']}"
+                break
+        corrected_cell = self.strategy_basis_cells['etf']
+        corrected_cell.setText(fmt(corrected, 4, '待补'))
+        corrected_cell.setToolTip(detail)
 
     def render_current_quotes(self):
         if self.group_id and not self.closing:
             self.quotes = self.effective_quotes()
+            entry = self.group_id, self.quotes
+            if not self.trade_quote_history or entry != self.trade_quote_history[-1]:
+                self.trade_quote_history.append(entry)
             self.render_result(revalue(self.config, self.result, self.quotes))
+
+    def refresh_discount(self):
+        from dashboard.session_clock import market_phase
+
+        symbol = borrow_etf_code(self.config['etf'])
+        if self.discount_job or monotonic() < self.discount_retry.get(symbol, 0):
+            return
+        if not market_phase(now())['continuous'] or not symbol.endswith(('.SZ', '.SH')):
+            return
+
+        def fetch():
+            profile, config, _ = dashboard_profile(self.paths)
+            return download_discount(symbol, config, profile)
+
+        task = self.discount_job = Task(fetch, self)
+
+        def finished():
+            self.discount_job = None
+            task.deleteLater()
+            self.discount_retry[symbol] = monotonic() + (6 if task.result else 60)
+            if self.closing:
+                self.close()
+            elif task.result:
+                self.discount_history.append(task.result)
+                if self.group_id and self.portfolio_scope is None and borrow_etf_code(self.config['etf']) == symbol:
+                    self.render_strategy_basis()
+
+        task.finished.connect(finished)
+        task.start()
 
     def toggle_quotes(self, enabled):
         if enabled:
@@ -1110,12 +1194,13 @@ class LedgerWindow(QMainWindow):
     def refresh_quotes(self, *, force=True):
         if not self.group_id or self.closing or self.portfolio_scope is not None or not (self.group_active or force):
             return
+        self.refresh_discount()
         if self.quote_job:
             self.refresh_pending |= force
             return
         group_id = self.group_id
         generation = self.quote_generation
-        codes = sorted({self.config[leg] for leg in LEGS if self.config[leg]})
+        codes = sorted(set(self.strategy_config()[leg] for leg in LEGS) - {''})
         saved_closes = self.saved_closes.copy()
         subscribe = self.group_active and (force or self.auto_quotes.isChecked())
         self.refresh_button.setEnabled(False)
@@ -1184,7 +1269,7 @@ class LedgerWindow(QMainWindow):
     def closeEvent(self, event):
         self.closing = True
         self.quote_timer.stop()
-        if self.job or self.quote_job or self.portfolio_job:
+        if self.job or self.quote_job or self.portfolio_job or self.discount_job:
             self.statusBar().showMessage('正在完成后台读取，结束后关闭')
             event.ignore()
         else:

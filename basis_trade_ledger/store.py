@@ -6,7 +6,8 @@ import sqlite3
 
 from shared_data.paths import DataPaths
 
-from .model import LEGS, borrow_etf_code, code, group_config, now, number, plan_config, trade_data
+from .model import LEGS, borrow_etf_code, code, group_config, group_index, now, number, plan_config, trade_data
+from .trade_reference import clean_snapshot
 
 
 BORROW_LIMIT_PREFIX = 'borrow-limit:'
@@ -163,6 +164,7 @@ class Ledger:
 
     @staticmethod
     def _quotes(con, group_id, config):
+        config = dict(config, index=group_index(config))
         marks = {(row['code'], row['kind']): json.loads(row['data']) for row in con.execute(
             'SELECT code,kind,data FROM marks WHERE group_id=?', (group_id,))}
         return {leg: next((marks[(config[leg], kind)] for kind in ('manual', 'local', 'excel')
@@ -224,7 +226,8 @@ class Ledger:
                 SELECT 1 FROM trades WHERE group_id=? AND deleted IS NULL
                 AND json_extract(data, '$.status')='posted' LIMIT 1''', (group_id,)).fetchone():
                 raise ValueError('组内已有入账成交，ETF、期货合约和乘数已锁定')
-            obsolete = {current[leg] for leg in LEGS} - {config[leg] for leg in LEGS}
+            obsolete = {current['etf'], current['futures'], group_index(current)} - {
+                config['etf'], config['futures'], group_index(config)}
             con.executemany('DELETE FROM marks WHERE group_id=? AND code=?',
                             ((group_id, symbol) for symbol in obsolete))
             con.execute('UPDATE groups SET config=? WHERE id=?', (encode(config), group_id))
@@ -241,13 +244,18 @@ class Ledger:
         return con.execute('INSERT INTO trades(group_id,data,updated,version) VALUES (?,?,?,?)',
                            (group_id, encode(data), updated or now().isoformat(), version)).lastrowid
 
-    def save_trade(self, group_id, values, status, *, trade_id=None, version=None, reason='', expected=None):
+    def save_trade(self, group_id, values, status, *, trade_id=None, version=None, reason='', expected=None, snapshot=None):
         with self.connection(write=True) as con:
             current = json.loads(self._group_row(con, group_id)['config'])
             if expected and any(current[key] != expected[key] for key in TRADED_FIELDS):
                 raise ValueError('标的或乘数已由另一窗口修改，请重开该组后再保存成交')
             saved = now().isoformat(timespec='seconds')
             data = trade_data(dict(values, time=str(values.get('time') or '').strip() or saved), status)
+            evidence = clean_snapshot(snapshot, data['time'], etf_code=current['etf']) if status == 'posted' else {}
+            if expected and current['index'] != expected['index'] and evidence:
+                raise ValueError('跟踪指数已由另一窗口修改，请重开该组后再保存成交')
+            if evidence:
+                data['trade_snapshot'] = evidence
             if trade_id is None:
                 return self._insert_trade(con, group_id, data, updated=saved)
             row = con.execute('SELECT * FROM trades WHERE id=? AND group_id=? AND deleted IS NULL',
@@ -255,6 +263,8 @@ class Ledger:
             if row is None or row['version'] != version:
                 raise ValueError('这笔成交已由另一窗口修改，请重开该组后再更正')
             old = json.loads(row['data'])
+            if old['time'] == data['time'] and old.get('trade_snapshot'):
+                data['trade_snapshot'] = old['trade_snapshot']
             if old['status'] == 'posted':
                 if status != 'posted' or not reason.strip():
                     raise ValueError('更正已入账成交时请填写原因')
@@ -292,7 +302,7 @@ class Ledger:
     def set_marks(self, group_id, marks, kind, *, clear=()):
         with self.connection(write=True) as con:
             allowed = json.loads(self._group_row(con, group_id)['config'])
-            symbols = {allowed[leg] for leg in LEGS} - {''}
+            symbols = {allowed['etf'], allowed['futures'], group_index(allowed)} - {''}
             if (set(clear) | {mark['code'] for mark in marks}) - symbols:
                 raise ValueError('估值代码与当前组不符')
             for symbol in clear:

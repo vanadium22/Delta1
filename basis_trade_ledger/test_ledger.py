@@ -20,7 +20,8 @@ from .model import SHANGHAI, calculate, group_config, now, revalue, trade_data
 from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, daily_trades_text, filtered, group_rollup, index_section, portfolio_values
 from .quotes import MarketQuotes, compatible_marks, local_closes
 from .store import Ledger, data_paths
-from .wind_close import WIND_CLOSE, download_closes
+from .trade_reference import capture_snapshot, wind_discount
+from .wind_close import WIND_CLOSE, discount_quote, download_closes
 
 
 CONFIG = dict(name='验证组', etf='123456.SH', futures='IF2912.CFE', index='000300.SH',
@@ -37,6 +38,15 @@ def posted(direction, **values):
 
 def mark(price):
     return {'price': price}
+
+
+FILL_AT = '2026-12-09 10:03:21'
+
+
+def fill_snapshot(at=FILL_AT):
+    return dict(etf=dict(code=CONFIG['etf'], time=at, price='5', source='合成行情'),
+                index=dict(code=CONFIG['index'], time=at, price='6000', source='合成行情'),
+                discount=dict(code=CONFIG['etf'], time=at, price='5', iopv=str(Decimal(5) / Decimal('.995')), raw='-.5'))
 
 
 class LedgerMathTest(unittest.TestCase):
@@ -91,8 +101,60 @@ class LedgerMathTest(unittest.TestCase):
         self.assertEqual(updated['rows'][0]['basis'], 20)
         self.assertEqual(updated['floating'], 2000)
 
+    def test_opening_basis_uses_fill_prices_and_exposure_replays_actual_sizes(self):
+        config = dict(self.config, multiplier=200)
+        a = dict(posted('买基差', shares=240100, amount=1200500, lots=1, price=6010), trade_snapshot=fill_snapshot())
+        b = dict(posted('买基差', shares=239900, amount=1199500, lots=1, price=6010), trade_snapshot=fill_snapshot())
+        c = dict(posted('卖基差', shares=480000, amount=2400000, lots=2, price=6010), trade_snapshot=fill_snapshot())
+        d = posted('卖基差', shares=240000, amount=1200000, lots=1, price=6010)
+        first, second, close, missing = calculate(config, [a, b, c, d], {})['rows']
+        self.assertEqual((first['index_basis'], round(first['corrected_basis'], 4)), (-10, -40))
+        self.assertEqual((first['added_exposure'], first['group_exposure']), (500, 500))
+        self.assertEqual((second['added_exposure'], second['group_exposure']), (-500, 0))
+        self.assertEqual((close['opens_pair'], close['group_exposure'], close['index_basis']), (False, 0, None))
+        self.assertEqual((missing['opens_pair'], missing['index_basis'], missing['added_exposure']), (True, None, None))
+
+    def test_capture_uses_matched_times_and_independent_index_data(self):
+        reference = fill_snapshot()
+        wind = wind_discount(reference['discount'])
+        later = dict(reference['index'], time='2026-12-09 10:03:28')
+        result = capture_snapshot(self.config, [dict(index=later, etf=reference['etf']), reference], [wind], FILL_AT)
+        self.assertEqual(set(result), {'index', 'etf', 'discount'})
+        self.assertEqual(result['discount']['unit'], 'percent')
+        self.assertEqual(capture_snapshot(self.config, [reference], [wind], '2026-12-08 10:03:21'), {})
+        same_day = capture_snapshot(self.config, [reference], [wind], '10:03:21')
+        self.assertEqual(same_day, {})
+        unclocked = dict(reference, etf=dict(reference['etf'], kind='manual'))
+        self.assertEqual(set(capture_snapshot(self.config, [unclocked], [], FILL_AT)), {'index'})
+        from_wind = capture_snapshot(self.config, [unclocked], [wind], FILL_AT)
+        self.assertEqual(from_wind['etf']['source'], 'Wind WSQ · ETF 现价')
+
+    def test_wind_renders_discount_only_after_code_unit_and_iopv_agree(self):
+        sdk = Mock()
+        sdk.wsq.return_value = Mock(ErrorCode=0, Codes=[CONFIG['etf']],
+            Fields=['RT_DISCOUNT_RATIO', 'RT_LAST', 'RT_IOPV', 'RT_DATE', 'RT_TIME'],
+            Data=[[0.5], [4.975], [5], [20261209], [100321000]])
+        ref = discount_quote(sdk, CONFIG['etf'])
+        self.assertEqual((ref['time'], ref['unit'], ref['sign'], Decimal(ref['ratio'])),
+                         ('2026-12-09T10:03:21', 'percent', -1, Decimal('-.005')))
+        self.assertEqual(wind_discount(dict(ref, raw='-.005'))['unit'], 'ratio')
+        self.assertIsNone(wind_discount(dict(ref, raw='-.7')))
+        sdk.wsq.return_value.Codes = ['510500.SH']
+        self.assertIsNone(discount_quote(sdk, CONFIG['etf']))
+
 
 class HedgeSizeTest(unittest.TestCase):
+    def test_next_trade_offsets_only_existing_group_net_at_current_index_value(self):
+        settings = dict(etf_price=5, basis_price=6000, multiplier=200, quantity=1,
+                        current_etf=240100, current_futures=-1, offset_existing=True)
+        result = hedge_size('futures', **settings)
+        self.assertEqual((result.standard_etf, result.existing_residual, result.etf, result.futures, result.residual),
+                         (240000, 500, 239900, -1, 0))
+        sell = hedge_size('futures', direction='卖基差', **settings)
+        self.assertEqual((sell.etf, sell.futures, sell.residual), (-240100, 1, 0))
+        inverse = hedge_size('etf', **dict(settings, quantity=240000))
+        self.assertEqual((inverse.futures, inverse.raw_futures), (-1, -1))
+
     def test_borrow_projection_counts_only_incremental_shorts_after_rounding(self):
         size = hedge_size('futures', etf_price='3.6', basis_price='103.25', multiplier=100,
                           quantity=2, direction='卖基差')
@@ -139,6 +201,23 @@ class PersistenceTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.root / 'basis_trade_ledger' / 'ledger.sqlite'
         self.db = Ledger(self.path)
+
+    def test_company_trade_snapshot_round_trip_and_revisions_keep_original_quote_time(self):
+        group = self.db.create(CONFIG)
+        order = fills('买基差', amount=500, lots=1, price=6010, time=FILL_AT)
+        trade = self.db.save_trade(group, order, 'posted', snapshot=fill_snapshot())
+        self.db.save_trade(group, dict(order, amount=510), 'posted', trade_id=trade, version=1, reason='改金额')
+        self.db.save_trade(group, dict(order, time='2026-12-09 10:05:00'), 'posted', trade_id=trade, version=2,
+                           reason='改成交时点', snapshot=fill_snapshot())
+        path = self.root / 'trade-evidence.xlsx'
+        export_exchange(path, self.db.exchange_groups())
+        imported = Ledger(self.root / 'roundtrip.sqlite')
+        group_id, = imported.import_groups(workbook_preview(path)[0])[0]
+        current, = imported.open_group(group_id)[1]
+        revisions = imported.revisions(group_id, current['id'])
+        self.assertNotIn('trade_snapshot', current)
+        self.assertEqual([row['trade_snapshot']['index']['time'] for row in revisions], [FILL_AT, FILL_AT])
+        self.assertEqual(revisions[0]['trade_snapshot']['discount']['unit'], 'percent')
 
     def test_rename_persists_group_id_and_leaves_positions_and_drafts_intact(self):
         first, second = self.db.create(CONFIG), self.db.create(CONFIG)
@@ -720,6 +799,7 @@ class DesktopQuoteScopeTest(unittest.TestCase):
         self.group = self.ledger.create(CONFIG)
         self.ledger.save_trade(self.group, fills('买基差'), 'posted')
         self.window = LedgerWindow(self.ledger, self.paths)
+        self.window.refresh_discount = Mock()
         self.addCleanup(self.close_window)
         clock = RealtimeTest.CLOCK
         subscription_root = self.paths.root / 'market' / 'index_futures' / 'dashboard' / 'realtime'
@@ -744,6 +824,31 @@ class DesktopQuoteScopeTest(unittest.TestCase):
     def close_window(self):
         self.window.close()
         self.drain_quotes()
+
+    def test_index_strategy_in_trade_journal_and_next_order(self):
+        window = self.window
+        window.auto_quotes.setChecked(False)
+        group = self.ledger.create(dict(CONFIG, multiplier=200, index=''))
+        evidence = fill_snapshot()
+        timestamp = datetime.fromisoformat(FILL_AT).replace(tzinfo=SHANGHAI)
+        self.ledger.set_marks(group, [dict(evidence['etf'], explicit_time=True), dict(evidence['index'], explicit_time=True),
+                                     dict(code=CONFIG['futures'], price=6010, time=FILL_AT, source='合成行情')], 'manual')
+        window.discount_history.append(wind_discount(evidence['discount']))
+        window.populate_groups()
+        with patch('basis_trade_ledger.desktop.now', return_value=timestamp), patch.object(window, 'refresh_quotes'):
+            window.select_group(group)
+            self.assertEqual(window.strategy_basis_cells['index'].text(), '-10.0000')
+            self.assertEqual(window.strategy_basis_cells['etf'].text(), '-40.0000')
+            for field, value in dict(time=FILL_AT, shares='240100', etf_price='5', lots='1', futures_price='6010').items():
+                window.editor.fields[field].setText(value)
+            window.editor.post.click()
+            columns = [window.trade_table.item(0, col).text() for col in range(3, 7)]
+            self.assertEqual(columns, ['-10.0000', '-40.0000', '500.00', '500.00'])
+            window.tabs.setCurrentWidget(window.hedge_scroll)
+            window.hedge.qty.setText('1')
+            window.hedge.render()
+            self.assertEqual(window.hedge.etf.value.text(), '239,900')
+            self.assertEqual(window.hedge.residual.value.text(), '0.00')
 
     def test_detail_unsubscribes_on_full_close_and_resumes_with_a_draft(self):
         window = self.window
