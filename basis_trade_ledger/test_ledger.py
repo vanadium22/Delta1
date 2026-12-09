@@ -825,6 +825,32 @@ class DesktopQuoteScopeTest(unittest.TestCase):
         self.window.close()
         self.drain_quotes()
 
+    def test_hedge_cards_copy_individual_integers_and_disable_when_invalid(self):
+        config = dict(CONFIG, multiplier=200)
+        positions = calculate(config, [], {})
+        quotes = {leg: dict(price=price, time=FILL_AT, source='合成行情', kind='manual')
+                  for leg, price in (('etf', 5), ('index', 6000))}
+        clipboard = self.app.clipboard()
+        for page in (self.window.hedge, self.window.portfolio_page.hedge):
+            with self.subTest(embedded=page is self.window.portfolio_page.hedge):
+                self.assertTrue(all(not action.isEnabled() for action in page.copy_buttons.values()))
+                page.set_context(1, config, positions, quotes)
+                page.qty.setText('1234')
+                page.render()
+                for leg, expected in (('etf', '296160000'), ('futures', '1234')):
+                    action = page.copy_buttons[leg]
+                    self.assertTrue(action.isEnabled())
+                    action.click()
+                    self.assertEqual(clipboard.text(), expected)
+                page.qty.setText('1.5')
+                page.render()
+                self.assertTrue(all(not action.isEnabled() for action in page.copy_buttons.values()))
+                page.copy_buttons['etf'].click()
+                self.assertEqual(clipboard.text(), '1234')
+                page.method.setCurrentIndex(page.method.findData('adjust_etf'))
+                page.copy_buttons['etf'].click()
+                self.assertEqual(clipboard.text(), '0')
+
     def test_index_strategy_in_trade_journal_and_next_order(self):
         window = self.window
         window.auto_quotes.setChecked(False)

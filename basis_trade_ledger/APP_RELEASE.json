@@ -21,6 +21,7 @@
   "desktop_shortcut_entry": "create_desktop_shortcut.cmd",
   "hedge_bases": ["index"],
   "hedge_offsets_group_exposure": true,
+  "hedge_quantity_clipboard": true,
   "trade_time_basis_and_exposure": true,
   "handoff": "PROJECT_HANDOFF.md",
   "data": {"path_relative_to_shared_root": "basis_trade_ledger/ledger.sqlite", "schema_version": 2},

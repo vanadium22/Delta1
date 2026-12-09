@@ -52,7 +52,7 @@ def card():
 
 
 class MetricCard(QFrame):
-    def __init__(self, caption, *, primary=False, variant='pnlCard'):
+    def __init__(self, caption, *, primary=False, variant='pnlCard', header_action=None):
         super().__init__()
         self.setObjectName('pnlHero' if primary else variant)
         layout = QVBoxLayout(self)
@@ -60,7 +60,14 @@ class MetricCard(QFrame):
         layout.setSpacing(5)
         self.caption = label(caption, 'pnlCaption')
         self.caption.setMinimumWidth(0)
-        layout.addWidget(self.caption)
+        if header_action is None:
+            layout.addWidget(self.caption)
+        else:
+            self.caption.setWordWrap(True)
+            header = QHBoxLayout()
+            header.addWidget(self.caption, 1)
+            header.addWidget(header_action, alignment=Qt.AlignmentFlag.AlignTop)
+            layout.addLayout(header)
         self.value = MetricValue('—')
         self.value.setObjectName('metricValue')
         self.context = label('', 'pnlContext')

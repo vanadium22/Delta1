@@ -1,11 +1,11 @@
 from decimal import Decimal
 
-from PySide6.QtWidgets import QComboBox, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QGridLayout, QHBoxLayout, QToolTip, QVBoxLayout, QWidget
 
 from .hedge import HEDGE_METHODS, hedge_size, projected_borrow
 from .model import ZERO
 from .quotes import compatible_marks
-from .widgets import MetricCard, card, fmt, label, text_input
+from .widgets import MetricCard, button, card, fmt, label, text_input
 
 
 class HedgePage(QWidget):
@@ -46,8 +46,16 @@ class HedgePage(QWidget):
         layout.addWidget(inputs)
 
         amounts = QHBoxLayout()
-        self.etf = MetricCard('ETF · 份', variant='hedgeLeg')
-        self.futures = MetricCard('期货 · 手', variant='hedgeLeg')
+        self.copy_buttons = {}
+        for leg, caption in (('etf', '复制 ETF 份额'), ('futures', '复制期货手数')):
+            action = button('复制', lambda checked=False, key=leg: self.copy_quantity(key))
+            action.setObjectName('quickField')
+            action.setAccessibleName(caption)
+            action.setToolTip(caption)
+            self.copy_buttons[leg] = action
+        self.set_copy_result(None)
+        self.etf = MetricCard('ETF · 份', variant='hedgeLeg', header_action=self.copy_buttons['etf'])
+        self.futures = MetricCard('期货 · 手', variant='hedgeLeg', header_action=self.copy_buttons['futures'])
         self.residual = MetricCard('折算后净敞口 · 元', variant='positionCard')
         for panel in (self.etf, self.futures, self.residual):
             amounts.addWidget(panel, 1)
@@ -167,6 +175,7 @@ class HedgePage(QWidget):
         over_limit = self.show_borrow_projection(result.etf, current_etf)
         self.show_size(self.etf, 'ETF · 份', result.etf, result.raw_etf, result.etf_notional, warning=over_limit)
         self.show_size(self.futures, '期货 · 手', result.futures, result.raw_futures, result.futures_notional)
+        self.set_copy_result(result)
         exposure = '净多' if result.residual > 0 else '净空' if result.residual < 0 else '多空对等'
         self.residual.set_metric(result.residual, exposure)
         live = etf_mark.get('kind') == basis_mark.get('kind') == 'live'
@@ -178,6 +187,19 @@ class HedgePage(QWidget):
             if result.etf * result.standard_etf < 0:
                 sizing += '　·　抵消敞口后 ETF 方向反转，请核对数量'
         self.status.setText(f'{quality}　·　{scope}{sizing}　·　按最接近的份额步长或整手取整')
+
+    def set_copy_result(self, result):
+        self.copy_result = result
+        for action in self.copy_buttons.values():
+            action.setEnabled(result is not None)
+
+    def copy_quantity(self, leg):
+        if self.copy_result is None:
+            return
+        quantity = getattr(self.copy_result, leg)
+        QApplication.clipboard().setText(str(int(abs(quantity))))
+        action = self.copy_buttons[leg]
+        QToolTip.showText(action.mapToGlobal(action.rect().bottomLeft()), '已复制', action)
 
     def show_borrow_projection(self, order, current_etf):
         if self.capacity is None:
@@ -225,6 +247,7 @@ class HedgePage(QWidget):
                          absolute=True, color=True, warning=warning)
 
     def clear_result(self, message):
+        self.set_copy_result(None)
         for panel, title in ((self.etf, 'ETF · 份'), (self.futures, '期货 · 手'), (self.residual, '折算后净敞口 · 元')):
             panel.caption.setText(title)
             panel.set_metric(None, '', missing='—')
