@@ -28,6 +28,7 @@ from .sources import ArchiveUnavailable, archive_missing, bct_credential_path, r
 
 REPO = Path(__file__).resolve().parents[1]
 STATE_VERSION = 1
+FLOW_REVIEW_DAYS = 10
 DETAIL_STATUS = ("交易日", "账户", "检查说明")
 
 
@@ -42,6 +43,30 @@ def date_text(value):
     if day != value:
         raise ValueError(f"日期必须使用 YYYY-MM-DD：{value}")
     return day
+
+
+def flow_review_plan(args, config, days):
+    dates = set(getattr(args, "refresh_flow_date", ()) or ())
+    ranges = getattr(args, "refresh_flow_range", ()) or ()
+    if (dates or ranges) and (args.no_download or args.only_day or args.prepare or args.make_seed):
+        raise ValueError("指定回查历史流水需要联网运行完整收益任务。")
+    invalid = dates - set(days)
+    if invalid:
+        raise ValueError(f"历史流水回查日必须是当前报告范围内的交易日：{'、'.join(sorted(invalid))}。")
+    for start, end in ranges:
+        selected = {day for day in days if start <= day <= end}
+        if start <= BASE_DAY or end > days[-1] or not selected:
+            raise ValueError(f"历史流水回查范围 {start} 至 {end} 无效或超出当前报告范围。")
+        dates.update(selected)
+    if args.no_download or args.only_day or args.prepare or args.make_seed:
+        return dates, set()
+    limit = getattr(args, "flow_review_days", None)
+    if limit is None:
+        limit = config.get("flow_review_days", FLOW_REVIEW_DAYS)
+    if type(limit) is not int or limit < 0:
+        raise ValueError("flow_review_days 必须是非负整数。")
+    recent = set(days[-limit:]) if limit else set()
+    return dates, dates | recent
 
 
 def settlement_equities(path):
@@ -309,6 +334,8 @@ def run(args, root, outputs, now):
 
     config_file = args.config or root / "inputs" / "config.local.json"
     config = read_json(config_file, {})
+    manual_review, review_days = flow_review_plan(args, config, days)
+    review_pending = set()
     if not (args.only_day or args.skip_strategy or args.prepare):
         chart_start = getattr(args, "chart_start", None) or date_text(config.get("chart_start", REPORTING_START))
     if getattr(args, "setup_daily", False):
@@ -355,14 +382,17 @@ def run(args, root, outputs, now):
             client = partial(configure_credentials, root, config, args.bct_script,
                              allow_picker=company_run)
         try:
-            archive_missing(root, days, snapshots, credentials, client_factory=client)
+            review_pending = archive_missing(root, days, snapshots, credentials, client_factory=client, review_days=review_days)
         except ArchiveUnavailable as exc:
-            if not automatic:
+            review_pending = exc.review_pending
+            if not automatic and not manual_review:
                 raise
             print(f"BCT 补数待完成，检查已有归档。{exc}", flush=True)
         else:
             if not previous or target > previous:
                 atomic_json(state_path, {"version": STATE_VERSION, "latest_live_snapshot": target})
+    if manual_review:
+        review_pending.update(day for day in manual_review if not (root / "flows" / f"{day}.xlsx").is_file())
     if args.make_seed:
         make_seed(root, args.make_seed.resolve(), days, snapshots, target)
     if args.prepare:
@@ -403,6 +433,10 @@ def run(args, root, outputs, now):
         if not strategy_day:
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2
+    manual_pending = manual_review & review_pending
+    if manual_pending:
+        print(f"已按现有归档刷新可用报表，指定回查仍待核：{'、'.join(sorted(manual_pending))}。", flush=True)
+        return 2
     if account_day:
         status = f"更新完成：计划检查至 {target}，账户收益截至 {account_day}"
         if strategy_day:
@@ -422,6 +456,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="三账户场内持仓与收益日更")
     parser.add_argument("--date", help="显式指定一个已完成交易日，默认前一个交易日")
     parser.add_argument("--chart-start", type=date_text, help=f"覆盖本机配置的收益与敞口起算日，默认 {REPORTING_START}")
+    parser.add_argument("--flow-review-days", type=int, help=f"回查最近 N 个交易日的 BCT 流水，默认 {FLOW_REVIEW_DAYS}，0 关闭滚动回查")
+    parser.add_argument("--refresh-flow-date", action="append", type=date_text, metavar="YYYY-MM-DD",
+                        help="指定历史 BCT 流水交易日，可重复，报表仍更新到计划交易日")
+    parser.add_argument("--refresh-flow-range", action="append", type=date_text, nargs=2, metavar=("FROM", "THROUGH"),
+                        help="指定历史 BCT 流水日期范围，含起止日之间的交易日，可重复")
     parser.add_argument("--only-day", action="store_true", help="仅导出目标日，优先续用已有日终持仓")
     parser.add_argument("--prepare", action="store_true", help="仅准备输入 Excel")
     parser.add_argument("--no-download", action="store_true", help="仅使用现有 BCT、收益互换和策略台日报文件")

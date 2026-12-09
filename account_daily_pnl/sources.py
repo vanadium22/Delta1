@@ -4,11 +4,13 @@ import ast
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import os
+from shutil import copyfile
 import ssl
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 from zipfile import ZipFile
 
@@ -18,6 +20,11 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import requests
 
+from shared_data.io import sha256
+
+from .baseline import ACCOUNT_IDS
+from .ledger import Ledger
+
 
 BCT_URL = "https://eqdbct.swhysc.com:8181/bct"
 BOOK = "境内权益互换台"
@@ -26,11 +33,17 @@ FLOW_COLUMNS = (
     "tradingDate", "tradeAccount", "instrumentId", "direction", "openClose", "type", "dealAmount",
     "dealPrice", "dealBalance", "fee", "dealBalanceWithFee", "currencyCode", "id", "tradeId",
 )
+FLOW_REVIEW_FIELDS = (*FLOW_COLUMNS, "dealDate", "dealTime")
+FLOW_AMOUNT_FIELDS = {"dealAmount", "dealPrice", "dealBalance", "fee", "dealBalanceWithFee"}
 SNAPSHOT_COLUMNS = ("tradingDate", "instrumentId", "instrumentQuote", "currencyCode", "netPosition")
 
 
 class ArchiveUnavailable(RuntimeError):
     """BCT has not supplied all requested archives."""
+
+    def __init__(self, message, *, review_pending=()):
+        super().__init__(message)
+        self.review_pending = set(review_pending)
 
 
 def protected_bct_path(root):
@@ -238,16 +251,21 @@ def read_source(path, kind, day):
         workbook.close()
 
 
-def archive_batch(client, root, days, snapshot_jobs):
+def flow_batch(client, days):
     buckets = defaultdict(list)
     identifiers = set()
     for row in client.flows(days):
-        day = row["tradingDate"]
-        key = row.get("id")
+        day = row.get("tradingDate")
+        key = str(row.get("id") or "").strip()
         if day not in days or not key or key in identifiers:
             raise ValueError(f"BCT 流水 {days[0]} 至 {days[-1]} 出现异常日期或重复记录。")
         identifiers.add(key)
         buckets[day].append(row)
+    return buckets
+
+
+def archive_batch(client, root, days, snapshot_jobs):
+    buckets = flow_batch(client, days)
     saved = 0
     for day in days:
         # Retry empty flow responses when the requested same-day snapshot also failed.
@@ -255,7 +273,92 @@ def archive_batch(client, root, days, snapshot_jobs):
             continue
         write_source(root / "flows" / f"{day}.xlsx", "flow", day, buckets[day])
         saved += 1
-    print(f"流水 {days[0]} 至 {days[-1]}：{len(identifiers):,} 条 / {saved} 份 Excel", flush=True)
+    print(f"流水 {days[0]} 至 {days[-1]}：{sum(map(len, buckets.values())):,} 条 / {saved} 份 Excel", flush=True)
+
+
+def flow_review_value(field, value):
+    if value is None or value == "":
+        return None
+    if field in FLOW_AMOUNT_FIELDS and not isinstance(value, bool):
+        try:
+            number = Decimal(format(value, ".16g") if isinstance(value, float) else str(value))
+            if number.is_finite():
+                return number
+        except InvalidOperation:
+            pass
+    return str(value)
+
+
+def flow_review_rows(records, day):
+    result = {}
+    for record in records:
+        identifier = str(record.get("id") or "").strip()
+        if not identifier or identifier in result:
+            raise ValueError(f"{day} 流水 ID 缺失或重复。")
+        result[identifier] = tuple(flow_review_value(field, record.get(field)) for field in FLOW_REVIEW_FIELDS)
+    return result
+
+
+def review_flow_day(path, day, records):
+    original_sha = sha256(path)
+    original = read_source(path, "flow", day)
+    if original and not records:
+        raise ValueError("BCT 返回零条，原归档有记录。")
+    before = flow_review_rows(original, day)
+    after = flow_review_rows(records, day)
+    if before == after:
+        return False
+
+    accounts = {str(row["id"]).strip(): row["tradeAccount"] for row in original}
+    changed = []
+    for row in records:
+        identifier = str(row["id"]).strip()
+        if before.get(identifier) == after[identifier]:
+            continue
+        if not row.get("tradeAccount") and accounts.get(identifier) in ACCOUNT_IDS:
+            raise ValueError("更正流水缺少原已确认交易账户。")
+        changed.append({field: row.get(field) for field in FLOW_COLUMNS})
+    check = Ledger({"positions": []}).advance(day, None, changed)
+    if check.cash_issues:
+        raise ValueError(f"更正流水账务字段待核，涉及账户 {', '.join(sorted(check.cash_issues))}。")
+
+    with TemporaryDirectory(prefix=".flow-review-", dir=path.parent) as folder:
+        staged = Path(folder) / path.name
+        write_source(staged, "flow", day, records)
+        if flow_review_rows(read_source(staged, "flow", day), day) != after:
+            raise ValueError("新流水归档读回校验失败。")
+        revision = path.parent / "_revisions" / day / f"{original_sha}.xlsx"
+        revision.parent.mkdir(parents=True, exist_ok=True)
+        if not revision.is_file():
+            backup = Path(folder) / "original.xlsx"
+            copyfile(path, backup)
+            if sha256(backup) != original_sha:
+                raise ValueError("备份期间原流水发生变化。")
+            backup.replace(revision)
+        elif sha256(revision) != original_sha:
+            raise ValueError("原流水历史版本校验失败。")
+        if sha256(path) != original_sha:
+            raise ValueError("回查期间原流水发生变化。")
+        staged.replace(path)
+    print(f"BCT 流水更正 {day}：{len(original):,} → {len(records):,} 条，旧版 {revision}", flush=True)
+    return True
+
+
+def review_flow_batch(client, root, days):
+    buckets = flow_batch(client, days)
+    unchanged = revised = 0
+    waiting = set()
+    for day in days:
+        try:
+            if review_flow_day(root / "flows" / f"{day}.xlsx", day, buckets[day]):
+                revised += 1
+            else:
+                unchanged += 1
+        except Exception as exc:
+            waiting.add(day)
+            print(f"BCT 流水回查待核 {day}，保留原归档。{exc}", flush=True)
+    print(f"BCT 流水回查 {days[0]} 至 {days[-1]}：一致 {unchanged} 日，更正 {revised} 日，待核 {len(waiting)} 日。", flush=True)
+    return waiting
 
 
 def archive_snapshot(client, root, day):
@@ -267,36 +370,53 @@ def archive_snapshot(client, root, day):
     print(f"BCT 快照 {day}：{len(rows):,} 条 / 1 份 Excel", flush=True)
 
 
-def archive_missing(root, days, snapshots, credentials_path, *, batch_size=8, client_factory=None):
+def flow_batches(days, selected, batch_size):
     batches = []
     batch = []
     for day in days:
-        if (root / "flows" / f"{day}.xlsx").is_file() or len(batch) == batch_size:
-            if batch:
-                batches.append(batch)
-                batch = []
-        if not (root / "flows" / f"{day}.xlsx").is_file():
+        if batch and (day not in selected or len(batch) == batch_size):
+            batches.append(batch)
+            batch = []
+        if day in selected:
             batch.append(day)
     if batch:
         batches.append(batch)
+    return batches
+
+
+def archive_missing(root, days, snapshots, credentials_path, *, batch_size=8, client_factory=None, review_days=()):
+    archived = {day for day in days if (root / "flows" / f"{day}.xlsx").is_file()}
+    batches = flow_batches(days, set(days) - archived, batch_size)
+    reviewed = archived.intersection(review_days)
+    reviews = flow_batches(days, reviewed, batch_size)
     missing_snapshots = [day for day in sorted(set(snapshots)) if not (root / "snapshots" / f"{day}.xlsx").is_file()]
-    if not batches and not missing_snapshots:
-        return
+    if not batches and not missing_snapshots and not reviews:
+        return set()
     try:
         client = client_factory() if client_factory else BctClient(credentials_path)
         client.connect()
     except (requests.ConnectionError, requests.Timeout) as exc:
-        raise ArchiveUnavailable("BCT 登录连接失败。") from exc
+        raise ArchiveUnavailable("BCT 登录连接失败。", review_pending=reviewed) from exc
+    waiting = set()
     with ThreadPoolExecutor(max_workers=3) as pool:
         snapshot_jobs = {day: pool.submit(archive_snapshot, client, root, day) for day in missing_snapshots}
         pending = [(f"快照 {day}", job) for day, job in snapshot_jobs.items()]
         pending.extend((f"流水 {batch[0]} 至 {batch[-1]}", pool.submit(archive_batch, client, root, batch, snapshot_jobs))
                        for batch in batches)
+        review_jobs = [(batch, pool.submit(review_flow_batch, client, root, batch)) for batch in reviews]
         errors = []
         for label, future in pending:
             try:
                 future.result()
             except Exception as exc:
                 errors.append(f"{label}：{exc}")
+        for batch, future in review_jobs:
+            try:
+                waiting.update(future.result())
+            except Exception as exc:
+                waiting.update(batch)
+                print(f"BCT 流水回查待核 {'、'.join(batch)}，保留原归档。{exc}", flush=True)
     if errors:
-        raise ArchiveUnavailable("以下交易日未能下载，已成功文件可在重跑时复用：\n" + "\n".join(errors))
+        raise ArchiveUnavailable("以下交易日未能下载，已成功文件可在重跑时复用：\n" + "\n".join(errors),
+                                 review_pending=waiting)
+    return waiting
