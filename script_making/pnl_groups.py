@@ -18,6 +18,7 @@ def discover(path, grid, focus, *, sector_rollup=True):
         # of the daily report's explicitly requested three-row presentation.
         sectors = option_sectors(ws, grid, name_col, value_col) if sector_rollup else None
         diagnostics, groups, totals, candidates = [], [], [], []
+        extra_related_rows = []
         def label(row):
             cell = ws.cell(row, name_col)
             merged = next((m for m in merges if m.min_row <= row <= m.max_row and m.min_col <= name_col <= m.max_col), None)
@@ -35,6 +36,8 @@ def discover(path, grid, focus, *, sector_rollup=True):
             if merged and merged.min_row != row:
                 continue
             name = str(cell.value or '').strip()
+            if sector_rollup and name == '境内指数互换台' and not focus < row <= focus + 4:
+                extra_related_rows.append(row)
             if not name or name.startswith(('注', '说明', '单位')) or 'T-2' in name or name == '交易台':
                 continue
             if name == '场外业务合计':
@@ -91,7 +94,7 @@ def discover(path, grid, focus, *, sector_rollup=True):
                     raise ValueError()
             except Exception:
                 diagnostics.append('场外业务合计数值缓存缺失或无效，未按零处理。')
-        selected = list(range(focus, focus + 5))
+        selected = [*range(focus, focus + 5), *extra_related_rows]
         selected += [r for r in candidates if r not in selected and r not in totals]
         selected = [r for r in selected if r not in totals] + totals[:1]
         lookup = dict(zip(grid['source_rows'], grid['rows']))
@@ -102,6 +105,7 @@ def discover(path, grid, focus, *, sector_rollup=True):
                 source_map[item['row']] = item['source_rows']
         empty = [None] * len(grid['columns'])
         return {'rows': selected, 'values': [lookup.get(r, empty) for r in selected],
+                **({'extra_related_rows': extra_related_rows} if extra_related_rows else {}),
                 'row_sources': [source_map.get(r, [r]) for r in selected],
                 'headers': lookup.get(header, empty), 'total_rows': totals[:1],
                 'groups': groups, 'diagnostics': diagnostics,

@@ -45,6 +45,9 @@ class OverviewRevisionTests(unittest.TestCase):
         row=dict(symbol='IF2611.CFE',root='IF')
         actual_futures_values(row,live,{},metadata(),NOW)
         self.assertEqual(row['raw_basis_points'],-10);self.assertIsNone(row['annual_pct'])
+        self.assertAlmostEqual(row['raw_annual_pct'],-10/1000*365/row['days']*100)
+        actual_futures_values(row,live,{},metadata(),NOW,min_annual_days=row['days']+1)
+        self.assertEqual(row['raw_basis_points'],-10);self.assertIsNone(row['raw_annual_pct'])
 
     def test_dividend_loader_prefers_same_contract_and_marks_earlier_contract_estimates(self):
         meta=metadata()

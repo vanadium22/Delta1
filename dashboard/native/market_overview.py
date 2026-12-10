@@ -168,7 +168,7 @@ def futures_values(row, live, daily, metadata, now,spot_row=None,*,dividends=Non
     expiry = metadata.get(symbol, {}).get('expiry_date')
     day = str(now.tz_convert('Asia/Shanghai').date())
     known_days=(date.fromisoformat(expiry)-date.fromisoformat(day)).days if expiry else None
-    row.update(expiry=expiry, basis_points=None, raw_basis_points=None,log_basis_bp=None, annual_pct=None,dividend_points=None,
+    row.update(expiry=expiry, basis_points=None, raw_basis_points=None,raw_annual_pct=None,log_basis_bp=None, annual_pct=None,dividend_points=None,
                percentile=None, percentile_samples=0, basis_reason=reason,
                percentile_reason='需要当前同步期现报价和此前20个完整交易日', basis_source_at=None,
                basis_future_price=None,basis_spot_price=None,basis_future_source_at=None,basis_spot_source_at=None,dividend_carried_forward=False,
@@ -207,8 +207,9 @@ def futures_values(row, live, daily, metadata, now,spot_row=None,*,dividends=Non
     record=(historical_dividend(dividend_history(dividends,day,now),symbol,day) if mode=='completed_daily'
             else dividend_record(dividends,symbol,at));dividend=record.get('points')
     current=calculate(q.get('close'),s.get('close'),dividend,t,min_annual_days=min_annual_days)
+    unadjusted=calculate(q.get('close'),s.get('close'),0,t,min_annual_days=min_annual_days)
     scenario=record
-    row.update(basis_points=current['points'],raw_basis_points=q['close']-s['close'],
+    row.update(basis_points=current['points'],raw_basis_points=unadjusted['points'],raw_annual_pct=unadjusted['annual_pct'],
                annual_pct=current['annual_pct'], days=t,dividend_points=dividend,
                dividend_inherited_from=scenario.get('inherited_from'),dividend_source_contract=scenario.get('value_source_contract'),
                dividend_snapshot=scenario.get('source_snapshot'),dividend_version=getattr(dividends,'version',None),

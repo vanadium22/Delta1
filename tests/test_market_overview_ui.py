@@ -129,8 +129,12 @@ class OverviewUiTests(unittest.TestCase):
                 self.assertEqual(len(group.futures),4)
                 for card in group.futures:
                     self.assertTrue(card.heading.text().startswith(root))
-                    self.assertEqual(card.captions[1].text(),'去分红年化基差')
-                    self.assertEqual(card.captions[2].text(),'较昨日基差变化')
+                    self.assertEqual(card.adjusted_heading.text(),'去分红')
+                    self.assertEqual(card.raw_heading.text(),'实际')
+                    for key in ('points','annual',20,60):
+                        left,right=card.adjusted_values[key],card.raw_values[key]
+                        self.assertEqual(left.y(),right.y())
+                        self.assertLess(left.geometry().right(),right.x())
                     self.assertTrue(card.clock.isHidden())
                     self.assertEqual(card.price.font().pixelSize(),22)
                     self.assertTrue(card.remaining.text().startswith('剩余 '))
@@ -150,6 +154,25 @@ class OverviewUiTests(unittest.TestCase):
         self.assertTrue(all(c.previous_value.text()=='—' for g in w.quotes.products.values() for c in g.futures))
         self.assertTrue(all(c.price.text()=='—' for c in w.quotes.index_cards.values()))
         self.assertIn('等待行情',w.status.text())
+
+    def test_raw_column_uses_current_pair_when_dividend_column_is_carried(self):
+        from dashboard.native.futures_overview_view import FuturesCard
+        row=dict(symbol='IF2611.CFE',root='IF',days=24,raw_basis_points=-8,raw_annual_pct=-3,
+                 continuous_percentiles=dict(windows={'20':dict(raw_percentile=70),'60':dict(raw_percentile=80)}),
+                 basis_display=dict(saved=True,days=25,basis_points=4,annual_pct=1.5,raw_basis_points=2,
+                     continuous_percentiles=dict(windows={'20':dict(percentile=42),'60':dict(percentile=52)})))
+        for compact in (True,False):
+            card=FuturesCard(None,compact=compact)
+            try:
+                card.render(row,0)
+                self.assertEqual(card.adjusted_heading.text(),'去分红·沿用')
+                self.assertEqual(card.raw_heading.text(),'实际')
+                self.assertEqual([card.raw_values[k].text() for k in ('points','annual',20,60)],
+                                 ['-8.0点','-3.00%','70.0%','80.0%'])
+                self.assertEqual(card.rank_value.text(),'42.0%')
+                card.render({},0)
+                self.assertTrue(all(widget.text()=='—' for widget in card.raw_values.values()))
+            finally:card.close()
 
     def test_analysis_complete_field_and_unit_form_reflows_inside_narrow_window(self):
         window=self.window();page=window.query_page;window.pages.setCurrentWidget(page)

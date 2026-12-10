@@ -67,6 +67,23 @@ class PresentationTests(unittest.TestCase):
             view=pnl_statistics(self.pnl_path,'2026-10-19')['presentation']
             self.assertTrue(view['diagnostics'],mode); self.assertEqual(view['ranking'],[])
 
+    def test_index_swap_desk_joins_yellow_rows_by_name(self):
+        for source_row in (7, 12, 13):
+            with self.subTest(source_row=source_row):
+                styled(self.pnl_path)
+                book = load_workbook(self.pnl_path)
+                book.active.cell(source_row, 1).value = '境内指数互换台'
+                book.save(self.pnl_path)
+                book.close()
+                snapshot = self.snapshot()
+                view = snapshot['pnl']['presentation']
+                self.assertEqual(view['rows'].count(source_row), 1)
+                rows = render_pages(snapshot)[0].split('<h2>pnl1 · 组汇总及重点明细</h2>')[1].split('</table>', 1)[0].split('<tr>')
+                yellow = [row for row in rows if 'bgcolor="#fff0bf"' in row]
+                self.assertEqual(len(yellow), 4 if source_row == 7 else 5)
+                self.assertEqual(sum('境内指数互换台' in row for row in yellow), 1)
+                self.assertEqual(view['rows'][-1], 14)
+
     def test_futures_last_stock_subset_and_empty_totals(self):
         rows=[['IF2612.CFE','股指',1,2,3,9000000],['000300.SH','指数',4,5,6,-500000],['600001.SH','股票',7,8,9,500000],['512200.SH','其他ETF',10,11,12,800000]]
         risk_book(self.swap_path,'2026-10-14',rows)

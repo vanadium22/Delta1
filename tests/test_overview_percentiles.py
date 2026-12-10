@@ -42,6 +42,34 @@ def daily_data(meta=None,annual_by_slot=(0,0,0,0),*,day=DAY):
 
 
 class ContinuousPercentileTests(unittest.TestCase):
+    def test_unadjusted_annual_rank_has_its_own_history_and_price_gaps(self):
+        meta=metadata();data=daily_data(meta);days=prior_days(DAY)
+        for day in days[:-20]:
+            symbol=slot_map(meta,'IF',day)[0]['IF03.CFE']
+            data[symbol].loc[data[symbol].trade_date.eq(day),'close']=4001.
+        current='IF2706.CFE'
+        row=dict(symbol=current,pricing_day=DAY,annual_pct=0.,raw_annual_pct=0.)
+        book=SimpleNamespace(points=lambda symbol,day:2.,info={})
+        history=actual_prepare('IF',3,meta,data,DAY,dividends=book)
+        first=history['rows'][0]
+        self.assertAlmostEqual(first['raw_annual_pct'],1/4000*365/first['days']*100)
+        self.assertAlmostEqual(first['annual_pct'],3/4000*365/first['days']*100)
+        apply(row,history)
+        self.assertEqual(row['percentile_20'],0)
+        self.assertEqual(row['continuous_percentiles']['windows']['20']['raw_percentile'],50)
+        self.assertAlmostEqual(row['continuous_percentiles']['windows']['60']['raw_percentile'],100*10/60)
+        data['000300.SH']=data['000300.SH'][data['000300.SH'].trade_date.ne(days[0])]
+        history=actual_prepare('IF',3,meta,data,DAY,dividends=None)
+        apply(row,history)
+        self.assertIsNone(row['percentile_20'])
+        windows=row['continuous_percentiles']['windows']
+        self.assertEqual(windows['20']['raw_percentile'],50)
+        self.assertIsNone(windows['60']['raw_percentile'])
+        for key,value in (('pricing_day',days[-1]),('symbol','IF2611.CFE')):
+            unmatched={**row,key:value}
+            apply(unmatched,history)
+            self.assertIsNone(unmatched['continuous_percentiles']['windows']['20']['raw_percentile'])
+
     def test_unavailable_current_preserves_stale_or_pair_reason_without_inventing_date_mismatch(self):
         meta=metadata();history=prepare('IF',3,meta,daily_data(meta),DAY)
         for reason in ('陈旧/缓存行情','期现源时间不同步','缺少有效行情'):

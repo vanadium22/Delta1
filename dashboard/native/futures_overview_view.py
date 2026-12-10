@@ -48,29 +48,45 @@ class FuturesCard(Panel):
             self.badge.setAlignment(Qt.AlignmentFlag.AlignRight);head.addWidget(self.heading,3);head.addWidget(self.badge,2)
         self.box.addLayout(head)
         if not compact:self.box.addWidget(self.price)
-        self.values=[];self.captions=[]
-        for title in ('去分红基差','去分红年化基差','较昨日基差变化','20日年化分位','60日年化分位'):
-            line=QHBoxLayout();caption=lab(title,15 if compact else 17,MUTED);value=lab('—',self.value_size,TEXT,True)
-            value.setAlignment(Qt.AlignmentFlag.AlignRight);line.addWidget(caption,1);line.addWidget(value,1)
-            if compact and len(self.values)>=2:
-                caption.setParent(self);value.setParent(self);caption.hide();value.hide()
-            else:self.box.addLayout(line)
-            self.values.append(value);self.captions.append(caption)
-        self.basis_value,self.annual_value,self.previous_value,self.rank_value,self.rank60_value=self.values
+        grid=QGridLayout();grid.setHorizontalSpacing(4);grid.setVerticalSpacing(0 if compact else 3)
+        self.adjusted_heading=lab('去分红',14 if compact else 17,ACCENT,True)
+        self.raw_heading=lab('实际',14 if compact else 17,ACCENT,True)
+        for col,heading in enumerate((self.adjusted_heading,self.raw_heading),1):
+            heading.setAlignment(Qt.AlignmentFlag.AlignRight);grid.addWidget(heading,0,col)
+            grid.setColumnStretch(col,5)
+        grid.setColumnStretch(0,2 if not compact else 3)
+        self.adjusted_values={};self.raw_values={}
+        for line,(key,title) in enumerate((('points','基差'),('annual','年化'),(20,'20日分位'),(60,'60日分位')),1):
+            grid.addWidget(lab(title,13 if compact else 16,MUTED),line,0)
+            for col,labels in enumerate((self.adjusted_values,self.raw_values),1):
+                value=lab('—',self.value_size,TEXT,True)
+                value.setAlignment(Qt.AlignmentFlag.AlignRight);grid.addWidget(value,line,col)
+                labels[key]=value
+        self.box.addLayout(grid)
+        self.basis_value,self.annual_value=self.adjusted_values['points'],self.adjusted_values['annual']
+        self.rank_value,self.rank60_value=self.adjusted_values[20],self.adjusted_values[60]
+        self.previous_value=lab('—',self.value_size,TEXT,True)
+        self.previous_value.setAlignment(Qt.AlignmentFlag.AlignRight)
+        if compact:
+            self.previous_value.setParent(self);self.previous_value.hide()
+        else:
+            line=QHBoxLayout();line.addWidget(lab('较昨日去分红基差变化',17,MUTED),3)
+            line.addWidget(self.previous_value,2);self.box.addLayout(line)
         self.window_dates={};self.means={};self.medians={}
         if compact:
             grid=QGridLayout();grid.setContentsMargins(0,1,0,0);grid.setHorizontalSpacing(5);grid.setVerticalSpacing(0)
-            grid.addWidget(lab('窗口',12,MUTED),0,0)
-            for col,length in enumerate((20,60),1):
-                heading=lab(str(length)+'日',14,ACCENT,True);heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                dates=lab('日期待核验',10,MUTED);dates.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.window_dates[length]=dates;grid.addWidget(heading,0,col);grid.addWidget(dates,1,col)
-            for row,title in ((2,'分位'),(3,'avg'),(4,'中位')):grid.addWidget(lab(title,12,MUTED),row,0)
-            for col,(length,rank) in enumerate(((20,self.rank_value),(60,self.rank60_value)),1):
-                rank.setAlignment(Qt.AlignmentFlag.AlignCenter);grid.addWidget(rank,2,col)
+            for col,(title,stretch) in enumerate((('去分红年化',5),('均值',3),('中位',3))):
+                heading=lab(title,12,MUTED);grid.setColumnStretch(col,stretch)
+                if col:heading.setAlignment(Qt.AlignmentFlag.AlignRight)
+                grid.addWidget(heading,0,col)
+            for line,length in enumerate((20,60),1):
+                period=QHBoxLayout();period.setSpacing(3)
+                period.addWidget(lab(str(length)+'日',13,ACCENT,True),1)
+                dates=lab('日期待核验',11,MUTED);period.addWidget(dates,3)
+                self.window_dates[length]=dates;grid.addLayout(period,line,0)
                 avg=lab('—',16,TEXT,True);middle=lab('—',16,TEXT,True)
-                for widget in (avg,middle):widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                grid.addWidget(avg,3,col);grid.addWidget(middle,4,col);self.means[length]=avg;self.medians[length]=middle
+                for widget in (avg,middle):widget.setAlignment(Qt.AlignmentFlag.AlignRight)
+                grid.addWidget(avg,line,1);grid.addWidget(middle,line,2);self.means[length]=avg;self.medians[length]=middle
             self.box.addLayout(grid)
         self.dividend_note=lab('分红来源待核验',12 if compact else 14,MUTED);self.box.addWidget(self.dividend_note)
         self.clock=lab('',14,MUTED);self.clock.setParent(self);self.clock.hide();self.setMinimumHeight(222 if compact else 318)
@@ -79,6 +95,11 @@ class FuturesCard(Panel):
 
     def render(self,row,position):
         view=row.get('basis_display') or row
+        raw_view=row if row.get('raw_basis_points') is not None else view
+        for heading,source,title in ((self.adjusted_heading,view,'去分红'),(self.raw_heading,raw_view,'实际')):
+            saved=source.get('saved') or source.get('display_saved')
+            heading.setText(title+('·沿用' if saved else ''))
+            heading.setToolTip(title+'基差源 '+stamp(source.get('basis_source_at')))
         self.row=row;self.heading.setText(row.get('symbol','待合约').replace('.CFE',''))
         slot_label=f'0{position} · '+SLOTS[position] if row.get('slot_verified',True) else '档位待核验'
         self.badge.setText(((row.get('root') or '')+' ' if self.compact else '')+slot_label)
@@ -92,28 +113,15 @@ class FuturesCard(Panel):
             put(widget,numeric(view.get(key),digits,True,suffix),color=ink(view.get(key)),size=self.value_size,bold=True)
             widget.setToolTip((view.get('basis_reason') or '待有效同步期现报价')+'\n'+input_summary(view))
         self.previous_value.setToolTip('同一实际合约较准确上一交易日收盘；分别使用各时点D，单位点。前日 '+str(view.get('basis_prev_day') or '待核验'))
-        history=view.get('continuous_percentiles') or {}
+        raw_formula='实际基差 = F − S；实际年化 = (F − S) / S × 365 / T × 100%'
+        for key,field,digits,suffix in (('points','raw_basis_points',1,'点'),('annual','raw_annual_pct',2,'%')):
+            widget=self.raw_values[key];value=raw_view.get(field)
+            put(widget,numeric(value,digits,True,suffix),color=ink(value),size=self.value_size,bold=True)
+            widget.setToolTip(raw_formula+'\n'+input_summary(raw_view))
         min_days=row.get('min_annual_days',1)
-        for i,(length,widget) in enumerate(((20,self.rank_value),(60,self.rank60_value)),3):
-            widget.show()
-            if not self.compact:self.captions[i].show()
-            result=history.get('windows',{}).get(str(length),{});rank=result.get('percentile')
-            missing=result.get('missing',[])
-            label=(numeric(rank,1,suffix='%') if rank is not None else '缺映射' if any(r['reason']=='mapping_missing' for r in missing) else
-                '缺分红' if any(r['reason']=='dividend_missing' for r in missing) else '缺收盘' if missing else f'T<{min_days}' if view.get('days') is not None and view['days']<min_days else '待年化行情')
-            widget.setText(label)
-            color,strength=percentile_color(rank)
-            widget.setStyleSheet(f'background:transparent;color:{color};font-size:{21 if self.compact else self.value_size}px;font-weight:{700 if strength>=.4 else 500};')
-            widget.setToolTip(str(history.get('alias') or f'0{position}')+' · 去分红年化基差\n'+str(result.get('start') or '—')+' 至 '+str(result.get('end') or '—')+
-                f"\n有效 {result.get('samples',0)}/{result.get('expected_eligible',length)}；规则排除 {result.get('excluded',0)} 日"+
-                '\n'+(result.get('reason') or '等待当前连续档位分位资料，旧版具体合约分位不混用'))
-            if missing:
-                details=['\n缺项日期/标的：']
-                for item in missing[:8]:
-                    symbols=item.get('missing_symbols') or [item.get('symbol') or '待映射']
-                    details.append(str(item.get('day') or '待日期')+'  '+', '.join(str(s) for s in symbols))
-                if len(missing)>8:details.append('其余 '+str(len(missing)-8)+' 日见导出诊断')
-                widget.setToolTip(widget.toolTip()+'\n'+'\n'.join(details))
+        for length,widget in ((20,self.rank_value),(60,self.rank60_value)):
+            result=self.render_rank(widget,view,length,position,min_days)
+            self.render_rank(self.raw_values[length],raw_view,length,position,min_days,unadjusted=True)
             if self.compact:
                 start=result.get('start');end=result.get('end')
                 self.window_dates[length].setText((start[5:].replace('-','/')+'–'+end[5:].replace('-','/')) if start and end else '日期待核验')
@@ -137,6 +145,33 @@ class FuturesCard(Panel):
             ('\n沿用 '+view['dividend_inherited_from'] if view.get('dividend_inherited_from') else '')+
             '\n分红生效 '+str(view.get('dividend_effective_from') or '—')+'；精度 '+str(view.get('dividend_precision') or '—')+
             '\n'+str(view.get('percentile_start') or '—')+' 至 '+str(view.get('percentile_end') or '—'))
+
+    def render_rank(self,widget,source,length,position,min_days,*,unadjusted=False):
+        history=source.get('continuous_percentiles') or {}
+        result=history.get('windows',{}).get(str(length),{})
+        days=source.get('days');missing=result.get('missing',[])
+        if unadjusted:
+            rank=result.get('raw_percentile');samples=result.get('raw_samples',0)
+            missing=[item for item in missing if item['reason']!='dividend_missing']
+            title='实际年化基差';reason='按实际年化排名，排除当前定价日，等值半权。'
+        else:
+            rank=result.get('percentile');samples=result.get('samples',0)
+            title='去分红年化基差';reason=result.get('reason') or '等待当前连续档位分位资料'
+        label=(numeric(rank,1,suffix='%') if rank is not None else '缺映射' if any(r['reason']=='mapping_missing' for r in missing) else
+            '缺分红' if any(r['reason']=='dividend_missing' for r in missing) else '缺收盘' if missing else
+            f'T<{min_days}' if days is not None and days<min_days else '—')
+        widget.setText(label)
+        color,strength=percentile_color(rank)
+        widget.setStyleSheet(f'background:transparent;color:{color};font-size:{21 if self.compact else self.value_size}px;font-weight:{700 if strength>=.4 else 500};')
+        details=[str(history.get('alias') or f'0{position}')+' · '+title,
+                 str(result.get('start') or '—')+' 至 '+str(result.get('end') or '—'),
+                 f"有效 {samples}/{result.get('expected_eligible',length)}；规则排除 {result.get('excluded',0)} 日",reason]
+        for item in missing[:8]:
+            symbols=item.get('missing_symbols') or [item.get('symbol') or '待映射']
+            details.append(str(item.get('day') or '待日期')+'  '+', '.join(map(str,symbols)))
+        if len(missing)>8:details.append('其余 '+str(len(missing)-8)+' 日见导出诊断')
+        widget.setToolTip('\n'.join(details))
+        return result
 
 
 class VolumeDistribution(QWidget):

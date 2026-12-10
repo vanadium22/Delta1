@@ -1,4 +1,11 @@
 {
+  "overview_unadjusted_basis_20261210": {
+    "pages": ["概览", "股指期货"],
+    "raw_basis_points": "F - S",
+    "raw_annual_percent": "100 * (F - S) / S * 365 / T",
+    "rank_windows_trading_days": [20, 60],
+    "company_acceptance": "pending"
+  },
   "colleague_wind_pkey_20261130": {
     "scope": "Dashboard overview daily Wind PKEY cutover",
     "source_start": "2026-11-10",

@@ -157,8 +157,9 @@ def render_pages(snapshot):
         rows = [[" + ".join(map(str, lines)),
                  *[money(v) if len(lines) > 1 and isinstance(v, str) and number(v) is not None else v for v in row]]
                 for lines, row in zip(sources, view["values"])]
+        related = {*range(pnl["row"] + 1, pnl["row"] + 5), *view.get("extra_related_rows", ())}
         body += table(["原行号", *view["headers"]], rows, 0,
-                      related={i for i, r in enumerate(view["rows"]) if pnl["row"] < r <= pnl["row"] + 4},
+                      related={i for i, r in enumerate(view["rows"]) if r in related and r not in view["total_rows"]},
                       totals={i for i, r in enumerate(view["rows"]) if r in view["total_rows"]})
         body += '<p class="note">来源：' + escape(snapshot["sources"]["pnl"]["name"]) + ' / 累积盈亏统计；原始行号见表。读取Excel保存缓存，不重算公式。</p>'
         body += '<p class="note">' + escape('；'.join(pnl["notes"])) + '</p>'

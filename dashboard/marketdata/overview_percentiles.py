@@ -1,4 +1,4 @@
-"""00/01/02/03 dated slots: Excel-style dividend-adjusted simple annual windows.
+"""00/01/02/03 dated slots: unadjusted and dividend-adjusted simple annual windows.
 
 This is an overview distribution, separate from v6 A02's concrete-contract b.
 No network, future-day close or back-adjusted continuous price. Each historical
@@ -72,10 +72,12 @@ def prepare(root,slot,metadata,daily,day,*,dividends=None,cache=None,current_day
         tables[SPOTS[root]] = final_rows(daily.get(SPOTS[root]))
     spot = tables[SPOTS[root]]
     for item in rows:
-        symbol=item['symbol'];item['annual_pct']=None;item['dividend_estimated_zero']=False
+        symbol=item['symbol'];item['annual_pct']=None;item['raw_annual_pct']=None;item['dividend_estimated_zero']=False
         if item['reason']:continue
         if symbol not in tables:tables[symbol]=final_rows(daily.get(symbol))
         f=tables[symbol].get(item['day'],{});s=spot.get(item['day'],{})
+        item['raw_annual_pct']=calculate(f.get('close'),s.get('close'),0,item['days'],
+                                         min_annual_days=min_annual_days)['annual_pct']
         item['http_session_inferred']=any(r.get('source_date_basis')=='corroborated_live_session' for r in (f,s))
         record=historical_dividend(dividends,symbol,item['day']);dividend=record.get('points')
         item['dividend_points']=dividend
@@ -116,12 +118,15 @@ def compile_windows(history):
     for length in WINDOWS:
         rows=history['rows'][-length:]
         excluded=[r for r in rows if r['excluded']]
-        missing=[r for r in rows if not r['excluded'] and r['annual_pct'] is None]
-        good=[r for r in rows if not r['excluded'] and r['annual_pct'] is not None]
-        zeros=[r for r in rows if not r['excluded'] and r.get('dividend_estimated_zero')]
+        eligible=[r for r in rows if not r['excluded']]
+        missing=[r for r in eligible if r['annual_pct'] is None]
+        good=[r for r in eligible if r['annual_pct'] is not None]
+        zeros=[r for r in eligible if r.get('dividend_estimated_zero')]
         estimates=[r for r in good if r.get('dividend_estimated')]
         inferred=[r for r in good if r.get('http_session_inferred')]
         values=sorted(float(r['annual_pct']) for r in good)
+        raw_values = sorted(r['raw_annual_pct'] for r in eligible if r.get('raw_annual_pct') is not None)
+        raw_complete = len(rows) == length and len(raw_values) == len(eligible) and len(raw_values) >= 2
         available=len(rows)==length and not missing and len(values)>=2
         counts={kind:sum(r['reason']==kind for r in missing) for kind in ('dividend_missing','future_close_missing','index_close_missing','mapping_missing')}
         missing_reason='；'.join(title+str(counts[k])+'日' for k,title in [('dividend_missing','分红缺'),('future_close_missing','期货收盘缺'),('index_close_missing','指数收盘缺'),('mapping_missing','映射缺')] if counts[k])
@@ -130,6 +135,7 @@ def compile_windows(history):
         if estimates:suffix+='；前序借用或历史插值 '+str(len(estimates))+'日'
         if inferred:suffix+='；HTTP连续盘中核验昨收 '+str(len(inferred))+'日（日期推定）'
         static=dict(mean=mean(values) if available else None,median=median(values) if available else None,
+            raw_samples=len(raw_values),raw_complete=raw_complete,
             samples=len(good),calendar_days=length,expected_eligible=length-len(excluded),excluded=len(excluded),complete=available,
             estimated=bool(zeros or estimates),zero_dividend_count=len(zeros),zero_dividend_dates=[r['day'] for r in zeros],
             zero_dividend_rows=[dict(day=r['day'],symbol=r['symbol']) for r in zeros],
@@ -141,23 +147,25 @@ def compile_windows(history):
             start=rows[0]['day'] if rows else None,end=rows[-1]['day'] if rows else None,missing_counts=counts,
             missing=[dict(day=r['day'],symbol=r['symbol'],reason=r['reason'],missing_symbols=r.get('missing_symbols',[])) for r in missing],
             excluded_dates=[r['day'] for r in excluded])
-        compiled[str(length)]=(values,static,missing_reason,suffix,
+        compiled[str(length)]=(values,raw_values,static,missing_reason,suffix,
             f'前{length}交易日窗口；排除当前日，等值半权，已知T<{min_days}日另列排除')
     return compiled
 
 
-def evaluate(history,current_annual,current_symbol,*,current_reason=None,compiled=None):
+def evaluate(history,current_annual,current_symbol,*,current_reason=None,current_raw_annual=None,compiled=None):
     output={k:v for k,v in history.items() if k!='rows'}
     output['min_annual_days']=history.get('min_annual_days',5);output['windows']={}
     current=raw(current_annual).value
+    raw_current=raw(current_raw_annual).value
     matches=history['current_symbol']==current_symbol and not history['current_mapping_error']
-    for length,(values,static,missing_reason,suffix,normal_reason) in (compiled or compile_windows(history)).items():
+    for length,(values,raw_values,static,missing_reason,suffix,normal_reason) in (compiled or compile_windows(history)).items():
         pct=rank_in_sorted(values,current) if static['complete'] and matches and current is not None else None
         reason=(missing_reason if static['missing'] else
                 '当前连续档位合约映射不完整' if not matches else
                 current_reason or '当前年化基差不可用' if current is None else
                 '有效年化样本不足' if not static['complete'] else normal_reason)
-        output['windows'][length]=dict(static,percentile=pct,reason=reason+suffix)
+        raw_rank = rank_in_sorted(raw_values,raw_current) if static['raw_complete'] and matches and raw_current is not None else None
+        output['windows'][length]=dict(static,percentile=pct,reason=reason+suffix,raw_percentile=raw_rank)
     return output
 
 
@@ -170,7 +178,7 @@ def apply(row,history,*,compiled=None):
     unavailable_current=not row.get('pricing_day') and raw(row.get('annual_pct')).value is None
     reason=(row.get('basis_reason') or '当前年化基差不可用') if same_day or unavailable_current else '当前价格的定价日不匹配目标交易日；保留原源时'
     value=evaluate(history,row.get('annual_pct') if same_day else None,row['symbol'],
-        current_reason=reason,compiled=compiled)
+        current_reason=reason,current_raw_annual=row.get('raw_annual_pct') if same_day else None,compiled=compiled)
     row['continuous_percentiles']=value
     for length in WINDOWS:row['percentile_'+str(length)]=value['windows'][str(length)]['percentile']
     short=value['windows']['20']

@@ -39,7 +39,7 @@ def compact_quote(row):
 
 
 def basis_bundle(row):
-    keys=('symbol','slot','slot_verified','root','expiry','days','pricing_day','pricing_at','annual_pct','raw_basis_points','continuous_percentiles','min_annual_days')
+    keys=('symbol','slot','slot_verified','root','expiry','days','pricing_day','pricing_at','annual_pct','raw_basis_points','raw_annual_pct','continuous_percentiles','min_annual_days')
     return compact_quote({k:v for k,v in row.items() if k in keys or k.startswith(('basis_','dividend_','percentile_'))})
 
 
@@ -55,9 +55,9 @@ def preserve_basis(row,old,now,*,min_annual_days=1):
     days=row.get('days')
     excluded=days is not None and days<min_annual_days
     if excluded:
-        row.update(annual_pct=None,percentile=None,percentile_20=None,percentile_60=None)
+        row.update(annual_pct=None,raw_annual_pct=None,percentile=None,percentile_20=None,percentile_60=None)
         for window in ((row.get('continuous_percentiles') or {}).get('windows') or {}).values():
-            window.update(percentile=None,reason=f'当前剩余T<{min_annual_days}，规则排除')
+            window.update(percentile=None,raw_percentile=None,reason=f'当前剩余T<{min_annual_days}，规则排除')
         current=basis_bundle(row)
     valid=finite(row.get('basis_points')) and (finite(row.get('annual_pct')) or excluded)
     if valid:return current
@@ -65,9 +65,9 @@ def preserve_basis(row,old,now,*,min_annual_days=1):
         display=deepcopy(previous)
         display.update(saved=True,current_reason=row.get('basis_reason'),current_source_at=row.get('source_at'))
         if excluded:
-            display.update(days=days,annual_pct=None,percentile=None,percentile_20=None,percentile_60=None)
+            display.update(days=days,annual_pct=None,raw_annual_pct=None,percentile=None,percentile_20=None,percentile_60=None)
             for window in display.get('continuous_percentiles',{}).get('windows',{}).values():
-                window.update(percentile=None,reason=f'当前剩余T<{min_annual_days}，规则排除')
+                window.update(percentile=None,raw_percentile=None,reason=f'当前剩余T<{min_annual_days}，规则排除')
         row['basis_display']=display
     return previous if finite(previous.get('basis_points')) else current if valid else {}
 

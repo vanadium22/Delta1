@@ -4,6 +4,8 @@
 
 ## 当前模块
 
+2026-12-10 更新了 D1 日报 PnL1 的境内指数互换台黄色明细，以及指数 Delta1 看板概览和股指期货页的实际基差、年化和 20/60 日分位。公司更新后可在日报首图和两个看板页面核对。[日报交接](script_making/PROJECT_HANDOFF.md) · [看板交接](dashboard/PROJECT_HANDOFF.md)
+
 | 模块 | 职责 | 交接 |
 |---|---|---|
 | dashboard | 蓝白市场概览、数据编排；研究页暂停，32项源码及Excel保留 | [看板交接](dashboard/PROJECT_HANDOFF.md) |

@@ -106,7 +106,7 @@ def calculation_preview(config,local_root,now,repo,frozen,*,equity_snapshot=None
     state=MarketOverviewEngine(model).snapshot(now=now,equity_snapshot=equity_snapshot)
     fields=('symbol','slot','price','source_at','received_at','display_kind','status','basis_kind','pricing_day','pricing_at',
         'basis_future_price','basis_spot_price','basis_future_source_at','basis_spot_source_at','expiry','days','min_annual_days',
-        'basis_points','raw_basis_points','annual_pct','basis_reason','dividend_points','dividend_snapshot','dividend_inherited_from',
+        'basis_points','raw_basis_points','raw_annual_pct','annual_pct','basis_reason','dividend_points','dividend_snapshot','dividend_inherited_from',
         'dividend_source_contract','dividend_source_kind','dividend_file_sha256','dividend_effective_from','dividend_revision','dividend_precision','dividend_carried_forward',
         'percentile_20','percentile_60','percentile_reason','continuous_percentiles','basis_display')
     return dict(scope='actual_page_engine_preview_not_running_UI',ui_application_verified=False,network_requested=False,
