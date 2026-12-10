@@ -206,7 +206,8 @@ def value_days(root, days, selected, targets, baseline, config, funding, no_wind
 
 
 def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
-                   only_day=False, log_detail=False, allow_fallback=False, include_positions=True):
+                   only_day=False, log_detail=False, allow_fallback=False, include_positions=True,
+                   business_calendar=()):
     funding = funding_config(config, root / "inputs" / "账户总权益.xlsx")
     trading_dates = set(days) | {BASE_DAY}
     dated_inputs = funding["movements"].keys() | funding["equity"].keys()
@@ -285,6 +286,10 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
         print(f"账户收益数据：{series_path}", flush=True)
         for path in images:
             print(f"收益图：{path}", flush=True)
+        if include_positions and any(day >= REPORTING_START for day in business_calendar):
+            from .supplemental import publish_supplemental
+
+            publish_supplemental(REPO, root, outputs, business_calendar, facts, config, no_wind, report_state)
     save(root, cache)
     atomic_json(report_state_path, report_state)
     print(f"账户报表：{outputs / ('场内账户_' + days[-1] + '.xlsx')}", flush=True)
@@ -410,7 +415,7 @@ def run(args, root, outputs, now):
     account_day, positions = export_reports(root, outputs, days, {target} if args.only_day else set(days), baseline,
                                             config, args.no_wind, only_day=args.only_day, allow_fallback=automatic,
                                             log_detail=getattr(args, "wind_log_detail", False),
-                                            include_positions=not args.skip_strategy)
+                                            include_positions=not args.skip_strategy, business_calendar=report_calendar)
     if not (args.only_day or args.skip_strategy):
         from .index_enhancement import publish_index_enhancement
 

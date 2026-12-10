@@ -315,7 +315,7 @@ def review_flow_day(path, day, records):
         identifier = str(row["id"]).strip()
         if before.get(identifier) == after[identifier]:
             continue
-        if not row.get("tradeAccount") and accounts.get(identifier) in ACCOUNT_IDS:
+        if not str(row.get("tradeAccount") or "").strip() and str(accounts.get(identifier) or "").strip() in ACCOUNT_IDS:
             raise ValueError("更正流水缺少原已确认交易账户。")
         changed.append({field: row.get(field) for field in FLOW_COLUMNS})
     check = Ledger({"positions": []}).advance(day, None, changed)

@@ -6,6 +6,7 @@ import re
 from script_making.downloads import report_day
 
 from .ledger import ZERO, total
+from .swap_report import settlement_currency
 
 
 LONG, SHORT = "多头", "空头"
@@ -45,9 +46,10 @@ def index_position(row, amounts, side):
     quantity, factor, principal, market = map(decimal_value, (row[QUANTITY], row.get(FACTOR),
                                                               row[PRINCIPAL], row.get(MARKET)))
     units = ZERO if quantity == ZERO else (abs(quantity * factor) if quantity is not None and factor and factor > 0 else None)
-    if str(row["交易货币"] or "").strip().upper() != "CNY":
-        units = principal = market = None
+    if settlement_currency(row) != "CNY":
         amounts = (None,) * len(amounts)
+    if str(row["交易货币"] or "").strip().upper() != "CNY":
+        principal = market = None
     settled = (units == principal == market == ZERO and all(value == ZERO for value in amounts[2:]))
     balance = total(amounts)
     return (str(row["标的物名称"] or "").strip(), side,

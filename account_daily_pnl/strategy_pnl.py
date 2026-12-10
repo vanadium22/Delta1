@@ -25,6 +25,7 @@ from shared_data.paths import DataPaths
 from .baseline import BASE_DAY
 from .ledger import ZERO, money, multiplier, total
 from .series import SERIES_FILENAME, load_series
+from .swap_report import EARNINGS_COLUMNS, SETTLEMENT_CURRENCY, settlement_currency
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -35,10 +36,10 @@ CONFIRMATION_PREFIX = "DOB"
 FUTURES, ETF, STOCK, INDEX_ETF, OTHER_ETF = GROUPS = (
     "股指期货", "全部ETF", "个股", "50/300/500/1000指数ETF", "其他ETF",
 )
-SNAPSHOT_VERSION = 3
+SNAPSHOT_VERSION = 4
 INDEXES = {"50": "上证50", "300": "沪深300", "500": "中证500", "1000": "中证1000"}
-REALIZED = ("已实现资产收益_结算货币", "已实现利率收益_结算货币")
-UNREALIZED = ("待实现资产收益_结算货币", "待实现利率收益_结算货币")
+REALIZED = EARNINGS_COLUMNS[:2]
+UNREALIZED = EARNINGS_COLUMNS[2:]
 FIELDS = ("交易对手名称", "起始日", "标的物代码", "标的物名称", "交易货币", *REALIZED, *UNREALIZED)
 SETTLED_FIELDS = ("标的名义数量", "标的名义本金额", "标的市值", "Delta（我方方向）",
                   "Delta金额（我方方向）", "待实现预付金返息", *UNREALIZED)
@@ -151,6 +152,10 @@ def summarize(path, *, include_rollover=False, include_positions=False):
             if header.count(field) != 1:
                 raise ReportError(f"{SHEET}第 2 行须有唯一的「{field}」列。")
         columns = {field: header.index(field) for field in required_fields}
+        if header.count(SETTLEMENT_CURRENCY) > 1:
+            raise ReportError(f"{SHEET}第 2 行须有唯一的「{SETTLEMENT_CURRENCY}」列。")
+        if SETTLEMENT_CURRENCY in header:
+            columns[SETTLEMENT_CURRENCY] = header.index(SETTLEMENT_CURRENCY)
         rollover_fields = ("合约编号", *SETTLED_FIELDS)
         rollover_columns = ({field: header.index(field) for field in rollover_fields}
                             if include_rollover and all(header.count(field) == 1 for field in rollover_fields)
@@ -184,8 +189,8 @@ def summarize(path, *, include_rollover=False, include_positions=False):
                 start = start.date() if isinstance(start, datetime) else date.fromisoformat(str(start).strip())
             except ValueError as exc:
                 raise ReportError(f"{SHEET}第 {row_number} 行「起始日」无效。") from exc
-            if str(row["交易货币"]).strip().upper() != "CNY":
-                raise ReportError(f"{SHEET}第 {row_number} 行的交易货币需要核对结算币种后再汇总。")
+            if settlement_currency(row) != "CNY":
+                raise ReportError(f"{SHEET}第 {row_number} 行的结算货币需要核对后再汇总。")
             if group == FUTURES and position_columns:
                 positions[code].append(futures_position(code, values, position_columns))
             earnings = amount(row, REALIZED, row_number), amount(row, UNREALIZED, row_number)

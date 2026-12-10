@@ -1,0 +1,115 @@
+"""Supplemental daily P&L tables used by full account runs."""
+
+from datetime import date
+import json
+import re
+import shutil
+
+from dashboard.marketdata.overview_windpy import executable as wind_executable
+from index_futures_basis.wind import WindProvider
+from shared_data.io import atomic_json
+
+from .daily_cache import digest
+from .ledger import STRATEGY_ACCOUNT, rounded, total
+from .reporting import REPORTING_START, chart_days, profit_rows
+from .sources import write_book
+
+
+BOOK_NAME = "补充业务收益.xlsx"
+ETF_CANDIDATE = re.compile(r"(?:5\d{5}\.SH|1[56]\d{4}\.SZ)")
+ACCOUNT_COLUMNS = ("交易日", "日净收益（元）", "累计净收益（元）", "排除的指数ETF", "状态")
+
+
+def index_etf(name, tracking):
+    text = str(name or "").strip().upper()
+    if not text:
+        return None
+    if "ETF联接" in text or ("ETF" not in text and "交易型开放式" not in text):
+        return False
+    if "主动" in text:
+        return False
+    if "交易型开放式指数" in text or (tracking and str(tracking).strip().upper() not in {"--", "N/A", "NONE", "0"}):
+        return True
+    return None
+
+
+def classifications(root, candidates, config, no_wind):
+    cache = root / "inputs" / "index_etf_classifications.json"
+    configured = config.get("index_etf_classification", {})
+    if (not isinstance(configured, dict)
+            or any(not ETF_CANDIDATE.fullmatch(code) or type(value) is not bool for code, value in configured.items())):
+        raise ValueError("index_etf_classification 应按完整基金代码配置 true（指数ETF）或 false（其他）。")
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        stored = saved["classifications"] if saved["version"] == 1 else {}
+        if not isinstance(stored, dict):
+            stored = {}
+    except (OSError, ValueError, KeyError, TypeError):
+        stored = {}
+    result = {code: value for code, value in stored.items() if type(value) is bool}
+    result.update(configured)
+    missing = sorted(candidates - result.keys())
+    executable = shutil.which(wind_executable(config, root)) if missing and not no_wind else None
+    if not executable:
+        return result
+    provider = WindProvider({"wind_python": executable, "wind_timeout_seconds": config.get("wind_timeout_seconds", 30)})
+    try:
+        lookup = provider.request("security_fields", codes=missing, fields=["sec_name", "fund_trackindexcode"])
+        updates = {}
+        for code in missing:
+            fields = lookup.get(code, {})
+            classification = index_etf(fields.get("sec_name"), fields.get("fund_trackindexcode"))
+            if classification is not None:
+                updates[code] = classification
+        if updates:
+            result.update(updates)
+            atomic_json(cache, {"version": 1, "classifications": {**stored, **updates}})
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"2602 指数 ETF 分类未完全取得：{exc}", flush=True)
+    finally:
+        provider.close()
+    return result
+
+
+def strategy_account_table(root, facts, calendar, start, config, no_wind):
+    days = chart_days(calendar, start)
+    figures = {day: next((row.get("strategy_pnl") for row in facts[day]["rows"]
+                         if row["account"] == STRATEGY_ACCOUNT), None) for day in days if day in facts}
+    candidates = {code for values in figures.values() if values for code in values if ETF_CANDIDATE.fullmatch(code)}
+    classification = classifications(root, candidates, config, no_wind)
+    rows = []
+    amounts, statuses, excluded = {}, {}, {}
+    for day in days:
+        values = figures.get(day)
+        if values is None:
+            statuses[day] = "场内流水、归属或估值待补。"
+            continue
+        skipped = sorted(code for code in values if classification.get(code))
+        excluded[day] = "、".join(skipped)
+        unknown = sorted(code for code in values if code in candidates and code not in classification)
+        if unknown:
+            statuses[day] = "基金类型待核：" + "、".join(unknown)
+            continue
+        amounts[day] = total([value for code, value in values.items() if code not in skipped])
+        if amounts[day] is None:
+            statuses[day] = "纳入统计的标的缺价。"
+    for row in profit_rows(days, amounts):
+        day = row["day"]
+        rows.append((date.fromisoformat(day), rounded(row["daily"]), rounded(row["cumulative"]),
+                     excluded.get(day), statuses.get(day, "")))
+    return "2602每日收益", ACCOUNT_COLUMNS, rows
+
+
+def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state):
+    from .desk_pnl import desk_tables
+
+    tables = [strategy_account_table(root, facts, calendar, REPORTING_START, config, no_wind),
+              *desk_tables(repo, calendar, REPORTING_START)]
+    formats = {field: "#,##0.00" for _, columns, _ in tables for field in columns if "（元）" in field}
+    path = outputs / BOOK_NAME
+    fingerprint = digest([(name, columns, [(day.isoformat(), *row) for day, *row in rows])
+                          for name, columns, rows in tables])
+    if report_state.get("_supplemental") != fingerprint or not path.is_file():
+        write_book(path, tables, number_formats=formats, filter_sheets={title for title, _, _ in tables})
+        report_state["_supplemental"] = fingerprint
+    print(f"补充业务收益：{path}", flush=True)

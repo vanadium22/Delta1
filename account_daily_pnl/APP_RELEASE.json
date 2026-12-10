@@ -1,6 +1,6 @@
 {
   "module": "account_daily_pnl",
-  "release_date": "2026-12-09",
+  "release_date": "2026-12-10",
   "release_stage": "company-acceptance",
   "performance_outputs": ["逐交易日统计.xlsx", "历史至今_账户收益.png", "目标年_账户收益.png"],
   "baseline": "2025-12-29",
@@ -15,7 +15,7 @@
   "company_daily_entry": "../收益统计.cmd",
   "handoff": "PROJECT_HANDOFF.md",
   "account_series": {"file": "account_daily_pnl.json", "schema_version": 1},
-  "strategy_contract_series": {"entry": "python -m account_daily_pnl.strategy_pnl", "file": "strategy_contract_pnl_YYYY-MM-DD.json", "schema_version": 3, "counterparty": "策略部交易台", "confirmation_prefix": "DOB"},
+  "strategy_contract_series": {"entry": "python -m account_daily_pnl.strategy_pnl", "file": "strategy_contract_pnl_YYYY-MM-DD.json", "schema_version": 4, "counterparty": "策略部交易台", "confirmation_prefix": "DOB"},
   "strategy_reconciliation_outputs": ["策略台PnL对账.xlsx", "策略台PnL对账.png", "策略台历史收益.png"],
   "strategy_reconciliation_chart": "daily and cumulative total returns above cumulative 5526-minus-Excel futures PnL, with the latest contract position differences",
   "strategy_reconciliation_bar_colors": {"profit": "red", "loss": "green"},
@@ -31,10 +31,11 @@
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",
   "swap_history_sync": {"status": "data/reports/swap/_index_enhancement_sync.json", "source_scan_seconds": 30, "file_seconds": 40, "run_seconds": 180},
   "index_enhancement": {"account": "5524", "source_sheet": "存续合约估值", "outputs": ["指数增强收益.png", "指数增强历史收益.png", "5524敞口占比.png", "index_enhancement_pnl.json"], "schema_version": 6, "all_hedges": "same-period OTC hedge PnL + 5524 net PnL", "history_start": "2026-03-04", "history_policy": "cache verified daily snapshots and fetch only new, missing or invalid dates", "direction_corrections": "restate verified contract history using the latest confirmed direction and record source rows", "cumulative_fallback": "chain comparable OTC closes from the first verified joint close", "fixed_history": "pending-source-workbook"},
-  "daily_checkpoint": {"file": "daily_cache.json", "schema_version": 1},
+  "daily_checkpoint": {"file": "daily_cache.json", "schema_version": 2},
+  "supplemental_pnl": {"workbook": "补充业务收益.xlsx", "start": "2026-12-01", "sheets": ["2602每日收益", "境内指数互换台", "境内期权对冲台"], "etf_overrides": "index_etf_classification"},
   "flow_review": {"default_trading_days": 10, "local_config_key": "flow_review_days", "window_option": "--flow-review-days", "date_option": "--refresh-flow-date", "range_option": "--refresh-flow-range", "revision_directory": "flows/_revisions/<trading-day>/", "manual_pending_exit_code": 2},
   "wind_log_detail_option": "--wind-log-detail",
-  "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 年内收益双图 + 5524敞口占比.png + 历史收益双图", "subject": "业务收益分拆 汇总-YYYY-MM-DD"},
+  "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 补充业务收益.xlsx + 年内收益双图 + 5524敞口占比.png + 历史收益双图", "subject": "业务收益分拆 汇总-YYYY-MM-DD"},
   "trade_summary": {"name": "三账户当日成交汇总", "schedule": "daily 15:30 Asia/Shanghai", "catch_up": false, "setup_entry": "trade-summary.cmd", "workbench_entry": "trade_summary.py", "output": "账户成交汇总_YYYY-MM-DD.xlsx", "workbook_style": "instrument-bands-and-side-colors", "gross_amount_sign": "buy-positive-sell-negative", "trader_breakdown": "count BCT trade rows by customize.operatorNo within each summary row"},
   "company_checks": ["收益互换与策略台共享日报的最新日期及修订", "5526 逐日合约持仓与名本差额、5524 分指数多空与汇总敞口", "年内和历史收益图、5524 敞口图实际日期与邮件预览", "策略台跨年结清调整及历史累计", "Wind 登录及缺价补录", "期货日终估值字段对账", "三账户基准资金及出入金覆盖确认"]
 }

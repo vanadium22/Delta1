@@ -3,6 +3,7 @@
   "wind_timeout_seconds": 30,
   "chart_start": "2026-12-01",
   "flow_review_days": 10,
+  "index_etf_classification": {},
   "accounts": {
     "2602": {"opening_equity": null, "cash_flows_confirmed_through": null},
     "5526": {"opening_equity": null, "cash_flows_confirmed_through": null},

@@ -24,6 +24,7 @@ REPO = Path(__file__).resolve().parents[1]
 VALUATION_SHEET = "存续合约估值"
 EARNINGS_COLUMNS = ("已实现资产收益_结算货币", "已实现利率收益_结算货币",
                     "待实现资产收益_结算货币", "待实现利率收益_结算货币")
+SETTLEMENT_CURRENCY = "结算货币"
 POSITION_COLUMNS = ("标的名义数量", "标的名义本金额")
 VALUATION_COLUMNS = ("合约编号", "标的物代码", "标的物名称", "交易对手名称", "我方资产方向",
                      "我方利率方向", "交易货币", *EARNINGS_COLUMNS, *POSITION_COLUMNS)
@@ -38,9 +39,17 @@ WORKBOOK_ERRORS = (OSError, ValueError, BadZipFile, InvalidFileException, KeyErr
 def valuation_columns(rows):
     header = tuple(cell.strip() if isinstance(cell, str) else cell for cell in next(rows, ()))
     invalid = [name for name in VALUATION_COLUMNS if header.count(name) != 1]
+    if header.count(SETTLEMENT_CURRENCY) > 1:
+        invalid.append(SETTLEMENT_CURRENCY)
     if invalid:
         raise ReportError(f"「{VALUATION_SHEET}」第 2 行缺少或重复字段：{'、'.join(invalid)}。")
-    return {name: header.index(name) for name in VALUATION_COLUMNS}
+    return {name: header.index(name) for name in (*VALUATION_COLUMNS, SETTLEMENT_CURRENCY)
+            if header.count(name) == 1}
+
+
+def settlement_currency(row):
+    value = str(row.get(SETTLEMENT_CURRENCY, row.get("交易货币")) or "").strip().upper()
+    return "CNY" if value in {"CNY", "RMB", "人民币"} else value
 
 
 def validate_swap(path, day):

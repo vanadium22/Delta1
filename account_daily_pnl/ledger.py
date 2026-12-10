@@ -11,6 +11,8 @@ from .baseline import ACCOUNTS, ACCOUNT_IDS
 ZERO = Decimal(0)
 FUTURES_MULTIPLIERS = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}
 NO_POSITION = (ZERO, ZERO)
+STRATEGY_ACCOUNT = "2602"
+STRATEGY_YEAR = "2026"
 POSITIONS = ("交易日", "账户", "标的", "期初多仓", "期初空仓", "期末多仓", "期末空仓", "期末净仓",
              "前日价格", "前日来源", "日终价格", "日终来源", "乘数", "买入金额", "卖出金额", "费用",
              "现金分红", "净市值或名义额", "单日盈亏", "成交估值费前盈亏", "状态")
@@ -97,6 +99,9 @@ class Day:
     cash_issues: dict
     book_issues: list
     fee_issues: set
+    legacy_before: dict
+    legacy_after: dict
+    legacy_cash: dict
 
     def valuation_keys(self):
         return ({(self.previous_date, code) for (_, code), legs in self.before.items() if net(legs)}
@@ -131,9 +136,14 @@ class Ledger:
         self.cumulative = defaultdict(Decimal)
         self.unresolved = defaultdict(set)
         self.unresolved_cash = defaultdict(set)
+        self.legacy = {}
 
     def advance(self, day, previous_day, rows):
         before = self.positions.copy()
+        if previous_day and previous_day[:4] < STRATEGY_YEAR <= day[:4]:
+            self.legacy = {code: legs for (account, code), legs in before.items() if account == STRATEGY_ACCOUNT}
+        legacy_before = self.legacy.copy()
+        legacy_cash = defaultdict(Decimal)
         moves = defaultdict(Movement)
         issues = defaultdict(list)
         identifiers = set()
@@ -143,22 +153,40 @@ class Ledger:
             if row["id"] in identifiers or not row["id"]:
                 raise ValueError(f"{day} 出现重复或空白流水 ID。")
             identifiers.add(row["id"])
-            account = ACCOUNT_IDS.get(row["tradeAccount"])
+            source_account = str(row["tradeAccount"] or "").strip()
+            account = ACCOUNT_IDS.get(source_account)
             if account is None:
-                if not row["tradeAccount"]:
+                if not source_account:
                     book_issues.append(f"{day} {row['instrumentId']} {row['type']} #{row['id']} 未提供交易账户。")
                 continue
             code = str(row["instrumentId"]).upper()
             kind = row["type"]
+            if row.get("_inferred_account"):
+                book_issues.append(f"{day} {code} {kind} #{row['id']} 原账号空白。按唯一账户分红及后续平仓数量核对归入 {account}。")
             try:
                 if row["currencyCode"] != "CNY":
                     raise ValueError("未配置非人民币流水。")
                 if kind == "TRADE":
-                    self.trade(account, code, row, moves[account, code])
+                    old_short = self.positions.get((account, code), NO_POSITION)[1]
+                    self.trade(account, code, row, moves[account, code], legacy_cash)
+                    if (account == STRATEGY_ACCOUNT and not code.endswith(".CFE")
+                            and (row["direction"], row["openClose"]) == ("SELLER", "CLOSE")
+                            and self.positions.get((account, code), NO_POSITION)[1] > old_short):
+                        message = f"{day} {code} 平仓卖出量超过可用持仓，需核对基准或缺少归属的流水。"
+                        issues[account].append(message)
+                        self.unresolved[account].add(message)
                 elif kind == "DIVIDEND":
-                    self.dividend(row, moves[account, code])
+                    movement = moves[account, code]
+                    previous_cash = movement.cash
+                    self.dividend(row, movement)
+                    if account == STRATEGY_ACCOUNT and code in self.legacy:
+                        legacy_cash[code] += (movement.cash - previous_cash) * self.legacy_fraction(code)
                 elif kind == "BONUS":
+                    fraction = self.legacy_fraction(code) if account == STRATEGY_ACCOUNT else ZERO
                     self.bonus(account, code, row)
+                    if fraction:
+                        long, short = self.legacy[code]
+                        self.legacy[code] = long + money(row["dealAmount"]) * fraction, short
                 else:
                     raise ValueError(f"尚未核实流水类型 {kind} 的入账方式。")
             except ValueError as exc:
@@ -176,9 +204,13 @@ class Ledger:
         return Day(day, previous_day, before, self.positions.copy(), dict(moves), dict(self.cumulative),
                    dict(issues), {account: tuple(sorted(messages)) for account, messages in self.unresolved.items()},
                    {account: tuple(sorted(messages)) for account, messages in self.unresolved_cash.items()},
-                   book_issues, fee_issues)
+                   book_issues, fee_issues, legacy_before, self.legacy.copy(), dict(legacy_cash))
 
-    def trade(self, account, code, row, move):
+    def legacy_fraction(self, code):
+        full = self.positions.get((STRATEGY_ACCOUNT, code), NO_POSITION)[0]
+        return self.legacy.get(code, NO_POSITION)[0] / full if full > ZERO else ZERO
+
+    def trade(self, account, code, row, move, legacy_cash=None):
         qty, side, flag, gross, fee = trade_amounts(code, row)
         long, short = self.positions.get((account, code), NO_POSITION)
         if code.endswith(".CFE"):
@@ -195,6 +227,19 @@ class Ledger:
         else:
             holding = long - short + (qty if side == "BUYER" else -qty)
             long, short = max(ZERO, holding), max(ZERO, -holding)
+        if account == STRATEGY_ACCOUNT and code in self.legacy and legacy_cash is not None:
+            original = self.positions.get((account, code), NO_POSITION)
+            closed_leg = int(side == "BUYER")
+            closed = max(ZERO, original[closed_leg] - (long, short)[closed_leg])
+            bottom = list(self.legacy[code])
+            from_bottom = min(bottom[closed_leg], closed)
+            if from_bottom:
+                bottom[closed_leg] -= from_bottom
+                self.legacy[code] = tuple(bottom)
+                if not any(bottom):
+                    del self.legacy[code]
+                cash = gross if side == "SELLER" else -gross
+                legacy_cash[code] += (cash - fee) * from_bottom / qty
         if (long, short) == NO_POSITION:
             self.positions.pop((account, code), None)
         else:
@@ -234,6 +279,10 @@ def total(values):
 
 def rounded(value):
     return None if value is None else value.quantize(Decimal("0.01"))
+
+
+def position_value(quantity, price, factor):
+    return ZERO if not quantity else (None if price is None or factor is None else quantity * price * factor)
 
 
 def account_equity(day, account, funding, baseline, net_values, cash, reliable):
@@ -288,6 +337,7 @@ def report(day, ledger, baseline, prices, funding):
         unknown_replay = day.persistent_issues.get(account, ())
         unresolved_prices = 0
         mixed_futures = False
+        strategy_pnl = {}
         for key in positions:
             code = key[1]
             before = day.before.get(key, NO_POSITION)
@@ -300,11 +350,17 @@ def report(day, ledger, baseline, prices, funding):
                 factor = multiplier(code)
             except ValueError:
                 factor = None
-            prev_value = ZERO if not net(before) else (None if previous[0] is None or factor is None
-                                                       else net(before) * previous[0] * factor)
-            end_value = ZERO if not net(after) else (None if current[0] is None or factor is None
-                                                    else net(after) * current[0] * factor)
+            prev_value = position_value(net(before), previous[0], factor)
+            end_value = position_value(net(after), current[0], factor)
             pnl = None if prev_value is None or end_value is None else end_value - prev_value + move.cash
+            if account == STRATEGY_ACCOUNT and day.date[:4] >= STRATEGY_YEAR:
+                active_before = net(before) - net(day.legacy_before.get(code, NO_POSITION))
+                active_after = net(after) - net(day.legacy_after.get(code, NO_POSITION))
+                cash = move.cash - day.legacy_cash.get(code, ZERO)
+                if active_before or active_after or cash:
+                    opening = position_value(active_before, previous[0], factor)
+                    closing = position_value(active_after, current[0], factor)
+                    strategy_pnl[code] = None if opening is None or closing is None else closing - opening + cash
             state = []
             if pnl is None or after != NO_POSITION and current[0] is None:
                 unresolved_prices += 1
@@ -375,6 +431,8 @@ def report(day, ledger, baseline, prices, funding):
             "pnl_source": "结算权益差" if statement_pnl is not None else "成交估值" if modeled_pnl is not None else None,
             "equity_source": equity_source, "prior_source": prior_source, "status": "；".join(issues),
         })
+        if account == STRATEGY_ACCOUNT:
+            overview[-1]["strategy_pnl"] = strategy_pnl if reliable else None
         checks.extend((day.date, account, message) for message in issues)
         checks.extend((day.date, account, message) for message in unknown_replay if message not in issues)
     return overview, details, checks

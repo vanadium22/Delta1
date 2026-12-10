@@ -1,0 +1,136 @@
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from openpyxl import Workbook, load_workbook
+
+from .baseline import ACCOUNTS, BASE_DAY
+from .daily_cache import resume, save
+from .desk_pnl import DESKS, desk_tables
+from .flow_accounts import day_evidence, infer_accounts
+from .ledger import Ledger, report
+from .sources import read_source, write_source
+from .supplemental import BOOK_NAME, classifications, index_etf, publish_supplemental, strategy_account_table
+from .test_account_daily_pnl import record
+
+
+class SupplementalTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def test_attribution_restarts_at_first_unassigned_day_and_leaves_source_intact(self):
+        dates = ("2026-05-11", "2026-07-07", "2026-10-20", "2026-12-02", "2026-12-03")
+        buy = {**record(dates[0], "buy", "BUYER", 100, 10, fee=0), "tradeAccount": None}
+        dividend = {**record(dates[1], "dividend", "SELLER", 0, 0, flag="CLOSE", fee=0),
+                    "type": "DIVIDEND", "dealBalance": 10, "dealBalanceWithFee": 10}
+        bonus = {**record(dates[2], "bonus", "BUYER", 40, 0, fee=0), "tradeAccount": None, "type": "BONUS"}
+        sell = record(dates[3], "sale", "SELLER", 140, 9, flag="CLOSE")
+        reopen = record(dates[4], "reopen", "BUYER", 3, 11)
+        baseline = {"day": BASE_DAY, "positions": []}
+        for day, row in zip(dates, (buy, dividend, bonus, sell, reopen)):
+            write_source(self.root / "flows" / f"{day}.xlsx", "flow", day, [row])
+        _, before_sales = resume(self.root, list(dates[:3]), baseline)
+        self.assertFalse(before_sales["days"][dates[0]]["assignments"])
+        save(self.root, before_sales)
+        ledger, updated = resume(self.root, list(dates), baseline)
+        self.assertEqual(updated["days"][dates[0]]["assignments"], {"buy": ACCOUNTS["2602"]})
+        self.assertEqual(updated["days"][dates[2]]["assignments"], {"bonus": ACCOUNTS["2602"]})
+        self.assertEqual(ledger.positions["2602", "600000.SH"], (3, 0))
+        self.assertIsNone(read_source(self.root / "flows" / f"{dates[0]}.xlsx", "flow", dates[0])[0]["tradeAccount"])
+        evidence = {day: day_evidence([row]) for day, row in zip(dates, (buy, dividend, bonus, sell))}
+        conflicting = {**sell, "tradeAccount": ACCOUNTS["5526"]}
+        evidence[dates[3]] = day_evidence([conflicting])
+        self.assertEqual(infer_accounts(evidence, baseline), {})
+
+    def test_close_without_holdings_is_flagged_but_a_short_open_is_booked(self):
+        day = "2026-12-01"
+        baseline = {"day": BASE_DAY, "positions": []}
+        short = record(day, "sale", "SELLER", 10, 8)
+        short_open = Ledger(baseline).advance(day, "2026-11-30", [short])
+        bad_close = Ledger(baseline).advance(day, "2026-11-30", [{**short, "openClose": "CLOSE"}])
+        self.assertEqual(short_open.after["2602", "600000.SH"], (0, 10))
+        self.assertFalse(short_open.current_issues)
+        self.assertIn("平仓卖出量超过可用持仓", bad_close.current_issues["2602"][0])
+        self.assertIn("2602", bad_close.persistent_issues)
+
+    def test_2602_excludes_opening_lots_until_sold_and_indices_entirely(self):
+        prev = "2025-12-31"
+        first, second = "2026-12-01", "2026-12-02"
+        stock, fund = "600000.SH", "510500.SH"
+        baseline = {"day": BASE_DAY, "equity_candidates": {}, "positions": [
+            {"account": "2602", "code": stock, "side": "long", "quantity": 100, "price": 10}]}
+        ledger = Ledger(baseline)
+        ledger.advance(prev, BASE_DAY, [record(prev, "prior", "BUYER", 20, 10)])
+        initial = ledger.advance(first, prev, [
+            record(first, "stock", "BUYER", 30, 11, fee=3), record(first, "fund", "BUYER", 100, 1, code=fund, fee=0)])
+        end = ledger.advance(second, first, [record(second, "sale", "SELLER", 125, 13, flag="CLOSE", fee=5)])
+        prices = {(day, code): (Decimal(value), "sample") for day, code, value in (
+            (prev, stock, 10), (first, stock, 12), (second, stock, 14), (first, fund, 2), (second, fund, 3))}
+        funding = {name: {} for name in ("opening", "equity", "movements", "confirmed_through", "weighted")}
+        facts = {frame.date: {"rows": report(frame, ledger, baseline, prices, funding)[0]} for frame in (initial, end)}
+        config = {"index_etf_classification": {fund: True}}
+        _, _, results = strategy_account_table(self.root, facts, [first, second], first, config, True)
+        self.assertEqual(results[0][1:4], (Decimal("27.00"), Decimal("27.00"), fund))
+        self.assertEqual(results[1][1:3], (Decimal("54.80"), Decimal("81.80")))
+        self.assertEqual(initial.legacy_before[stock], (120, 0))
+        self.assertNotIn(stock, end.legacy_after)
+        _, _, unknown = strategy_account_table(self.root, facts, [first, second], first, {}, True)
+        self.assertIsNone(unknown[0][1])
+        self.assertIn(fund, unknown[0][-1])
+        self.assertTrue(index_etf("股票ETF", "000905.SH"))
+        self.assertFalse(index_etf("策略LOF", "000905.SH"))
+        self.assertFalse(index_etf("主动ETF", None))
+        self.assertIsNone(index_etf("股票ETF", None))
+
+    def test_wind_classification_reuses_only_confirmed_results(self):
+        names = {"510500.SH": {"sec_name": "股票ETF", "fund_trackindexcode": "000905.SH"},
+                 "159999.SZ": {"sec_name": "ETF", "fund_trackindexcode": None}}
+        with patch("account_daily_pnl.supplemental.shutil.which", return_value="python"), patch(
+            "account_daily_pnl.supplemental.WindProvider"
+        ) as wind:
+            wind.return_value.request.return_value = names
+            self.assertEqual(classifications(self.root, set(names), {}, False), {"510500.SH": True})
+            self.assertEqual(classifications(self.root, set(names), {}, True), {"510500.SH": True})
+            wind.return_value.request.assert_called_once_with(
+                "security_fields", codes=sorted(names), fields=["sec_name", "fund_trackindexcode"])
+
+    def test_scheduled_desk_source_and_supplemental_workbook_keep_gaps_visible(self):
+        anchor, first, missing, last = "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"
+        archive = self.root / "archive"
+        for day, values in ((anchor, (30, 20, 90)), (first, (12, 23, 99)), (last, (21, 36, 120))):
+            folder = archive / day
+            folder.mkdir(parents=True)
+            book = Workbook()
+            sheet = book.active
+            sheet.title = "累积盈亏统计"
+            sheet["B3"] = date.fromisoformat(day)
+            sheet.append(())
+            sheet.append(("交易台", "当日收入", "利息成本", "净利润"))
+            for desk in DESKS:
+                sheet.append((desk, *values))
+            book.save(folder / f"盈亏统计_{day}_linear_real.xlsx")
+            book.close()
+        calendar = [anchor, first, missing, last]
+        with patch("account_daily_pnl.desk_pnl.Settings"), patch("account_daily_pnl.desk_pnl.archive_path", return_value=archive):
+            tables = desk_tables(self.root, calendar, first)
+            self.assertEqual([t[0] for t in tables], list(DESKS))
+            rows = tables[0][2]
+            self.assertEqual(rows[0][1:7], (12, 3, 3, 9, 9, 6))
+            self.assertEqual(rows[1][1:6], (None,) * 5)
+            self.assertEqual(rows[2][1:6], (21, None, 16, None, 30))
+            state = {}
+            publish_supplemental(self.root, self.root, self.root, calendar, {}, {}, True, state)
+            first_bytes = (self.root / BOOK_NAME).read_bytes()
+            publish_supplemental(self.root, self.root, self.root, calendar, {}, {}, True, state)
+            self.assertEqual((self.root / BOOK_NAME).read_bytes(), first_bytes)
+            book = load_workbook(self.root / BOOK_NAME, read_only=True, data_only=True)
+            try:
+                self.assertEqual(book.sheetnames, ["2602每日收益", *DESKS])
+                self.assertEqual(book[DESKS[1]]["F4"].value, 30)
+            finally:
+                book.close()

@@ -19,8 +19,8 @@ from .ledger import ZERO, rounded, total
 from .reporting import REPORTING_START, chart_days, latest_row, profit_views, stored_rows
 from .series import SERIES_FILENAME, load_series
 from .strategy_pnl import WORKBOOK_ERRORS
-from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, VALUATION_SHEET, ReportError, check_swap_history,
-                          validate_swap, valuation_columns)
+from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, SETTLEMENT_CURRENCY, VALUATION_SHEET, ReportError,
+                          check_swap_history, settlement_currency, validate_swap, valuation_columns)
 
 
 CHART_NAME = "指数增强收益.png"
@@ -32,7 +32,7 @@ HISTORY_START = "2026-03-04"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
-SNAPSHOT_CACHE_VERSION = 4
+SNAPSHOT_CACHE_VERSION = 5
 PNL_METRICS = {"customer": "指增空头", "otc_hedge": "场外对冲", "on_exchange_hedge": "5524 场内对冲",
                "all_hedges": "所有对冲", "business_total": "指数增强合计"}
 KEY_FIELDS = ("业务日", "合约编号", "标的物代码")
@@ -108,7 +108,7 @@ def read_snapshot(report):
             quant_desk = bool(QUANT_DESK.fullmatch(counterparty))
             group = row_group(row, code, quant_desk)
             amounts = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS) if group else ()
-            currency = label(row["交易货币"]).upper()
+            currency = settlement_currency(row)
             contract = label(row["合约编号"])
             swap_side = SWAP_SIDES.get(swap_direction(row))
             if swap_side and index_code(code):
@@ -149,7 +149,7 @@ def read_snapshot(report):
     positions = {}
     for key, ((group, _, currency, _, _, amounts, position), number) in records.items():
         if group and currency != "CNY":
-            issues.append(f"第 {number} 行交易货币需核验，四项收益留空。")
+            issues.append(f"第 {number} 行结算货币需核验，四项收益留空。")
             amounts = (None,) * len(EARNINGS_COLUMNS)
         elif group:
             for field, amount in zip(EARNINGS_COLUMNS, amounts):
@@ -187,6 +187,8 @@ def read_revision_rows(snapshot, keys):
             rows.close()
             return {}
         columns = {field: header.index(field) for field in REVISION_COLUMNS}
+        if header.count(SETTLEMENT_CURRENCY) == 1:
+            columns[SETTLEMENT_CURRENCY] = header.index(SETTLEMENT_CURRENCY)
         contract_col, code_col = (columns[field] for field in ("合约编号", "标的物代码"))
         for number, row in enumerate(rows, 3):
             if len(row) <= max(contract_col, code_col):
@@ -212,7 +214,7 @@ def revision_rows(snapshot, keys, cache_root):
     if cache and cache.is_file():
         try:
             saved = json.loads(cache.read_text(encoding="utf-8"))
-            if saved["version"] == 2 and saved["sha256"] == snapshot["sha256"]:
+            if saved["version"] == 3 and saved["sha256"] == snapshot["sha256"]:
                 checked = {tuple(key) for key in saved["checked"]}
                 matches = {(contract, code): (number, row) for contract, code, number, row in saved["rows"]}
         except (OSError, KeyError, TypeError, ValueError):
@@ -222,7 +224,7 @@ def revision_rows(snapshot, keys, cache_root):
         matches.update(read_revision_rows(snapshot, missing))
         if cache:
             try:
-                atomic_json(cache, {"version": 2, "sha256": snapshot["sha256"], "checked": sorted(checked | missing),
+                atomic_json(cache, {"version": 3, "sha256": snapshot["sha256"], "checked": sorted(checked | missing),
                                     "rows": [[*key, *matches[key]] for key in sorted(matches)]})
             except OSError:
                 pass
@@ -234,7 +236,7 @@ def swap_direction(row):
 
 
 def comparable_revision_row(row, reference):
-    if label(row["交易货币"]).upper() != "CNY" or any(
+    if settlement_currency(row) != "CNY" or settlement_currency(reference) != "CNY" or any(
         not label(row[field]) or label(row[field]) != label(reference[field]) for field in REVISION_IDENTITY
     ):
         return False

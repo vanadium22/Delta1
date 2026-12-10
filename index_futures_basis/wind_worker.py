@@ -163,6 +163,15 @@ def perform(w, request):
         return calendar(w, request["start"], request["end"])
     if op == "series":
         return series(w, request["code"], request["fields"], request["start"], request["end"])
+    if op == "security_fields":
+        fields = [field.lower() for field in request["fields"]]
+        result = check(w.wss(",".join(request["codes"]), ",".join(fields), ""), "证券资料")
+        names = [str(field).lower() for field in result.Fields]
+        codes = [str(code).upper() for code in result.Codes]
+        if (set(names) != set(fields) or len(names) != len(fields) or len(result.Data) != len(fields)
+                or len(set(codes)) != len(codes) or any(len(column) != len(codes) for column in result.Data)):
+            raise ValueError("证券资料字段、代码或数量不一致")
+        return dict(zip(codes, (dict(zip(names, values)) for values in zip(*result.Data))))
     if op == "expiries":
         field = request["field"].lower()
         result = check(w.wss(",".join(request["codes"]), field, ""), "到期日")

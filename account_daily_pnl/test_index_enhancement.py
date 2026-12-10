@@ -15,7 +15,7 @@ from .index_positions import MARKET, POSITION_FIELDS, daily_index_exposure, snap
 from .position_reconciliation import AccountPosition, exposure_ratio_5524
 from .reporting import profit_views
 from .series import SERIES_FILENAME
-from .swap_report import EARNINGS_COLUMNS, VALUATION_COLUMNS, ReportError
+from .swap_report import EARNINGS_COLUMNS, SETTLEMENT_CURRENCY, VALUATION_COLUMNS, ReportError
 from .test_swap_report import make_swap
 
 
@@ -57,6 +57,16 @@ class IndexEnhancementTests(unittest.TestCase):
         rows.append({**short, EARNINGS_COLUMNS[0]: 100})
         with self.assertRaisesRegex(ReportError, "重复且内容不同"):
             read_snapshot(self.report("2026-11-24", rows))
+
+    def test_all_four_settlement_fields_and_separate_settlement_currency(self):
+        position = {**row("A", "000852.SH", ccy="USD", values=(14, -4, -2, 7)), SETTLEMENT_CURRENCY: "CNY"}
+        columns = (*VALUATION_COLUMNS, SETTLEMENT_CURRENCY, "待实现预付金返息")
+        value, _ = read_snapshot(self.report("2026-11-24", [{**position, "待实现预付金返息": 999}], columns=columns))
+        self.assertEqual(value["amounts"]["customer"], ["14.00", "-4.00", "-2.00", "7.00"])
+        self.assertEqual(value["totals"]["customer"], "15.00")
+        invalid = {**position, SETTLEMENT_CURRENCY: "USD"}
+        value, _ = read_snapshot(self.report("2026-11-24", [invalid], columns=columns))
+        self.assertIsNone(value["totals"]["customer"])
 
     def test_uses_most_recent_common_day_with_complete_otc_and_real_account_zero(self):
         sample = row("A", "000852.SH")

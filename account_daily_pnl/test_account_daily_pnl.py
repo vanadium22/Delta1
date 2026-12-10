@@ -215,6 +215,25 @@ class DailyReportTests(unittest.TestCase):
         self.assertNotEqual(first["delivery_key"], second["delivery_key"])
         self.assertEqual(sha256(frozen), first["mail"]["attachments"][0]["sha256"])
 
+    def test_mail_includes_supplement_for_december_report(self):
+        from account_daily_pnl.daily_mail import create_manifest
+        from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
+        from account_daily_pnl.supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK
+
+        write_book(self.outputs / BOOK_NAME, [("收益汇总", ("项目 · 2026-11-30", "当日"), [("合计", 12)])])
+        (self.outputs / CHART_NAME).write_bytes(b"test image bytes")
+        self.write_index_mail_fixture()
+        write_book(self.outputs / SUPPLEMENTAL_BOOK, [("2602每日收益", ("交易日", "日净收益"), [])])
+        old = create_manifest(self.outputs)
+        self.assertEqual(len(old["mail"]["attachments"]), 3)
+        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-01"})
+        new = create_manifest(self.outputs)
+        self.assertEqual(len(new["mail"]["attachments"]), 4)
+        supplemental = new["mail"]["attachments"][-1]
+        self.assertEqual(Path(supplemental["path"]).name, SUPPLEMENTAL_BOOK)
+        self.assertEqual(supplemental["sha256"], sha256(self.outputs / SUPPLEMENTAL_BOOK))
+        self.assertEqual(create_manifest(self.outputs), new)
+
     def test_workbench_output_is_published_only_after_successful_full_run(self):
         from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
 

@@ -14,8 +14,10 @@ from shared_data.io import atomic_json, file_lock, sha256
 from .index_enhancement import CHART_NAME as INDEX_CHART, EXPOSURE_CHART_NAME
 from .index_enhancement import HISTORY_CHART_NAME as INDEX_HISTORY_CHART
 from .index_enhancement import REPORT_NAME as INDEX_REPORT
+from .reporting import REPORTING_START
 from .strategy_reconciliation import BOOK_NAME, CHART_NAME
 from .strategy_reconciliation import HISTORY_CHART_NAME as STRATEGY_HISTORY_CHART
+from .supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK
 
 
 RECIPIENT = "meiyifan@swhysc.com"
@@ -56,6 +58,8 @@ def create_manifest(outputs):
 
     parts = [(book_path, BOOK_NAME, None), (outputs / CHART_NAME, "策略台收益.png", "strategy-pnl@daily"),
              (outputs / INDEX_CHART, INDEX_CHART, "index-enhancement@daily")]
+    if (index_report.get("requested_date") or report_day) >= REPORTING_START and (outputs / SUPPLEMENTAL_BOOK).is_file():
+        parts.append((outputs / SUPPLEMENTAL_BOOK, SUPPLEMENTAL_BOOK, None))
     expected = {outputs / INDEX_CHART: index_report.get("chart_sha256")}
     exposure_day = None
     if reporting:

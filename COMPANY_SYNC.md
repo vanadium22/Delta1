@@ -13,7 +13,7 @@
 | securities_lending | 券源下载、查询、行业与金额筛选 | [券源交接](securities_lending/PROJECT_HANDOFF.md) |
 | script_making | 交易前日报查询、人工簿记和日报管理；兼容既有统计自动任务 | [日报交接](script_making/PROJECT_HANDOFF.md) |
 | statistics_app | 独立统计桌面入口，复用原统计实现和数据 | [统计交接](statistics_app/PROJECT_HANDOFF.md) |
-| account_daily_pnl | 三账户场内收益日更、策略台和指数增强收益双图邮件 | [PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md) |
+| account_daily_pnl | 三账户场内收益日更、策略台和指数增强收益邮件、补充业务收益 | [PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md) |
 | index_futures_basis | 独立基差、分红、期限结构及报告；历史 Excel 与简报生成问题可双击 `diagnose_recent_brief.cmd` 测试 | [基差交接](index_futures_basis/PROJECT_HANDOFF.md) |
 | basis_trade_ledger | 基差记账、今日成交和敞口、指数实际持仓、ETF 融券额度、逐笔基差、对冲数量及估值 | [台账交接](basis_trade_ledger/PROJECT_HANDOFF.md) |
 | index_tracking_error | 本地浏览器、Excel 导入、指数跟踪误差和目标篮子 | [跟踪误差交接](index_tracking_error/PROJECT_HANDOFF.md) |
@@ -32,6 +32,7 @@
 
 - 2026-12-09 指数跟踪误差新增「连接设置」，支持在本机加密保存公司数据 VPN 和 DolphinDB 凭据。DDB 同步读取本项目配置，VPN 按现有流程手动连接。[连接设置说明](index_tracking_error/README.md#ddb-只读联调和日更入口)
 
+- 2026-12-10 三账户收益日更复核缺账号的场内流水归属，指数增强按四项结算货币收益计算。新增「补充业务收益.xlsx」，包含两张境内交易台逐日收益表和排除年末底仓、指数 ETF 的 2602 收益。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
 - 2026-12-09 三账户收益日更默认回查最近 10 个交易日的 BCT 流水，支持配置窗口及手动指定历史日期或范围。核验通过的更正保留原版，从首个改动日重算到可用截止日。失败日期保留原流水并显示待核。[PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md)。
 
 - 2026-12-09 指数跟踪误差首版进入公司验收，支持 Excel 预览导入、20／60 日跟踪误差、黑名单与目标篮子取整。公司环境先验证 DDB 股票和指数日线覆盖。[指数跟踪使用说明](index_tracking_error/README.md)
