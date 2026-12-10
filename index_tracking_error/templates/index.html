@@ -34,7 +34,6 @@
         <label>基准指数<input id="benchmark" value="000300.SH" spellcheck="false" required></label>
         <label>估值日<input type="date" id="as-of" required></label>
         <label>历史回看（自然日）<input type="number" id="lookback" min="2" max="1095" step="1" value="365" required></label>
-        <label>流水核对至<input type="date" id="coverage"></label>
         <button type="submit" class="outline">查询</button>
       </form>
       <p class="muted" id="market-status" role="status"></p>
@@ -54,15 +53,12 @@
           <button type="button" data-view="history" aria-pressed="true">历史回放</button>
           <button type="button" data-view="actual" aria-pressed="false">实盘跟踪</button>
         </div>
-        <div class="segmented" id="actual-window" aria-label="实盘跟踪窗口" hidden>
-          <button type="button" data-window="20" aria-pressed="true">近 20 日</button>
-          <button type="button" data-window="60" aria-pressed="false">近 60 日</button>
-        </div>
       </div>
       <div class="metrics">
         <article><span>年化跟踪误差</span><strong id="metric-te">—</strong><small id="metric-status"></small></article>
-        <article><span>区间累计超额</span><strong id="metric-excess">—</strong><small>百分点</small></article>
-        <article><span>最新日超额</span><strong id="metric-active">—</strong><small id="metric-day">基点</small></article>
+        <article><span>累计相对收益差</span><strong id="metric-excess">—</strong><small>组合减指数，百分点</small></article>
+        <article><span>指数累计收益</span><strong id="metric-index">—</strong><small id="metric-index-note"></small></article>
+        <article><span id="metric-fund-label">实盘累计收益</span><strong id="metric-fund">—</strong><small id="metric-fund-note"></small></article>
       </div>
       <section class="surface chart-panel" aria-labelledby="chart-heading">
         <div class="section-header">
@@ -182,7 +178,7 @@
             <label>VPN 密码<input id="vpn-password" type="password" autocomplete="new-password" maxlength="1024" required></label>
             <div class="card-actions"><button type="submit" class="primary">保存 VPN</button></div>
           </fieldset>
-          <p class="muted">保存后可使用公司现有方式手动连接。</p>
+          <p class="muted">点击「同步 DDB」时，网络不可达会尝试连接已保存的公司数据 VPN。</p>
           <p id="vpn-connection-feedback" class="notice" role="status"></p>
         </form>
         <form id="wind-connection" class="surface connection-card" method="post" autocomplete="off">

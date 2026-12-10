@@ -29,14 +29,56 @@ def current_positions(data):
     return {key: value for key, value in positions.items() if value}
 
 
+MISSING_WEIGHT_LIMIT = 0.01
+
+
+def stock_observations(quotes, before):
+    daily = defaultdict(dict)
+    latest = {}
+    for (asset, code, day), row in sorted(quotes.items()):
+        if asset == "stock":
+            daily[day][code] = row
+            if day < before:
+                latest[code] = row["close"]
+    return daily, latest
+
+
+def valuation_marks(observed, latest, quantities):
+    marks = {code: observed[code]["close"] for code in quantities if code in observed}
+    absent = sorted(set(quantities) - marks.keys())
+    if not absent or any(code not in latest for code in absent):
+        return marks, [], absent
+    carried_value = fsum(abs(quantities[code]) * latest[code] for code in absent)
+    observed_value = fsum(abs(quantities[code]) * price for code, price in marks.items())
+    if not observed_value or carried_value > (observed_value + carried_value) * MISSING_WEIGHT_LIMIT:
+        return marks, [], absent
+    marks.update((code, latest[code]) for code in absent)
+    return marks, absent, []
+
+
+def reference_adjustments(positions, observed, prior_observed):
+    adjustments = []
+    for code, size in positions.items():
+        today, prior = observed.get(code), prior_observed.get(code)
+        if not today or not prior or not today.get("reference"):
+            continue
+        previous = prior["close"]
+        reference = today["reference"]
+        if abs(reference - previous) > max(0.011, previous * 0.0001):
+            # Express the close movement on the exchange reference basis in the ledger.
+            adjustments.append(size * today["close"] * (previous / reference - 1))
+    return adjustments
+
+
 def simulation(data, benchmark, days, coverage):
-    if not data["snapshots"]:
+    if not data["snapshots"] or not days:
         return []
     snapshots = {snapshot["day"]: snapshot for snapshot in data["snapshots"]}
     trades = defaultdict(list)
     for trade in data["trades"]:
         trades[trade["date"]].append(trade)
     quotes = quote_index(data["quotes"])
+    observations, latest = stock_observations(quotes, days[0])
     positions = {}
     cash = None
     estimated = started = False
@@ -44,102 +86,123 @@ def simulation(data, benchmark, days, coverage):
     output = []
     for day in days:
         checkpoint = snapshots.get(day)
+        observed = observations[day]
+        if not started and checkpoint is None:
+            latest.update((code, row["close"]) for code, row in observed.items())
+            continue
+        actual = quantities(checkpoint["rows"]) if checkpoint else {}
+        day_trades = trades[day] if started else []
+        exposure = {code: abs(quantity) for code, quantity in positions.items()}
+        for trade in day_trades:
+            code = trade["symbol"]
+            exposure[code] = exposure.get(code, 0) + trade["quantity"]
+        for code, quantity in actual.items():
+            exposure[code] = max(exposure.get(code, 0), abs(quantity))
+        marks, carry, _ = valuation_marks(observed, latest, exposure)
+        latest.update((code, row["close"]) for code, row in observed.items())
         issues = []
-        reset = False
-        close_rebalance = 0
         inferred_flow = 0.0
+        close_rebalance = 0
+        day_estimated = bool(carry)
+        reset = False
+        adjustments = []
         if not started:
-            if checkpoint is None:
-                continue
             started = True
-            positions = quantities(checkpoint["rows"])
+            positions = actual
             cash = checkpoint["cash"] if checkpoint["cash"] is not None else 0.0
             estimated = checkpoint["cash"] is None
             reset = True
         else:
-            corporate_action = []
-            if previous:
-                for code in positions:
-                    current = quotes.get(("stock", code, day))
-                    prior = quotes.get(("stock", code, previous["day"]))
-                    if current and prior and current.get("reference") and abs(current["reference"] - prior["close"]) > 0.011:
-                        corporate_action.append(code)
-            if corporate_action:
-                cash = None
-                issues.append(f"{len(corporate_action)} 只证券昨收参考价变化，待核对分红送转和现金")
-            for trade in trades[day]:
+            adjustments = reference_adjustments(positions, observed, observations[previous["day"]])
+            for trade in day_trades:
                 code = trade["symbol"]
                 shares = trade["quantity"] * (1 if trade["side"] == "buy" else -1)
-                quote = quotes.get(("stock", code, day))
                 cost = trade.get("price")
                 if cost is None:
-                    cost = quote and quote["close"]
+                    cost = marks.get(code)
+                    day_estimated = True
                     estimated = True
-                    issues.append("缺成交价，按当日收盘价估算" if cost else "有流水缺成交价及当日收盘价")
+                    issues.append("缺成交价，按收盘价估算" if cost else "成交价与收盘价均缺失")
                 positions[code] = positions.get(code, 0) + shares
                 cash = cash - shares * cost - trade["fee"] if cash is not None and cost else None
             positions = {code: size for code, size in positions.items() if size}
+            recorded_cash = checkpoint["cash"] if checkpoint else None
+            if adjustments and cash is not None and (recorded_cash is None or positions != actual):
+                cash += fsum(adjustments)
+                estimated = day_estimated = True
+                issues.append(f"{len(adjustments)} 只证券按行情昨收口径衔接")
+            elif adjustments and recorded_cash is not None and positions == actual:
+                cash = recorded_cash
+                estimated = False
+                issues.append("按当日持仓和现金核对昨收口径")
             if checkpoint:
-                actual = quantities(checkpoint["rows"])
-                recorded_cash = checkpoint["cash"]
                 changes = {code: actual.get(code, 0) - positions.get(code, 0)
                            for code in actual.keys() | positions.keys()}
                 changes = {code: quantity for code, quantity in changes.items() if quantity}
-                missing_settlement = [code for code in changes if ("stock", code, day) not in quotes]
-                if changes and cash is not None and not missing_settlement and not corporate_action:
-                    cash -= fsum(change * quotes["stock", code, day]["close"] for code, change in changes.items())
+                missing_settlement = [code for code in changes if code not in marks]
+                if changes and cash is not None and not missing_settlement:
+                    cash -= fsum(change * marks[code] for code, change in changes.items())
                     positions = actual
                     close_rebalance = len(changes)
                     closing_cash = recorded_cash if recorded_cash is not None else max(0.0, cash)
                     inferred_flow = closing_cash - cash
                     cash = closing_cash
                     estimated = recorded_cash is None
-                    issues.append(f"{close_rebalance} 只证券的持仓差额按当日收盘价调仓")
+                    issues.append(f"{close_rebalance} 只证券的持仓差额按收盘价调仓")
                     if abs(inferred_flow) > 0.01:
-                        issues.append("现金差额按收盘时点资金变动估算")
-                elif changes or recorded_cash is not None and (
-                    cash is None or estimated or abs(cash - recorded_cash) > 0.01
-                ):
+                        issues.append("现金差额按收盘资金变动估算")
+                elif changes or recorded_cash is not None and cash is None:
                     positions = actual
                     cash = recorded_cash
                     estimated = recorded_cash is None
                     reset = True
-                    issues.append("调仓缺收盘价，当日从快照重建基准" if missing_settlement else
-                                  "持仓或现金快照与流水有差异，当日从快照重建基准")
+                    issues.append("调仓缺收盘价，按快照建立新基准" if missing_settlement else
+                                  "持仓或现金与流水存在差额，按快照建立新基准")
+                elif recorded_cash is not None:
+                    inferred_flow = recorded_cash - cash
+                    cash = recorded_cash
+                    estimated = False
+                    if abs(inferred_flow) > 0.01:
+                        day_estimated = True
+                        issues.append("现金差额按收盘资金变动估算")
+            if estimated and recorded_cash is None and cash is not None and cash < 0 and not reset:
+                inferred_flow = -cash
+                cash = 0.0
+                issues.append("缺少资金余额，按收盘资金补入估算")
         equity = None
-        missing = [code for code in positions if ("stock", code, day) not in quotes]
+        missing = sorted(code for code in positions if code not in marks)
+        if carry:
+            issues.append(f"{len(carry)} 只小仓位证券沿用最近收盘价")
         if any(size < 0 for size in positions.values()):
-            issues.append("流水推导出负持仓，待核对")
+            issues.append("卖出数量超出已知持仓，请补充相应日期之前的持仓或流水")
         elif missing:
-            issues.append(f"{len(missing)} 只持仓缺收盘价")
+            issues.append(f"{len(missing)} 只持仓缺有效收盘价")
         elif cash is None:
-            issues.append("缺现金依据，待补有效快照")
+            issues.append("缺可计算的现金余额")
         else:
-            equity = cash + fsum(size * quotes["stock", code, day]["close"] for code, size in positions.items())
+            equity = cash + fsum(size * marks[code] for code, size in positions.items())
         benchmark_quote = quotes.get(("index", benchmark, day))
         index_close = benchmark_quote["close"] if benchmark_quote else None
-        if not index_close:
+        if index_close is None:
             issues.append("缺指数收盘")
-        confirmed = bool(coverage and day <= coverage)
-        if not confirmed and not reset:
-            issues.append("当日流水覆盖尚未确认")
-        if estimated:
-            issues.append("现金或成交价含估算")
+        if estimated and not (close_rebalance or carry or adjustments):
+            issues.append("现金或成交价采用估算口径")
         daily = index_daily = active = None
-        if (not reset and previous and previous["equity"] is not None and previous["equity"] > 0 and
-                equity is not None and equity - inferred_flow > 0):
+        if (not reset and previous and previous["equity"] is not None and previous["equity"] > 0
+                and equity is not None and equity - inferred_flow >= 0):
             daily = (equity - inferred_flow) / previous["equity"] - 1
-        if not reset and previous and previous["index_close"] and index_close:
+        if previous and previous["index_close"] and index_close:
             index_daily = index_close / previous["index_close"] - 1
         if daily is not None and index_daily is not None:
             active = daily - index_daily
-        quality = ("基准" if reset and equity and index_close else "缺口" if active is None
-                   else "收盘调仓估算" if close_rebalance
-                   else "估算" if estimated or not confirmed or not previous["reconciled"] else "正式")
+        quality = ("基准" if reset and equity is not None and index_close else "缺口" if active is None
+                   else "收盘调仓估算" if close_rebalance else "估算" if estimated or day_estimated
+                   or not previous["reconciled"] else "正式")
         item = {"day": day, "equity": equity, "index_close": index_close, "portfolio": daily,
                 "benchmark": index_daily, "active": active, "quality": quality,
-                "reconciled": not estimated and cash is not None,
-                "issues": list(dict.fromkeys(issues)), "missing": missing[:10], "close_rebalance": close_rebalance}
+                "reconciled": not estimated and not day_estimated and cash is not None,
+                "issues": list(dict.fromkeys(issues)), "missing": missing[:10], "carried": carry,
+                "close_rebalance": close_rebalance}
         output.append(item)
         previous = item
     return output
@@ -161,24 +224,48 @@ def metrics(rows, window):
     }
 
 
+def window_statistics(period):
+    pairs = [row for row in period if row["active"] is not None]
+    index_gaps = [row["day"] for row in period if row["benchmark"] is None]
+    fund_gaps = [row["day"] for row in period if row["portfolio"] is None]
+    fund = prod(1 + row["portfolio"] for row in period) - 1 if period and not fund_gaps else None
+    index = prod(1 + row["benchmark"] for row in period) - 1 if period and not index_gaps else None
+    return {"days": len(period), "samples": len(pairs),
+            "te": sqrt(252) * stdev(row["active"] for row in pairs) if len(pairs) >= 2 and not index_gaps else None,
+            "portfolio_return": fund, "index_return": index,
+            "excess": fund - index if fund is not None and index is not None else None,
+            "last_pair": pairs[-1]["day"] if pairs else None,
+            "index_gaps": index_gaps, "fund_gaps": fund_gaps,
+            "estimated_days": sum(row["quality"] in {"估算", "收盘调仓估算"} for row in period),
+            "carry_days": sum(bool(row.get("carried")) for row in period)}
+
+
+def actual_window(daily, start, end):
+    baseline = next((row["day"] for row in daily if row["equity"] is not None and row["equity"] > 0), None)
+    period = [row for row in daily if baseline and row["day"] > baseline and start <= row["day"] <= end]
+    return {**window_statistics(period), "start": start, "end": end, "baseline": baseline,
+            "first_day": period[0]["day"] if period else None, "daily": period}
+
+
 def history_replay(data, benchmark, days, start, end):
     """Replay the most recent quantities at a single closing-weight vector."""
     positions = current_positions(data)
     quote = quote_index(data["quotes"])
     latest = data["snapshots"][-1] if data["snapshots"] else None
     after_snapshot = [row for row in data["trades"] if latest and row["date"] > latest["day"]]
-    result = {"start": start, "end": end, "quote_day": end if days else None,
+    result = {**window_statistics([]), "start": start, "end": end, "quote_day": end if days else None,
               "position_day": max([latest["day"], *(row["date"] for row in after_snapshot)]) if latest else None,
               "days": len(days[1:]), "samples": 0, "weights": [], "cash_weight": None,
               "te": None, "excess": None, "latest_active": None, "latest_day": None, "daily": []}
     if not positions or not days:
         result["issue"] = "导入有效持仓并同步历史行情后进行回放"
         return result
-    missing = [code for code in positions if ("stock", code, end) not in quote]
+    observations, anchor_prior = stock_observations(quote, end)
+    anchor, anchor_carry, missing = valuation_marks(observations[end], anchor_prior, positions)
     if missing or any(shares < 0 for shares in positions.values()):
         result["issue"] = f"权重估值日有 {len(missing)} 只持仓缺价" if missing else "当前持仓出现负股数，请核对"
         return result
-    values = {code: shares * quote["stock", code, end]["close"] for code, shares in positions.items()}
+    values = {code: shares * anchor[code] for code, shares in positions.items()}
     cash = latest["cash"] if not after_snapshot else None
     basis = fsum(values.values()) + (cash or 0.0)
     if basis <= 0:
@@ -187,38 +274,50 @@ def history_replay(data, benchmark, days, start, end):
     weights = {code: value / basis for code, value in values.items()}
     result["weights"] = sorted(weights.items(), key=lambda entry: (-entry[1], entry[0]))
     result["cash_weight"] = cash / basis if cash is not None else None
+    result["anchor_carried"] = anchor_carry
+    _, latest = stock_observations(quote, days[0])
+    latest.update((code, record["close"]) for code, record in observations[days[0]].items())
     for prior, day in zip(days, days[1:]):
         current_index = quote.get(("index", benchmark, day))
         previous_index = quote.get(("index", benchmark, prior))
-        omitted = 0
+        carry = []
+        missing = []
         changes = []
         for code, weight in weights.items():
-            yesterday = quote.get(("stock", code, prior))
-            current = quote.get(("stock", code, day))
-            if yesterday and current:
-                denominator = current.get("reference") or yesterday["close"]
+            yesterday = latest.get(code)
+            current = observations[day].get(code)
+            if current and yesterday:
+                ref = current.get("reference") if code in observations[prior] else None
+                denominator = ref or yesterday
                 changes.append(weight * (current["close"] / denominator - 1))
+            elif not current and yesterday:
+                carry.append(code)
             else:
-                omitted += 1
+                missing.append(code)
+        latest.update((code, record["close"]) for code, record in observations[day].items())
         issues = []
-        if omitted:
-            issues.append(f"{omitted} 只证券缺相邻日行情")
+        if carry and fsum(weights[code] for code in carry) > MISSING_WEIGHT_LIMIT:
+            missing.extend(carry)
+            carry = []
+        if missing:
+            issues.append(f"{len(missing)} 只证券缺有效收盘价")
+        if carry:
+            issues.append(f"{len(carry)} 只小仓位证券沿用最近收盘价")
         if not current_index or not previous_index:
             issues.append("指数缺相邻日行情")
-        portfolio = None if issues else fsum(changes)
-        index = None if issues else current_index["close"] / previous_index["close"] - 1
+        portfolio = None if missing else fsum(changes)
+        index = current_index["close"] / previous_index["close"] - 1 if current_index and previous_index else None
         result["daily"].append({"day": day, "portfolio": portfolio, "benchmark": index,
-                                "active": None if issues else portfolio - index, "equity": None,
-                                "quality": "缺口" if issues else "历史模拟", "issues": issues})
+                                "active": portfolio - index if portfolio is not None and index is not None else None,
+                                "equity": None, "quality": "缺口" if missing or index is None else "历史模拟",
+                                "issues": issues, "carried": carry})
+    result.update(window_statistics(result["daily"]))
     valid = [row for row in result["daily"] if row["active"] is not None]
-    result["samples"] = len(valid)
-    if len(valid) >= 2:
-        result["te"] = sqrt(252) * stdev(row["active"] for row in valid)
     if valid:
         result.update(latest_day=valid[-1]["day"], latest_active=valid[-1]["active"])
-    if len(valid) == len(result["daily"]) and valid:
-        result["excess"] = prod(1 + row["portfolio"] for row in valid) - prod(1 + row["benchmark"] for row in valid)
-    elif valid:
+    if result["index_gaps"]:
+        result["issue"] = "指数行情有缺口，待补齐后计算跟踪误差和累计超额"
+    elif result["fund_gaps"]:
         result["issue"] = "窗口含缺价日，跟踪误差使用有效日"
     return result
 

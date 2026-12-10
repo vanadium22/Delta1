@@ -81,7 +81,8 @@ def stock_codes(data):
     return sorted(result)
 
 
-def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False, database=None, lookback=None):
+def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False, database=None, lookback=None,
+            allow_vpn=False):
     database = database or config["DATABASE"]
     today = market.china_now()
     today_text = today.date().isoformat()
@@ -141,6 +142,8 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
     if source == "ddb":
         profile, own_endpoint, _ = connection_settings.active_ddb(config)
         arguments.update(profile=str(profile), profile_endpoint=own_endpoint)
+        if allow_vpn:
+            arguments["vpn_profile"] = str(connection_settings.profile_path(config, "vpn"))
         rows = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", arguments)
     else:
         mode = source.removeprefix("wind-")
@@ -159,22 +162,28 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
         selected = set(expected_days)
         covered.update(key for key in cached if key[2] in selected and
                        (key[:2] == ("index", index) or key[0] == "stock" and key[1] in stock_set))
+    saved_index_days = {row["day"] for row in snapshot["quotes"] if row["asset"] == "index" and
+                        row["symbol"] == index and row["source"] != "Wind 实时"}
+    if source != "wind-live":
+        saved_index_days.update(day for asset, code, day in covered if asset == "index" and code == index)
+    index_missing = [day for day in expected_days if day not in saved_index_days] if source != "wind-live" else []
     return {"count": len(rows), "index_rows": index_rows, "stock_rows": len(rows) - index_rows,
             "through": max(row["day"] for row in rows), "expected": expected, "covered": len(covered),
-            "sources": sources, "checked": smoke, "sample": rows if smoke else []}
+            "sources": sources, "index_missing": index_missing, "checked": smoke, "sample": rows if smoke else []}
 
 
 def report(config, index, as_of, coverage, notional, rounded, *, database=None, lookback=DEFAULT_LOOKBACK):
     state = store.state(database or config["DATABASE"], index, as_of)
+    market_end = as_of
+    today = market.china_now().date()
+    if as_of == today.isoformat() and not any(
+        row["day"] == as_of and row["asset"] == "index" and row["source"] != "Wind 实时"
+        for row in state["quotes"]
+    ):
+        market_end = (today - timedelta(days=1)).isoformat()
+    cutoff = date.fromisoformat(market_end)
     if state["snapshots"]:
         start = state["snapshots"][0]["day"]
-        market_end = as_of
-        current = market.china_now().date()
-        if as_of == current.isoformat() and not any(
-            row["day"] == as_of and row["asset"] == "index" and row["source"] != "Wind 实时"
-            for row in state["quotes"]
-        ):
-            market_end = (current - timedelta(days=1)).isoformat()
         days = calendar_days(start, market_end) if start <= market_end else []
         daily = analytics.simulation(state, index, days, coverage)
     else:
@@ -185,22 +194,20 @@ def report(config, index, as_of, coverage, notional, rounded, *, database=None, 
     valued = next((row for row in reversed(daily) if row["equity"] is not None and row["index_close"]), None)
     metrics_end = next((i + 1 for i in range(len(daily) - 1, -1, -1) if daily[i]["active"] is not None), 0)
     target = analytics.basket(state, notional, as_of, rounded=rounded)
-    current = analytics.current_positions(state)
-    replay_quotes = analytics.quote_index(state["quotes"])
-    index_days = sorted((day for asset, code, day in replay_quotes if (asset, code) == ("index", index)), reverse=True)
-    end = next((day for day in index_days if all(("stock", code, day) in replay_quotes for code in current)),
-               index_days[0] if index_days else None)
     start, history_days, calendar_issue = None, [], None
-    if end:
-        try:
+    end = market_end
+    try:
+        sessions = calendar_days(cutoff - timedelta(days=21), cutoff)
+        if sessions:
+            end = sessions[-1]
             start, history_days = window_days(end, lookback)
-        except ValueError as error:
-            calendar_issue = str(error)
+    except ValueError as error:
+        calendar_issue = str(error)
     replay = analytics.history_replay(state, index, history_days, start, end)
+    actual_start = (date.fromisoformat(end) - timedelta(days=lookback - 1)).isoformat()
+    actual = analytics.actual_window(daily, actual_start, end)
     if calendar_issue:
         replay["issue"] = calendar_issue
-    if current and index_days and end < index_days[0]:
-        replay["latest_index_day"] = index_days[0]
     return {
         "benchmark": index, "as_of": as_of, "coverage": coverage, "valued_day": valued["day"] if valued else None,
         "tracked_through": daily[-1]["day"] if daily else None,
@@ -211,7 +218,7 @@ def report(config, index, as_of, coverage, notional, rounded, *, database=None, 
                      "cash": anchors[-1]["cash"]} if anchors else None,
         "trades_count": len(state["trades"]),
         "metrics": {str(window): analytics.metrics(daily[:metrics_end], window) for window in (20, 60)},
-        "daily": daily[-120:], "history": replay, "lookback": lookback,
+        "daily": daily[-120:], "history": replay, "actual": actual, "lookback": lookback,
         "basket": target, "imports": state["recent"],
     }
 
@@ -349,7 +356,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
             raise
         token = None
         records = document["records"]
-        if not document["errors"]:
+        if not document["errors"] and (kind != "trades" or records or replace_id is not None):
             token = store.stage(database, kind, filename, document, replace_id)
         return jsonify(**{key: value for key, value in document.items() if key != "records"},
                        rows=records[:12], count=len(records), token=token, filename=filename)
@@ -386,7 +393,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         lookback = requested_lookback(payload.get("lookback") or saved_lookback(database))
         return jsonify(refresh(app.config, index, request_day(payload.get("day")), source,
                                since=payload.get("since", ""), recent=payload.get("recent") is True,
-                               database=database, lookback=lookback))
+                               database=database, lookback=lookback, allow_vpn=source == "ddb"))
 
     return app
 
@@ -429,6 +436,7 @@ def main():
                 summary = report(app.config, index, request_day(args.as_of), coverage, 0, False,
                                  database=database, lookback=lookback)
                 result.update(valued_day=summary["valued_day"], metrics=summary["metrics"],
+                              actual={key: value for key, value in summary["actual"].items() if key != "daily"},
                               history={key: value for key, value in summary["history"].items()
                                        if key not in ("daily", "weights")})
         except ValueError as error:

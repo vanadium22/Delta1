@@ -122,6 +122,54 @@ class ExcelImportTest(TestCase):
         self.assertEqual(self.client.get("/api/dashboard").json["coverage"], "2026-11-30")
         self.assertFalse(self.calls)
 
+    def test_native_stock_and_etf_exports_ignore_totals_and_non_trades(self):
+        extras = [f"辅助列{i}" for i in range(240)]
+        holdings = excel(("组合证券", [
+            ["日期", "组合编号", "证券代码", "交易市场", "持仓", *extras],
+            ["2026-10-22", "单一组合", "512000", "上交所A", 100],
+            [None, None, None, None, 100],
+        ]))
+        staged = self.preview("holdings", holdings)
+        self.assertFalse(staged["errors"])
+        self.assertEqual(staged["date"], "2026-10-22")
+        self.assertEqual(staged["rows"][0]["symbol"], "512000.SH")
+        trades = excel(("流水查询", [
+            ["发生日期", "交易日期", "组合编号", "证券代码", "交易市场", "发生数量", "发生业务", "委托方向",
+             "成交金额", "发生金额", "真实交易费用", "流水号", "成交编号", "流水状态", "重复清算标志"],
+            ["2026-12-10", "2026-12-09", "单一组合", "512000", "上交所A", -100, "证券卖出", "卖出",
+             220, 219.84, 0, 8101, "D-001", "正常", "是"],
+            ["2026-12-10", None, "单一组合", None, None, 0, "计提银行存款利息", None,
+             0, 0, 0, 8102, None, "正常", "否"],
+            [None, None, None, None, None, 100],
+        ]))
+        staged = self.preview("trades", trades)
+        self.assertFalse(staged["errors"])
+        self.assertEqual(staged["count"], 1)
+        self.assertIn("非证券成交", staged["warnings"][0])
+        record = staged["rows"][0]
+        self.assertEqual((record["date"], record["trade_id"], record["side"], record["quantity"]),
+                         ("2026-12-09", "D-001", "sell", 100))
+        self.assertAlmostEqual(record["price"], 2.2)
+        self.assertAlmostEqual(record["fee"], 0.16)
+
+    def test_empty_replacement_reverses_the_original_trade_batch(self):
+        fields = ["发生日期", "证券代码", "发生数量", "发生业务", "成交金额", "流水号"]
+        document = excel(("流水查询", [fields, [20261210, "512000", -100, "证券卖出", 220, "001"]]))
+        self.assertEqual(self.commit("trades", self.preview("trades", document)).status_code, 200)
+        report = self.client.get("/api/dashboard?day=2026-12-10").json
+        self.assertEqual(report["trades_count"], 1)
+        original = report["imports"][0]["id"]
+        empty = excel(("流水查询", [fields, [20261210, None, 0, "计提银行存款利息", 0, "002"]]))
+        self.assertIsNone(self.preview("trades", empty)["token"])
+        staged = self.client.post("/api/import/preview", data={
+            "kind": "trades", "replace_id": original, "file": (BytesIO(empty), "empty.xlsx")}, headers=AUTH).json
+        self.assertEqual(staged["count"], 0)
+        result = self.commit("trades", staged)
+        self.assertEqual(result.status_code, 200, result.json)
+        report = self.client.get("/api/dashboard?day=2026-12-10").json
+        self.assertEqual(report["trades_count"], 0)
+        self.assertEqual(report["imports"][1]["superseded_by"], report["imports"][0]["id"])
+
 
 class TrackingMathTest(TestCase):
     def test_tracking_uses_sample_std_and_excludes_intraday_quotes_and_gaps(self):
@@ -147,7 +195,7 @@ class TrackingMathTest(TestCase):
         self.assertIsNone(rows[-1]["active"])
         self.assertIsNone(analytics.metrics(rows, 20)["te"])
 
-    def test_missing_trade_price_marks_estimated_and_snapshot_reanchors(self):
+    def test_missing_trade_price_and_later_cash_reconciliation_preserve_returns(self):
         days = ["2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20"]
         stock, index = "600519.SH", "000300.SH"
         data = {
@@ -161,9 +209,11 @@ class TrackingMathTest(TestCase):
         }
         rows = analytics.simulation(data, index, days, days[-1])
         self.assertEqual(rows[1]["quality"], "估算")
-        self.assertEqual(rows[2]["quality"], "基准")
-        self.assertIsNone(rows[2]["active"])
-        self.assertEqual(rows[3]["quality"], "正式")
+        self.assertEqual(rows[2]["quality"], "估算")
+        self.assertAlmostEqual(rows[2]["active"], 0)
+        self.assertEqual(rows[2]["equity"], 2950)
+        self.assertEqual(rows[3]["quality"], "估算")
+        self.assertTrue(rows[3]["reconciled"])
 
 
 class MarketRoutingTest(TestCase):
@@ -184,6 +234,34 @@ class MarketRoutingTest(TestCase):
         self.assertEqual(market.verified_daily_rows([row, {**newer, "operation": "D"}], [code], [day]), [])
         with self.assertRaisesRegex(ValueError, "修订有冲突"):
             market.verified_daily_rows([newer, {**newer, "close": 13.0}], [code], [day])
+
+    def test_etf_uses_the_fund_daily_table(self):
+        self.assertEqual(market.instrument_type("512000.SH"), "etf")
+        self.assertEqual(market.instrument_type("159915.SZ"), "etf")
+        self.assertEqual(market.instrument_type("600519.SH"), "stock")
+        source, _ = next(iter(market.grouped_dates("etf", "512000.SH", ["2026-12-09"])))
+        self.assertEqual(source["table"], "chinaclosedfundeodprice")
+
+    def test_click_can_use_saved_vpn_after_a_network_failure(self):
+        from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError
+        profile = Path("ddb-fixture.local.json")
+        with TemporaryDirectory() as tmp:
+            vpn = Path(tmp) / "vpn.local.json"
+            vpn.touch()
+            with patch("dashboard.marketdata.history_maintenance.open_direct",
+                       side_effect=[DDBConnectionError("tcp"), "connected"]) as direct, \
+                 patch("index_strategy.history.credentials.load_config",
+                       return_value={"host": "ddb.example.test", "port": 8904, "enable_ssl": True}), \
+                 patch("dashboard.marketdata.ddb_vpn.ensure_connected") as login:
+                self.assertEqual(market.connect_ddb(profile, None, vpn), "connected")
+                self.assertEqual(direct.call_count, 2)
+                self.assertEqual(login.call_args.args, (
+                    {"host": "ddb.example.test", "port": 8904, "enable_ssl": True}, vpn, vpn))
+            with patch("dashboard.marketdata.history_maintenance.open_direct", side_effect=CredentialsUnavailable), \
+                 patch("dashboard.marketdata.ddb_vpn.ensure_connected") as login:
+                with self.assertRaises(CredentialsUnavailable):
+                    market.connect_ddb(profile, None, vpn)
+                login.assert_not_called()
 
 
 class ConnectionSettingsTest(TestCase):
@@ -228,6 +306,7 @@ class ConnectionSettingsTest(TestCase):
         self.assertEqual(mode, "ddb")
         self.assertTrue(args["profile_endpoint"])
         self.assertEqual(Path(args["profile"]), self.path / "connections/ddb.connection.local.json")
+        self.assertEqual(Path(args["vpn_profile"]), self.path / "connections/vpn.connection.local.json")
         self.assertNotIn("password", args)
 
     def test_explicit_override_and_validation_preserve_the_running_configuration(self):
@@ -258,6 +337,7 @@ class ConnectionSettingsTest(TestCase):
         result = client.post("/api/quotes/wind-history", json={"day": "2026-11-20", "since": "2026-11-19"}, headers=AUTH)
         self.assertEqual(result.status_code, 200)
         self.assertEqual(self.calls[0][0], "history")
+        self.assertNotIn("vpn_profile", self.calls[0][1])
 
 
 class BasketVersionTest(TestCase):
@@ -350,3 +430,64 @@ class ReplayAndCloseRebalanceTest(TestCase):
         self.assertAlmostEqual(rows[2]["portfolio"], .05)
         initial = {**data, "snapshots": [data["snapshots"][0]]}
         self.assertEqual(analytics.basket(initial, 1000, days[0], rounded=False)["rows"][0]["opening"], 10)
+
+    def test_small_positions_carry_prior_close_and_index_gaps_block_relative_metrics(self):
+        days = ["2026-12-04", "2026-12-07", "2026-12-08"]
+        stock, small, index = "600519.SH", "512000.SH", "000300.SH"
+        data = {"snapshots": [{"day": days[0], "cash": 0, "rows": [
+            {"symbol": stock, "quantity": 100}, {"symbol": small, "quantity": 1}]}],
+            "trades": [], "quotes": [
+                quote("stock", stock, days[0], 100), quote("stock", stock, days[1], 102),
+                quote("stock", stock, days[2], 103), quote("stock", small, days[0], 5),
+                quote("stock", small, days[2], 5.5),
+                *[quote("index", index, day, price) for day, price in zip(days, [4000, 4010, 4020], strict=True)]
+            ]}
+        rows = analytics.simulation(data, index, days, "")
+        self.assertEqual(rows[1]["carried"], [small])
+        self.assertAlmostEqual(rows[1]["portfolio"], 10205 / 10005 - 1)
+        summary = analytics.actual_window(rows, days[0], days[-1])
+        self.assertAlmostEqual(summary["portfolio_return"], 10305.5 / 10005 - 1)
+        self.assertAlmostEqual(summary["excess"], summary["portfolio_return"] - (4020 / 4000 - 1))
+        self.assertIsNotNone(summary["te"])
+        replay = analytics.history_replay(data, index, days, days[1], days[-1])
+        self.assertEqual(replay["carry_days"], 1)
+        data["quotes"] = [row for row in data["quotes"] if row["asset"] != "index" or row["day"] != days[1]]
+        summary = analytics.actual_window(analytics.simulation(data, index, days, ""), days[0], days[-1])
+        self.assertEqual(summary["index_gaps"], days[1:])
+        self.assertIsNone(summary["te"])
+        self.assertIsNone(summary["excess"])
+        self.assertIsNotNone(summary["portfolio_return"])
+
+    def test_late_actual_trades_reprice_a_previously_estimated_rebalance(self):
+        days = ["2026-12-04", "2026-12-07"]
+        sold, bought, index = "600519.SH", "512000.SH", "000300.SH"
+        data = {"snapshots": [
+            {"day": days[0], "cash": 0, "rows": [{"symbol": sold, "quantity": 100}]},
+            {"day": days[1], "cash": None, "rows": [{"symbol": bought, "quantity": 100}]},
+        ], "trades": [], "quotes": [
+            quote("stock", sold, days[0], 10), quote("stock", sold, days[1], 11),
+            quote("stock", bought, days[1], 10), *[quote("index", index, day, 4000) for day in days],
+        ]}
+        estimated = analytics.simulation(data, index, days, "")[-1]
+        self.assertAlmostEqual(estimated["portfolio"], 0.10)
+        data["trades"] = [
+            {"date": days[1], "symbol": sold, "side": "sell", "quantity": 100, "price": 10.5, "fee": 1},
+            {"date": days[1], "symbol": bought, "side": "buy", "quantity": 100, "price": 9.9, "fee": 1},
+        ]
+        repriced = analytics.simulation(data, index, days, "")[-1]
+        self.assertAlmostEqual(repriced["portfolio"], .058)
+        self.assertEqual(repriced["quality"], "正式")
+        self.assertNotIn("等待", "".join(repriced["issues"]))
+
+    def test_reference_adjustment_continues_the_portfolio_instead_of_stopping_it(self):
+        days = ["2026-12-04", "2026-12-07"]
+        code, index = "600519.SH", "000300.SH"
+        data = {"snapshots": [{"day": days[0], "cash": 0, "rows": [{"symbol": code, "quantity": 100}]}],
+                "trades": [], "quotes": [
+                    quote("stock", code, days[0], 10),
+                    {**quote("stock", code, days[1], 9.2), "reference": 9},
+                    *[quote("index", index, day, 4000) for day in days],
+                ]}
+        day = analytics.simulation(data, index, days, "")[-1]
+        self.assertAlmostEqual(day["portfolio"], 9.2 / 9 - 1)
+        self.assertIn("按行情昨收口径衔接", day["issues"][0])

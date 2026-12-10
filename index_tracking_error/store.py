@@ -175,11 +175,10 @@ def commit(path, token, day, benchmark, cash, expected_kind):
         if draft["base_version"] != version(db):
             raise ValueError("有其他导入已生效，请刷新预览后再确认")
         replace_id = document.get("replace_id")
-        if replace_id is not None:
-            replacement_row(db, replace_id, kind)
+        replaced = replacement_row(db, replace_id, kind) if replace_id is not None else None
         rows = document["records"]
         if kind == "trades":
-            day = max(row["date"] for row in rows)
+            day = max((row["date"] for row in rows), default=replaced["day"] if replaced else "")
             existing = existing_trades(db, replace_id)
             new_rows = []
             for row in rows:

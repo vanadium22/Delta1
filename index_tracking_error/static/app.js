@@ -3,7 +3,7 @@
 const byId = (id) => document.getElementById(id);
 const settings = {
   index: "000300.SH", day: "", coverage: "", capital: 100000000, rounded: false,
-  basket: "default", lookback: null, view: "history", window: 20, report: null, reportRequest: 0,
+  basket: "default", lookback: null, view: null, report: null, reportRequest: 0,
 };
 const upload = { kind: "", basket: "", revision: null, file: null, token: null, request: 0 };
 const kinds = { weights: "指数权重", holdings: "实盘持仓", blacklist: "黑名单", trades: "实盘流水" };
@@ -140,7 +140,7 @@ async function saveConnection(event, kind) {
     const data = await api("/api/connections/" + kind, values);
     account.value = "";
     showConnectionState(kind, data[kind]);
-    const message = kind === "vpn" ? "已加密保存。请按公司流程手动连接 VPN。"
+    const message = kind === "vpn" ? "已加密保存。同步 DDB 时可自动使用此配置。"
       : data.ddb.source === "explicit" ? "已加密保存。去掉 --ddb-profile 并重启后使用该设置。"
         : "已加密保存。下次同步 DDB 时生效。";
     status(feedback, message);
@@ -171,23 +171,26 @@ async function saveWindPython(event) {
   }
 }
 
+function currentView() {
+  return settings.view || (settings.report?.actual.samples > 0 ? "actual" : "history");
+}
+
 function viewRows() {
   if (!settings.report) return [];
-  return settings.view === "history" ? settings.report.history.daily : settings.report.daily;
+  return settings.report[currentView()].daily;
 }
 
 function renderChart() {
   const rows = viewRows();
   const all = rows.slice(0, rows.findLastIndex(row => row.active != null) + 1);
-  const count = settings.view === "history" ? all.length : settings.window;
   const selected = [];
-  for (let i = all.length - 1; i >= 0 && selected.length < count; i -= 1) {
+  for (let i = all.length - 1; i >= 0; i -= 1) {
     if (all[i].active == null) break;
     selected.unshift(all[i]);
   }
   byId("chart-empty").hidden = selected.length > 0;
   if (!selected.length) {
-    byId("chart-empty").querySelector("p").textContent = settings.view === "history"
+    byId("chart-empty").querySelector("p").textContent = currentView() === "history"
       ? settings.report?.history.issue || "导入日终持仓并同步历史行情后显示固定权重回放。"
       : settings.report?.holdings ? "等待至少两个相邻完整估值日。" : "导入日终持仓并同步行情后显示收益曲线。";
   }
@@ -255,9 +258,12 @@ function drawChart() {
 function renderOverview() {
   const data = settings.report;
   if (!data) return;
-  const historical = settings.view === "history";
-  const metric = historical ? data.history : data.metrics[String(settings.window)];
-  byId("actual-window").hidden = historical;
+  const view = currentView();
+  const historical = view === "history";
+  const metric = data[view];
+  for (const option of document.querySelectorAll("[data-view]")) {
+    option.setAttribute("aria-pressed", String(option.dataset.view === view));
+  }
   byId("replay-weights").hidden = !historical || !metric.weights.length;
   if (historical && metric.weights.length) {
     const weights = metric.weights.map(([code, weight]) => [code, pct(weight, 4)]);
@@ -266,10 +272,16 @@ function renderOverview() {
   }
   text("metric-te", pct(metric.te));
   text("metric-excess", signed(metric.excess == null ? null : metric.excess * 100));
-  text("metric-active", signed(metric.latest_active == null ? null : metric.latest_active * 10000, 1));
-  text("metric-status", historical ? metric.samples + "/" + metric.days + " 个有效交易日 · 固定权重模拟"
-    : metric.samples + "/" + settings.window + " 个样本 · " + metric.quality);
-  text("metric-day", (metric.latest_day || "无更新") + " · 基点");
+  text("metric-index", pct(metric.index_return));
+  text("metric-fund", pct(metric.portfolio_return));
+  text("metric-fund-label", historical ? "模拟组合累计收益" : "实盘累计收益");
+  text("metric-status", metric.samples + "/" + metric.days + " 个同日样本");
+  text("metric-index-note", metric.index_gaps.length ? "待补 " + metric.index_gaps.length + " 个指数收益日" : data.benchmark);
+  const notes = [];
+  if (metric.fund_gaps.length) notes.push("待补 " + metric.fund_gaps.length + " 个组合收益日");
+  if (metric.estimated_days) notes.push("含 " + metric.estimated_days + " 个估算日");
+  if (metric.carry_days) notes.push(metric.carry_days + " 日沿用前收盘");
+  text("metric-fund-note", notes.join(" · "));
   const latestDay = data.daily.at(-1);
   const batchStatus = latestDay && latestDay.issues.length
     ? " · " + latestDay.day + " " + latestDay.issues[0] : "";
@@ -277,15 +289,17 @@ function renderOverview() {
     ? data.benchmark + " · " + data.lookback + " 自然日" + (metric.start ? " · " + metric.start + " 至 " + metric.end : "")
       + (metric.position_day ? " · 持仓 " + metric.position_day : "")
       + (metric.quote_day ? " · 权重估值 " + metric.quote_day : "")
-      + (metric.latest_index_day ? " · " + metric.latest_index_day + " 持仓价格未齐" : "")
+      + (metric.anchor_carried?.length ? " · 权重含 " + metric.anchor_carried.length + " 只证券前收盘" : "")
       + (metric.weights.length ? " · " + (metric.cash_weight == null ? "股票市值归一化" : "现金权重 " + pct(metric.cash_weight)) : "")
       + (metric.issue ? " · " + metric.issue : "")
-    : data.benchmark + " · 最近完整估值 " + (data.valued_day || "待补")
-      + batchStatus + (settings.coverage ? "" : " · 流水日期待核对"));
-  text("chart-heading", historical ? metric.samples < metric.days ? "最近连续区间的累计收益"
-    : "固定权重组合与指数累计收益" : "组合与指数累计收益");
+    : data.benchmark + " · " + data.lookback + " 自然日 · "
+      + (metric.first_day || metric.start) + " 至 " + metric.end
+      + batchStatus);
+  text("chart-heading", metric.samples < metric.days ? "最近连续区间的累计收益"
+    : historical ? "固定权重组合与指数累计收益" : "实盘与指数累计收益");
   text("daily-heading", historical ? "历史模拟日收益" : "每日估值");
-  tableRows("daily-rows", viewRows().slice(-30).reverse().map(row => [
+  const daily = !historical && !metric.daily.length ? data.daily : metric.daily;
+  tableRows("daily-rows", daily.slice(-30).reverse().map(row => [
     row.day, row.equity == null ? "—" : "¥" + format(row.equity, 2),
     pct(row.portfolio), pct(row.benchmark), signed(row.active == null ? null : row.active * 10000, 1) + (row.active == null ? "" : " bp"),
     { text: row.quality, detail: row.issues.join("；"), className: row.quality === "缺口" ? "tag" : "" },
@@ -361,8 +375,6 @@ async function loadReport() {
     settings.coverage = data.coverage;
     byId("as-of").value = data.as_of;
     byId("as-of").max = data.today;
-    byId("coverage").max = data.today;
-    byId("coverage").value = data.coverage;
     byId("lookback").value = data.lookback;
     byId("benchmark").value = data.benchmark;
     byId("active-basket").replaceChildren(...data.baskets.map(basket =>
@@ -492,7 +504,7 @@ async function sync(source, trigger) {
   const sourceName = source === "ddb" ? "DDB" : trigger.textContent;
   const basket = settings.basket;
   const lookback = byId("lookback").valueAsNumber;
-  status("market-status", "正在请求 " + sourceName + "…");
+  status("market-status", source === "ddb" ? "正在同步 DDB，网络不可达时会尝试连接公司数据 VPN…" : "正在请求 " + sourceName + "…");
   try {
     if (source === "ddb" && lookback !== settings.lookback) {
       if (!byId("lookback").reportValidity()) {
@@ -506,8 +518,9 @@ async function sync(source, trigger) {
     const data = await api("/api/quotes/" + source, { basket, index: settings.index, day: settings.day,
       lookback: settings.lookback, since });
     if (settings.basket !== basket) return;
+    const missingIndex = data.index_missing?.length || 0;
     status("market-status", sourceName + " · " + data.through + " · 已取 " + data.covered + "/" + data.expected
-      + " 条 · 指数 " + data.index_rows + " 条");
+      + " 条" + (missingIndex ? " · 指数缺 " + missingIndex + " 个交易日，需补齐" : ""), Boolean(missingIndex));
     await loadReport();
   } catch (error) {
     if (settings.basket === basket) status("market-status", error.message, true);
@@ -526,15 +539,7 @@ byId("wind-connection").addEventListener("submit", saveWindPython);
 for (const button of document.querySelectorAll("[data-view]")) {
   button.addEventListener("click", () => {
     settings.view = button.dataset.view;
-    for (const option of document.querySelectorAll("[data-view]")) option.setAttribute("aria-pressed", String(option === button));
     renderOverview();
-  });
-}
-for (const button of document.querySelectorAll("[data-window]")) {
-  button.addEventListener("click", () => {
-    settings.window = Number(button.dataset.window);
-    for (const option of document.querySelectorAll("[data-window]")) option.setAttribute("aria-pressed", String(option === button));
-    if (settings.report) renderOverview();
   });
 }
 for (const button of document.querySelectorAll("[data-import]")) {
@@ -547,7 +552,7 @@ byId("settings").addEventListener("submit", async (event) => {
     settings.index = byId("benchmark").value;
     settings.day = byId("as-of").value;
     settings.lookback = byId("lookback").valueAsNumber;
-    await api("/api/coverage", { basket: settings.basket, date: byId("coverage").value,
+    await api("/api/coverage", { basket: settings.basket, date: settings.coverage,
       index: settings.index, lookback: settings.lookback });
     await loadReport();
   } catch (error) {
@@ -558,6 +563,7 @@ function switchBasket(basket) {
   settings.basket = basket;
   settings.index = "";
   settings.lookback = null;
+  settings.view = null;
   settings.report = null;
   status("market-status", "");
   return loadReport();

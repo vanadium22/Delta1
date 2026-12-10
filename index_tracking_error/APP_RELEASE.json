@@ -1,18 +1,21 @@
 {
   "module": "index_tracking_error",
-  "release_date": "2026-12-09",
+  "release_date": "2026-12-10",
   "release_stage": "company-acceptance",
   "company_entry": "start.cmd",
   "handoff": "PROJECT_HANDOFF.md",
   "data_directory": "runtime/",
   "default_address": "http://127.0.0.1:8787/",
   "inputs": ["weights", "holdings", "blacklist", "trades"],
-  "tracking_windows": [20, 60],
+  "tracking_window": {"calendar_days_default": 365, "configurable_per_basket": true},
+  "tracking_metrics": ["annualized_tracking_error", "cumulative_excess_return", "benchmark_return", "portfolio_return"],
   "history_replay": {"calendar_days_default": 365, "weights": "current holdings valued at latest complete close"},
   "portfolio_selection": "independent baskets; legacy data in the default basket",
   "import_revisions": "supersedes prior batch and retains its audit record",
-  "snapshot_rebalance": "unexplained holdings changes estimated at that day's close",
+  "snapshot_rebalance": "hold positions without updates; residual changes priced at the close; late trades recompute returns",
+  "missing_close": {"security_carry_weight_limit": 0.01, "benchmark_carry": false},
   "ddb_diagnostic_entry": "python -m index_tracking_error ddb-check",
+  "ddb_vpn_trigger": "manual DDB sync with an unreachable DDB endpoint",
   "connection_settings": {"entry": "连接设置", "storage": "runtime/connections/", "protection": "Windows current-user DPAPI"},
   "ddb_stock_daily_source": {
     "from": "2026-11-10",
@@ -23,5 +26,5 @@
   "daily_entry": "python -m index_tracking_error refresh",
   "wind_trigger": "manual",
   "wind_python_setting": "连接设置 / Wind Python",
-  "company_checks": ["DDB opens and closes for index and stock", "Excel imports and holding reconciliation", "T-1 coverage", "full basket and rounding", "manual Wind if needed"]
+  "company_checks": ["browser DDB sync with VPN initially disconnected", "index, stock and ETF daily closes", "Excel imports and late trade reconciliation", "T-1 coverage", "full basket and rounding", "manual Wind if needed"]
 }

@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from datetime import date, datetime
 from io import BytesIO, StringIO
-from math import isfinite
+from math import fsum, isfinite
 from pathlib import PurePosixPath
 import re
 from zipfile import ZipFile
@@ -21,6 +21,8 @@ LABELS = {
     "symbol": "证券代码", "weight": "权重", "name": "证券简称", "date": "业务日期",
     "index": "指数代码", "quantity": "股数", "price": "成交价", "fee": "费用",
     "side": "方向", "trade_id": "成交编号", "reason": "原因",
+    "booking_date": "发生日期", "ledger_id": "流水号", "operation": "发生业务", "status": "流水状态",
+    "amount": "成交金额", "cash_amount": "发生金额", "market": "交易市场", "entity": "组合编号",
 }
 ALIASES = {
     "symbol": ("证券代码", "标的代码", "股票代码", "成分券代码", "成分股代码", "成份券代码",
@@ -33,14 +35,26 @@ ALIASES = {
     "date": ("日期", "日期date", "权重日期", "生效日期", "持仓日期", "快照日期",
              "交易日期", "成交日期", "成交时间", "业务日期", "date", "tradedate"),
     "quantity": ("建仓股数", "持仓股数", "当前持仓", "持仓数量", "建仓数量", "持仓", "股份余额",
-                 "证券数量", "成交数量", "成交股数", "数量", "股数", "quantity", "qty"),
+                 "证券数量", "成交数量", "成交股数", "发生数量", "数量", "股数", "quantity", "qty"),
     "price": ("成交价", "成交价格", "成交均价", "建仓价", "建仓价格", "开仓价", "价格", "price"),
-    "side": ("买卖方向", "成交方向", "操作", "买卖", "方向", "side"),
-    "trade_id": ("成交编号", "成交序号", "成交单号", "成交合同号", "流水号", "tradeid", "dealid"),
+    "side": ("买卖方向", "成交方向", "委托方向", "操作", "买卖", "方向", "side"),
+    "trade_id": ("成交编号", "成交序号", "成交单号", "成交合同号", "tradeid", "dealid"),
     "fee": ("费用", "手续费合计", "交易费用", "手续费", "fee"),
     "reason": ("限买原因", "确认原因", "风控说明", "原因", "备注", "reason"),
+    "booking_date": ("发生日期",), "ledger_id": ("流水号",), "operation": ("发生业务",),
+    "status": ("流水状态",), "amount": ("成交金额",), "cash_amount": ("发生金额",),
+    "market": ("交易市场",), "entity": ("组合编号",),
 }
 SHEET_LIMIT = 30_000
+COLUMN_LIMIT = 512
+BUY_SELL_OPERATIONS = {"证券买入", "证券卖出", "股票买入", "股票卖出", "基金买入", "基金卖出",
+                       "ETF买入", "ETF卖出"}
+NATIVE_FEES = ("实际交易费", "交易费", "印花税", "过户费", "佣金", "经手费", "证管费",
+               "其他费", "结算费", "交割费", "结算风险金", "全额过户费")
+HEAD_LABELS = {"合计", "总计", "total", "小计"}
+EXCHANGES = {"上交所A": "SH", "沪A": "SH", "上海A股": "SH", "上海": "SH", "上交所": "SH", "上海证券交易所": "SH",
+             "SH": "SH", "深交所A": "SZ", "深A": "SZ", "深圳A股": "SZ", "深圳": "SZ", "深交所": "SZ",
+             "深圳证券交易所": "SZ", "SZ": "SZ"}
 
 
 def normalize_header(value):
@@ -52,6 +66,8 @@ HEADERS = {
 }
 HEADERS.update({"建仓股数股": "quantity", "股数股": "quantity", "持仓股数股": "quantity",
                 "成交股数股": "quantity", "成交数量股": "quantity", "持仓数量股": "quantity"})
+HEADERS.update({normalize_header(name): name for name in NATIVE_FEES})
+LABELS.update({name: name for name in NATIVE_FEES})
 
 
 def symbol(value, *, benchmark=False):
@@ -110,9 +126,9 @@ def number(value, label, *, integer=False, positive=False):
 
 def side(value):
     direction = str(value or "").strip().upper()
-    if direction in ("买", "买入", "证券买入", "B", "BUY"):
+    if direction in ("买", "买入", "证券买入", "股票买入", "基金买入", "ETF买入", "B", "BUY"):
         return "buy"
-    if direction in ("卖", "卖出", "证券卖出", "S", "SELL"):
+    if direction in ("卖", "卖出", "证券卖出", "股票卖出", "基金卖出", "ETF卖出", "S", "SELL"):
         return "sell"
     raise ValueError("方向应为买入或卖出")
 
@@ -145,9 +161,9 @@ def workbook(data, name):
 
 
 def xlsx_rows(sheet):
-    if (sheet.max_row or 0) > SHEET_LIMIT or (sheet.max_column or 0) > 128:
+    if (sheet.max_row or 0) > SHEET_LIMIT or (sheet.max_column or 0) > COLUMN_LIMIT:
         raise ValueError("工作表尺寸过大，请只保留所需数据区域")
-    for i, row in enumerate(sheet.iter_rows(max_col=min(sheet.max_column or 128, 128)), 1):
+    for i, row in enumerate(sheet.iter_rows(max_col=min(sheet.max_column or COLUMN_LIMIT, COLUMN_LIMIT)), 1):
         if i > SHEET_LIMIT:
             raise ValueError("工作表超出 30,000 行")
         yield tuple((cell.value, cell.number_format and "%" in cell.number_format, cell.data_type == "f")
@@ -156,7 +172,7 @@ def xlsx_rows(sheet):
 
 def xls_rows(book, name, xlrd):
     sheet = book.sheet_by_name(name)
-    if sheet.nrows > SHEET_LIMIT or sheet.ncols > 128:
+    if sheet.nrows > SHEET_LIMIT or sheet.ncols > COLUMN_LIMIT:
         raise ValueError("工作表尺寸过大，请只保留所需数据区域")
     for row in sheet.get_rows():
         yield tuple((xlrd.xldate_as_datetime(c.value, book.datemode) if c.ctype == xlrd.XL_CELL_DATE
@@ -176,7 +192,14 @@ def column_map(row):
 def inspect_sheet(rows, required):
     for i, header in enumerate(rows, 1):
         columns = column_map(header)
-        if set(required) <= columns.keys():
+        found = set(columns)
+        if "booking_date" in found:
+            found.add("date")
+        if "ledger_id" in found:
+            found.add("trade_id")
+        if "operation" in found:
+            found.add("side")
+        if set(required) <= found:
             return i, header, columns
         if i >= 30:
             break
@@ -214,20 +237,36 @@ def row_values(kind, columns, row):
         value, _, formula = row[i]
         if formula:
             raise ValueError(f"{LABELS[key]}为 Excel 公式，请粘贴为值后导入")
-        return default if value in (None, "") else value
+        return default if value is None or isinstance(value, str) and not value.strip() else value
 
+    native_trade = kind == "trades" and "operation" in columns
+    native_holding = kind == "holdings" and {"entity", "market"} <= columns.keys()
     code = get("symbol")
+    day = get("date") or (get("booking_date") if kind == "trades" else None)
+    if isinstance(code, str) and code.strip().casefold() in HEAD_LABELS:
+        return None
+    if not code and not day and (native_trade or native_holding):
+        return None
+    if native_trade:
+        operation = str(get("operation", "")).strip().upper()
+        if operation and operation not in BUY_SELL_OPERATIONS:
+            return {"skip": "非证券成交"}
+        if get("status") and str(get("status")).strip() not in {"正常", "有效", "已成交", "已复核", "已确认"}:
+            return {"skip": "非有效状态"}
     if code is None:
         if any(i < len(row) and row[i][0] not in (None, "") for i in columns.values()):
             raise ValueError("存在业务字段但证券代码为空")
         return None
-    if str(code).strip() in ("合计", "总计", "Total", "TOTAL") and kind == "weights":
-        return None
+    market = str(get("market", "")).strip().upper()
+    exchange = EXCHANGES.get(market)
+    if market and (native_trade or native_holding) and not exchange:
+        return {"skip": "非沪深 A 股市场"}
     result = {"symbol": symbol(code)}
+    if exchange and result["symbol"].split(".")[-1] != exchange:
+        raise ValueError("证券代码与交易市场不一致")
     name = get("name")
     if name:
         result["name"] = str(name).strip()[:60]
-    day = get("date")
     if day is not None:
         result["date"] = iso_day(day)
     if kind == "weights":
@@ -237,21 +276,55 @@ def row_values(kind, columns, row):
         if code is not None:
             result["index"] = symbol(code, benchmark=True)
     elif kind in ("holdings", "trades"):
-        result["quantity"] = number(get("quantity"), "股数", integer=True, positive=kind == "trades")
+        shares = get("quantity")
+        if native_trade and isinstance(shares, (str, int, float)) and str(shares).strip().startswith("-"):
+            shares = str(shares).strip()[1:]
+        result["quantity"] = number(shares, "股数", integer=True, positive=kind == "trades")
+        if (native_trade or native_holding) and get("entity") is not None:
+            result["_entity"] = str(get("entity")).strip()
         price = get("price")
         if price is not None:
-            result["price"] = number(price, "成交价", positive=True)
+            parsed_price = number(price, "成交价", positive=kind != "trades")
+            if parsed_price > 0:
+                result["price"] = parsed_price
         if kind == "trades":
-            if not day or get("trade_id") is None:
+            trade_id = get("trade_id") or get("ledger_id")
+            if not day or trade_id is None:
                 raise ValueError("成交日期及成交编号不能为空")
-            result["trade_id"] = str(get("trade_id")).strip()[:100]
+            result["trade_id"] = str(int(trade_id) if isinstance(trade_id, float) and trade_id.is_integer()
+                                     else trade_id).strip()[:100]
             if not result["trade_id"]:
                 raise ValueError("成交编号不能为空")
-            result["side"] = side(get("side"))
-            result["fee"] = number(get("fee", 0), "费用")
+            result["side"] = side(get("side") or get("operation"))
+            if native_trade:
+                if operation and side(operation) != result["side"]:
+                    raise ValueError("发生业务与委托方向不一致")
+                result.update(native_trade_facts(get, result["side"], result["quantity"]))
+            else:
+                result["fee"] = number(get("fee", 0), "费用")
     elif kind == "blacklist":
         result["reason"] = str(get("reason", ""))[:120]
     return result
+
+
+def native_trade_facts(get, direction, shares):
+    def magnitude(value, label):
+        return number(str(value or 0).strip().removeprefix("-"), label)
+
+    gross = magnitude(get("amount"), "成交金额")
+    net = get("cash_amount")
+    if gross and net not in (None, "", 0):
+        cash = magnitude(net, "发生金额")
+        implied_fee = gross - cash if direction == "sell" else cash - gross
+        if implied_fee >= -0.015:
+            return {"price": gross / shares, "fee": round(max(0, implied_fee), 8)}
+    components = fsum(magnitude(get(name), name) for name in NATIVE_FEES
+                      if name not in {"实际交易费", "交易费", "全额过户费"})
+    explicit = get("fee")
+    fee = magnitude(explicit, "费用") if explicit is not None else max(
+        components, magnitude(get("实际交易费"), "实际交易费"), magnitude(get("交易费"), "交易费")
+    )
+    return {"price": gross / shares, "fee": fee} if gross else {"fee": fee}
 
 
 def preview(data, filename, kind, sheet="", unit="auto"):
@@ -276,7 +349,7 @@ def preview(data, filename, kind, sheet="", unit="auto"):
             raise ValueError("所选工作表的表头不符合此导入类型")
         name, (header_line, header, columns) = selected
         records, warnings, errors = [], [], []
-        seen = set()
+        seen, entities, skipped = {}, set(), {}
         duplicates = rows_read = failed = 0
         for line, row in enumerate(read(name), 1):
             if line <= header_line:
@@ -285,14 +358,28 @@ def preview(data, filename, kind, sheet="", unit="auto"):
                 item = row_values(kind, columns, row)
                 if item is None:
                     continue
+                if "skip" in item:
+                    reason = item["skip"]
+                    skipped[reason] = skipped.get(reason, 0) + 1
+                    continue
+                entity = item.pop("_entity", None)
+                if entity:
+                    entities.add(entity)
                 rows_read += 1
                 key = ((item["date"], item["trade_id"]) if kind == "trades" else item["symbol"])
                 if key in seen:
                     duplicates += 1
+                    if kind == "trades" and "operation" in columns and item == seen[key]:
+                        skipped["重复成交"] = skipped.get("重复成交", 0) + 1
+                        continue
+                    if kind == "holdings" and {"entity", "market"} <= columns.keys() and item["date"] == seen[key]["date"]:
+                        seen[key]["quantity"] += item["quantity"]
+                        seen[key].pop("price", None)
+                        continue
                     if kind != "blacklist":
                         raise ValueError("业务主键重复，请先核对")
                     continue
-                seen.add(key)
+                seen[key] = item
                 records.append(item)
             except ValueError as error:
                 failed += 1
@@ -300,10 +387,18 @@ def preview(data, filename, kind, sheet="", unit="auto"):
                     errors.append(f"第 {line} 行：{error}")
         if duplicates and kind == "blacklist":
             warnings.append(f"{duplicates} 条重复证券代码已合并")
-        if not records and not failed and kind != "blacklist":
+        if duplicates and kind == "holdings" and {"entity", "market"} <= columns.keys():
+            warnings.append(f"{duplicates} 条同券分账户持仓已按股数合并")
+        if len(entities) > 1:
+            errors.append("一个篮子只导入一个组合，请按组合分别导出")
+        if skipped:
+            warnings.append("已跳过" + "、".join(f"{count} 行{reason}" for reason, count in skipped.items()))
+        if not records and not failed and kind not in ("blacklist", "trades"):
             errors.append("没有读到有效数据")
         if not records and not failed and kind == "blacklist":
             warnings.append("这是空黑名单，生效日期起会解除本项目此前的限买名单")
+        if not records and not failed and kind == "trades":
+            warnings.append("本表没有证券成交，当日按无交易处理")
         dates = sorted({row["date"] for row in records if "date" in row})
         indices = sorted({row["index"] for row in records if "index" in row})
         if kind in ("weights", "holdings") and len(dates) > 1:

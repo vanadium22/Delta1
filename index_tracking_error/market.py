@@ -52,6 +52,8 @@ def run_worker(python, mode, arguments, *, timeout=150):
         date_batches = (len(arguments["days"]) + DDB_SESSION_BATCH - 1) // DDB_SESSION_BATCH + 1
         symbol_batches = (len(arguments["stocks"]) + 99) // 100 + 1
         timeout = max(timeout, min(900, 45 + 8 * date_batches * symbol_batches))
+        if arguments.get("vpn_profile"):
+            timeout += 170
     try:
         result = subprocess.run(
             [str(interpreter), "-X", "utf8", "-m", "index_tracking_error.market", mode],
@@ -83,7 +85,7 @@ def grouped_dates(asset, sample, days):
     from dashboard.marketdata.overview_daily import PKEY_DAILY_START, daily_source
 
     result = {}
-    if asset == "stock" and not sample.endswith((".SH", ".SZ")):
+    if asset in ("stock", "etf") and not sample.endswith((".SH", ".SZ")):
         raise ValueError("股票行情仅支持深沪证券代码")
     for day in days:
         source = daily_source(sample, asset, day)
@@ -122,10 +124,48 @@ def verified_daily_rows(records, codes, dates):
             if not removed and prices[1] is not None]
 
 
-def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False):
+def connect_ddb(profile, endpoint, vpn_profile=None):
+    from dashboard.marketdata.ddb_connection import with_endpoint
+    from dashboard.marketdata.ddb_vpn import VPNError, ensure_connected, message, reachable
+    from dashboard.marketdata.history_maintenance import DDBConnectionError, open_direct
+    from index_strategy.history.credentials import load_config
+
+    try:
+        return open_direct(profile, endpoint=endpoint)
+    except DDBConnectionError as error:
+        if vpn_profile is None:
+            raise
+        value = load_config(profile)
+        try:
+            connection = with_endpoint(value, endpoint) if endpoint else value
+            target = {"host": connection["host"], "port": int(connection["port"]),
+                      "enable_ssl": connection.get("enable_ssl", True)}
+        finally:
+            value.clear()
+        if str(error) != "tcp" and reachable(target["host"], target["port"], target["enable_ssl"]):
+            raise
+        if not vpn_profile.is_file():
+            raise ValueError("DDB 网络不可达。请先在连接设置保存公司数据 VPN 账号密码。") from None
+        try:
+            ensure_connected(target, vpn_profile, vpn_profile)
+        except VPNError as vpn_error:
+            if vpn_error.code == "configuration":
+                raise ValueError("公司数据 VPN 配置无法使用，请在连接设置核对网关并重新保存账号密码。") from None
+            raise ValueError(message(vpn_error)) from None
+    return open_direct(profile, endpoint=endpoint)
+
+
+def instrument_type(code):
+    if (code.endswith(".SH") and code.startswith("5") or
+            code.endswith(".SZ") and code.startswith(("15", "16"))):
+        return "etf"
+    return "stock"
+
+
+def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None):
     import numpy as np
     from dashboard.marketdata.ddb_connection import app_endpoint
-    from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError, open_direct
+    from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError
 
     codes = [benchmark, *stocks]
     if not days or any(not CODE.fullmatch(code) for code in codes):
@@ -137,8 +177,10 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False):
     client = None
     output = []
     try:
-        client = open_direct(profile, endpoint=None if profile_endpoint else app_endpoint({}))
-        for asset, symbols in (("index", [benchmark]), ("stock", stocks)):
+        client = connect_ddb(profile, None if profile_endpoint else app_endpoint({}), vpn_profile)
+        instruments = (("index", [benchmark]), *((kind, [code for code in stocks if instrument_type(code) == kind])
+                                                 for kind in ("stock", "etf")))
+        for asset, symbols in instruments:
             if not symbols:
                 continue
             for source, sessions in grouped_dates(asset, symbols[0], days):
@@ -173,7 +215,7 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False):
                         for code, day, (opened, closed, reference) in verified_daily_rows(
                             frame.to_dict("records"), codes, batch_days
                         ):
-                            output.append({"asset": asset, "symbol": code, "day": day,
+                            output.append({"asset": "stock" if asset == "etf" else asset, "symbol": code, "day": day,
                                            "source": f"DDB {source['db']}/{source['table']}",
                                            "open": opened, "close": closed, "reference": reference})
     except CredentialsUnavailable:
@@ -221,20 +263,25 @@ def wind_rows(mode, benchmark, stocks, days):
                                      "source": "Wind 实时", "close": close})
             return rows
         for code, asset in instruments:
-            result = w.wsd(code, "open,close,pre_close", days[0], days[-1], "Period=D;Days=Trading;Fill=Blank;PriceAdj=U")
+            result = w.wsd(code, "close,pre_close", days[0], days[-1], "Period=D;Days=Trading;Fill=Blank;PriceAdj=U")
             if result.ErrorCode != 0:
-                raise ValueError("Wind 日线查询失败，请核对权限、指数代码及日期")
+                if asset == "index":
+                    raise ValueError("Wind 指数日线查询失败，请核对权限、指数代码及日期")
+                continue
             fields = {field.casefold(): values for field, values in zip(result.Fields, result.Data)}
             if not result.Times:
                 continue
-            if not {"open", "close", "pre_close"} <= fields.keys():
-                raise ValueError("Wind 日线回包字段不完整")
-            for when, opened, closed, reference in zip(result.Times, fields["open"], fields["close"], fields["pre_close"], strict=True):
+            if "close" not in fields:
+                if asset == "index":
+                    raise ValueError("Wind 指数日线缺收盘价字段")
+                continue
+            prior_closes = fields.get("pre_close", [None] * len(result.Times))
+            for when, closed, reference in zip(result.Times, fields["close"], prior_closes, strict=True):
                 day = str(when)[:10]
                 close = positive(closed)
                 if close and day in days:
                     rows.append({"asset": asset, "symbol": code, "day": day, "source": "Wind 日终",
-                                 "open": positive(opened), "close": close, "reference": positive(reference)})
+                                 "close": close, "reference": positive(reference)})
         return rows
     finally:
         w.stop()
@@ -245,6 +292,8 @@ def main():
         mode = sys.argv[1]
         request = json.load(sys.stdin)
         if mode == "ddb":
+            if request.get("vpn_profile"):
+                request["vpn_profile"] = local_path(request["vpn_profile"])
             rows = ddb_rows(local_path(request.pop("profile")), **request)
         else:
             rows = wind_rows(mode, **request)
