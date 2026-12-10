@@ -8,13 +8,12 @@ import json
 from shared_data.io import atomic_json, sha256
 
 from .baseline import ACCOUNTS, BASE_DAY
-from .flow_accounts import EVIDENCE_VERSION, day_evidence, infer_accounts, resolve_flow_accounts
 from .ledger import Day, Ledger, Movement, ZERO
 from .sources import read_source
 
 
 CACHE_FILENAME = "daily_cache.json"
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def encode(value):
@@ -70,24 +69,12 @@ def resume(root, days, baseline):
     entries = payload["days"]
     ledger = Ledger(baseline)
     fingerprints = []
-    flows = {}
-    evidence = {}
-    saved_evidence = payload.get("account_evidence", {})
-    if saved_evidence.get("version") != EVIDENCE_VERSION:
-        saved_evidence = {}
     for day in days:
         archive = root / "flows" / f"{day}.xlsx"
         fingerprint = source_hash(archive)
         if fingerprint is None:
             raise FileNotFoundError(f"缺少交易日 {day} 的流水 Excel：{archive}")
         fingerprints.append(fingerprint)
-        record = saved_evidence.get("days", {}).get(day, {})
-        if record.get("sha") != fingerprint:
-            flows[day] = read_source(archive, "flow", day)
-            record = {"sha": fingerprint, "rows": day_evidence(flows[day])}
-        evidence[day] = record
-    payload["account_evidence"] = {"version": EVIDENCE_VERSION, "days": evidence}
-    assignments = infer_accounts({day: record["rows"] for day, record in evidence.items()}, baseline)
 
     previous = BASE_DAY
     first = 0
@@ -95,7 +82,6 @@ def resume(root, days, baseline):
         entry = entries.get(day)
         saved_frame = entry.get("frame") if isinstance(entry, dict) else None
         if (not isinstance(saved_frame, dict) or entry.get("flow") != fingerprint
-                or entry.get("assignments", {}) != assignments.get(day, {})
                 or saved_frame.get("previous_date") != previous):
             break
         previous = day
@@ -114,14 +100,10 @@ def resume(root, days, baseline):
             del entries[day]
         print(f"持仓增量计算 {todo[0]} 至 {todo[-1]}，共 {len(todo)} 个交易日。", flush=True)
     for offset, day in enumerate(todo):
-        rows = flows.pop(day, None)
-        if rows is None:
-            rows = read_source(root / "flows" / f"{day}.xlsx", "flow", day)
-        assigned = assignments.get(day, {})
-        rows = resolve_flow_accounts(rows, assigned)
+        rows = read_source(root / "flows" / f"{day}.xlsx", "flow", day)
         rows.sort(key=lambda row: (str(row.get("dealDate")), str(row.get("dealTime")), str(row["id"])))
         frame = ledger.advance(day, previous, rows)
-        entries[day] = {"flow": fingerprints[first + offset], "assignments": assigned, "frame": pack_day(frame)}
+        entries[day] = {"flow": fingerprints[first + offset], "frame": pack_day(frame)}
         previous = day
         if (offset + 1) % 30 == 0:
             print(f"持仓已算到 {day}（{offset + 1}/{len(todo)}）", flush=True)

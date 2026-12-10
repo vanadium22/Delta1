@@ -10,7 +10,6 @@ from openpyxl import Workbook, load_workbook
 from .baseline import ACCOUNTS, BASE_DAY
 from .daily_cache import resume, save
 from .desk_pnl import DESKS, desk_tables
-from .flow_accounts import day_evidence, infer_accounts
 from .ledger import Ledger, report
 from .sources import read_source, write_source
 from .supplemental import BOOK_NAME, classifications, index_etf, publish_supplemental, strategy_account_table
@@ -23,29 +22,27 @@ class SupplementalTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def test_attribution_restarts_at_first_unassigned_day_and_leaves_source_intact(self):
-        dates = ("2026-05-11", "2026-07-07", "2026-10-20", "2026-12-02", "2026-12-03")
-        buy = {**record(dates[0], "buy", "BUYER", 100, 10, fee=0), "tradeAccount": None}
-        dividend = {**record(dates[1], "dividend", "SELLER", 0, 0, flag="CLOSE", fee=0),
-                    "type": "DIVIDEND", "dealBalance": 10, "dealBalanceWithFee": 10}
-        bonus = {**record(dates[2], "bonus", "BUYER", 40, 0, fee=0), "tradeAccount": None, "type": "BONUS"}
-        sell = record(dates[3], "sale", "SELLER", 140, 9, flag="CLOSE")
-        reopen = record(dates[4], "reopen", "BUYER", 3, 11)
+    def test_cash_rows_go_to_2602_immediately_and_futures_keep_account_mapping(self):
+        first, second = "2026-05-11", "2026-10-20"
+        buy = {**record(first, "buy", "BUYER", 100, 10, fee=0), "tradeAccount": None}
+        etf = record(first, "etf", "BUYER", 200, 2, code="510500.SH", account="5524")
+        future = record(first, "future", "BUYER", 2, 5000, code="IM2612.CFE", account="5526")
+        no_account = {**future, "id": "unassigned-future", "tradeAccount": None}
+        bonus = {**record(second, "bonus", "BUYER", 40, 0, fee=0), "tradeAccount": None, "type": "BONUS"}
         baseline = {"day": BASE_DAY, "positions": []}
-        for day, row in zip(dates, (buy, dividend, bonus, sell, reopen)):
-            write_source(self.root / "flows" / f"{day}.xlsx", "flow", day, [row])
-        _, before_sales = resume(self.root, list(dates[:3]), baseline)
-        self.assertFalse(before_sales["days"][dates[0]]["assignments"])
-        save(self.root, before_sales)
-        ledger, updated = resume(self.root, list(dates), baseline)
-        self.assertEqual(updated["days"][dates[0]]["assignments"], {"buy": ACCOUNTS["2602"]})
-        self.assertEqual(updated["days"][dates[2]]["assignments"], {"bonus": ACCOUNTS["2602"]})
-        self.assertEqual(ledger.positions["2602", "600000.SH"], (3, 0))
-        self.assertIsNone(read_source(self.root / "flows" / f"{dates[0]}.xlsx", "flow", dates[0])[0]["tradeAccount"])
-        evidence = {day: day_evidence([row]) for day, row in zip(dates, (buy, dividend, bonus, sell))}
-        conflicting = {**sell, "tradeAccount": ACCOUNTS["5526"]}
-        evidence[dates[3]] = day_evidence([conflicting])
-        self.assertEqual(infer_accounts(evidence, baseline), {})
+        archive = self.root / "flows" / f"{first}.xlsx"
+        write_source(archive, "flow", first, [buy, etf, future, no_account])
+        ledger, cached = resume(self.root, [first], baseline)
+        self.assertEqual(ledger.positions, {("2602", "600000.SH"): (100, 0), ("2602", "510500.SH"): (200, 0),
+                                            ("5526", "IM2612.CFE"): (2, 0)})
+        self.assertEqual(len(cached["days"][first]["frame"]["book_issues"]), 3)
+        save(self.root, cached)
+        write_source(self.root / "flows" / f"{second}.xlsx", "flow", second, [bonus])
+        ledger, _ = resume(self.root, [first, second], baseline)
+        self.assertEqual(ledger.positions["2602", "600000.SH"], (140, 0))
+        original = read_source(archive, "flow", first)
+        self.assertIsNone(original[0]["tradeAccount"])
+        self.assertEqual(original[1]["tradeAccount"], ACCOUNTS["5524"])
 
     def test_close_without_holdings_is_flagged_but_a_short_open_is_booked(self):
         day = "2026-12-01"

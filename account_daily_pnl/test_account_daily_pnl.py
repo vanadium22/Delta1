@@ -424,7 +424,7 @@ class DailyReportTests(unittest.TestCase):
     def test_bct_history_review_keeps_archive_for_failed_or_abnormal_results(self):
         day = "2025-12-30"
         archive = self.root / "flows" / f"{day}.xlsx"
-        original = record(day, "original", "BUYER", 1, 105)
+        original = record(day, "original", "BUYER", 1, 5000, code="IM2601.CFE", account="5526")
         write_source(archive, "flow", day, [original])
         old = sha256(archive)
         client = FakeBct(None)
@@ -439,6 +439,20 @@ class DailyReportTests(unittest.TestCase):
                 self.assertIn("保留原归档", log.getvalue())
                 self.assertEqual(sha256(archive), old)
         self.assertFalse((archive.parent / "_revisions").exists())
+
+    def test_bct_history_review_accepts_spot_correction_with_empty_account(self):
+        day = "2025-12-30"
+        path = self.root / "flows" / f"{day}.xlsx"
+        initial = record(day, "buy", "BUYER", 1, 105)
+        corrected = {**record(day, "buy", "BUYER", 2, 105), "tradeAccount": None}
+        write_source(path, "flow", day, [initial])
+        old = sha256(path)
+        client = FakeBct(None)
+        client.events = [corrected]
+        self.assertEqual(archive_missing(self.root, [day], [], None, review_days={day}, client_factory=lambda: client), set())
+        saved, = read_source(path, "flow", day)
+        self.assertEqual((saved["dealAmount"], saved["tradeAccount"]), (2, None))
+        self.assertEqual(sha256(path.parent / "_revisions" / day / f"{old}.xlsx"), old)
 
     def test_explicit_review_reports_pending_when_bct_returns_anomalous_empty_day(self):
         with patch("account_daily_pnl.sources.BctClient", FakeBct):

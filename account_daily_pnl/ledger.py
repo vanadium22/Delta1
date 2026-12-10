@@ -10,6 +10,7 @@ from .baseline import ACCOUNTS, ACCOUNT_IDS
 
 ZERO = Decimal(0)
 FUTURES_MULTIPLIERS = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}
+CASH_SECURITY = re.compile(r"\d{6}\.(?:SH|SZ|BJ)")
 NO_POSITION = (ZERO, ZERO)
 STRATEGY_ACCOUNT = "2602"
 STRATEGY_YEAR = "2026"
@@ -40,7 +41,7 @@ def money(value):
 
 
 def multiplier(code):
-    if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code):
+    if CASH_SECURITY.fullmatch(code):
         return 1
     future = re.fullmatch(r"(IF|IH|IC|IM)\d{4}\.CFE", code)
     if future:
@@ -153,16 +154,18 @@ class Ledger:
             if row["id"] in identifiers or not row["id"]:
                 raise ValueError(f"{day} 出现重复或空白流水 ID。")
             identifiers.add(row["id"])
+            code = str(row["instrumentId"]).strip().upper()
+            kind = row["type"]
             source_account = str(row["tradeAccount"] or "").strip()
-            account = ACCOUNT_IDS.get(source_account)
+            recorded_account = ACCOUNT_IDS.get(source_account)
+            account = STRATEGY_ACCOUNT if CASH_SECURITY.fullmatch(code) else recorded_account
             if account is None:
                 if not source_account:
-                    book_issues.append(f"{day} {row['instrumentId']} {row['type']} #{row['id']} 未提供交易账户。")
+                    book_issues.append(f"{day} {code} {kind} #{row['id']} 未提供交易账户。")
                 continue
-            code = str(row["instrumentId"]).upper()
-            kind = row["type"]
-            if row.get("_inferred_account"):
-                book_issues.append(f"{day} {code} {kind} #{row['id']} 原账号空白。按唯一账户分红及后续平仓数量核对归入 {account}。")
+            if account != recorded_account:
+                book_issues.append(f"{day} {code} {kind} #{row['id']} 原账号为{source_account or '空白'}。"
+                                   f"按场内现货口径归入 {account}。")
             try:
                 if row["currencyCode"] != "CNY":
                     raise ValueError("未配置非人民币流水。")
