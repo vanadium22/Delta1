@@ -1,0 +1,145 @@
+from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from .daily_cache import pack_day
+from .hedge_attribution import PENDING, attribute, attribution_day, cash_days, eligible_events
+from .ledger import Ledger, report
+from .sources import write_source
+from .test_account_daily_pnl import record
+
+
+CODE = "600000.SH"
+LEND, CLIENT = "lending", "client_position"
+
+
+def snap(long_qty, other_qty, price):
+    return {CODE: {"units": {LEND: str(long_qty), CLIENT: str(other_qty)}, "price": str(price)}}
+
+
+def fill(identifier, qty, price, fee=0):
+    return {"id": identifier, "time": "11:00", "kind": "TRADE", "quantity": D(qty),
+            "cash": D(-qty * price - fee), "price": price}
+
+
+def cash(opening, closing, previous, close, events):
+    return {CODE: {"open": D(opening), "close": D(closing), "prior": D(previous), "price": D(close),
+                   "pnl": D(closing * close - opening * previous) + sum(e["cash"] for e in events),
+                   "events": events}}
+
+
+class HedgeAttributionTests(unittest.TestCase):
+    def test_short_hedge_partial_overfill_and_close_at_actual_fill_prices(self):
+        old, current = snap(0, 0, 10), snap(600, 400, 12)
+        a = attribution_day("2026-12-01", old, current,
+                            cash(0, -500, 10, 12, [fill("a", -300, 11, 3), fill("b", -200, 13, 2)]), {}, True)
+        self.assertEqual(a["state"][CODE][0], {LEND: -300, CLIENT: -200})
+        self.assertEqual(a["cash"], {LEND: -63, CLIENT: -42, PENDING: 0})
+        self.assertEqual([r[8] for r in a["symbols"]], [300, 200])
+        self.assertEqual(sum(r[8] for r in a["fills"]), 5895)
+        self.assertEqual([r[7] for r in a["fills"]], [11, 11, 13, 13])
+        b = attribution_day("2026-12-02", current, snap(600, 400, 13),
+                            cash(-500, -1200, 12, 13, [fill("c", -700, 13)]), a["state"], False)
+        self.assertEqual(b["state"][CODE][0], {LEND: -720, CLIENT: -480})
+        self.assertEqual(b["exposure_pnl"], {LEND: 300, CLIENT: 200, PENDING: 0})
+        self.assertEqual(b["cash"], {LEND: -300, CLIENT: -200, PENDING: 0})
+        c = attribution_day("2026-12-03", snap(600, 400, 13), snap(0, 400, 12),
+                            cash(-1200, -480, 13, 12, [fill("d", 720, 12)]), b["state"], False)
+        # Both groups have shorts to unwind, including the client's previous 80-share overfill.
+        self.assertEqual(sum(c["state"][CODE][0].values()), -480)
+        self.assertEqual(sum(c["cash"].values()), c["control"])
+
+    def test_estimated_opening_expires_and_an_unmatched_symbol_stays_visible(self):
+        old, new = snap(-6, -4, 10), snap(0, -4, 12)
+        day = attribution_day("2026-12-01", old, new, cash(10, 4, 10, 12, [fill("close", -6, 11)]), {}, True)
+        self.assertEqual(day["cash"], {LEND: 6, CLIENT: 8, PENDING: 0})
+        self.assertEqual(day["state"][CODE], [{CLIENT: 4}, {CLIENT: 4}])
+        end = attribution_day("2026-12-02", new, snap(0, 0, 11),
+                              cash(4, 0, 12, 11, [fill("exit", -4, 11)]), day["state"], False)
+        self.assertFalse(end["state"])
+        unmatched = attribution_day("2026-12-01", {}, {}, cash(2, 4, 10, 12, [fill("x", 2, 8)]), {}, True)
+        self.assertEqual(unmatched["cash"], {LEND: 0, CLIENT: 0, PENDING: 12})
+        self.assertEqual(unmatched["state"][CODE], [{PENDING: 4}, {PENDING: 2}])
+
+    def test_ledger_events_exclude_bottom_index_etf_and_allocate_corporate_actions(self):
+        old, day = "2025-12-31", "2026-12-01"
+        baseline = {"day": old, "positions": [{"account": "2602", "code": CODE, "side": "long",
+                                               "quantity": 20, "price": 10}], "equity_candidates": {}}
+        rows = [record(day, "1", "BUYER", 20, 10, fee=2), record(day, "2", "SELLER", 24, 11, flag="CLOSE", fee=6),
+                {**record(day, "3", "BUYER", 2, 0, fee=0), "type": "BONUS"},
+                {**record(day, "4", "BUYER", 0, 0, fee=0), "type": "DIVIDEND", "dealBalance": 9, "dealBalanceWithFee": 9},
+                record(day, "5", "BUYER", 10, 1, fee=1, code="510300.SH")]
+        ledger = Ledger(baseline)
+        frame = ledger.advance(day, old, rows)
+        prices = {(day, CODE): (D(12), "sample"), (day, "510300.SH"): (D(1), "sample")}
+        funding = {key: {} for key in ("opening", "equity", "movements", "confirmed_through", "weighted")}
+        overview, detail, _ = report(frame, ledger, baseline, prices, funding)
+        facts = {day: {"rows": overview, "detail": detail}}
+        entries = {day: {"frame": pack_day(frame)}}
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_source(root / "flows" / f"{day}.xlsx", "flow", day, rows)
+            kwargs = (root, [day], facts, entries, {"index_etf_classification": {"510300.SH": True}}, True)
+            days = cash_days(*kwargs)
+            with patch("account_daily_pnl.hedge_attribution.read_source", side_effect=AssertionError("cached")):
+                self.assertEqual(days, cash_days(*kwargs))
+            next_day = "2026-12-02"
+            bonus = [{**rows[2], "id": "bonus-only", "tradingDate": next_day, "dealDate": next_day}]
+            frame = ledger.advance(next_day, day, bonus)
+            write_source(root / "flows" / f"{next_day}.xlsx", "flow", next_day, bonus)
+            events = eligible_events(root, {"frame": pack_day(frame)}, next_day)
+            self.assertEqual(events[CODE][0]["quantity"], 2)
+        self.assertEqual(set(days[day]), {CODE})
+        values = days[day][CODE]
+        self.assertEqual([r["quantity"] for r in values["events"]], [20, -4, 2, 0])
+        self.assertEqual(values["events"][1]["cash"], 43)
+        result = attribution_day(day, {}, snap(-9, -9, 12), days[day], {}, True)
+        self.assertEqual(result["cash"], {LEND: 33, CLIENT: 33, PENDING: 0})
+
+    def test_daily_control_revision_cache_and_gap(self):
+        dates = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]
+        prior, one, two, gap = dates
+        trace = {day: {"exposure": snapshot, "notes": {}, "asset_pnl": {CODE: {LEND: "6", CLIENT: "4"}}}
+                 for day, snapshot in zip(dates, [snap(0, 0, 10), snap(6, 4, 10), snap(6, 4, 11)])}
+        trace[gap] = {"notes": {}}
+        amounts = {k: {one: D(3), two: D(1)} for k in (LEND, CLIENT)}
+        accounts = {one: cash(0, -5, 10, 10, [fill("original", -5, 10)]), two: cash(-5, -5, 10, 11, [])}
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            combined, tables = attribute(dates, one, trace, amounts, accounts, root)
+            self.assertEqual(combined[LEND], {one: 3, two: -2, gap: None})
+            with patch("account_daily_pnl.hedge_attribution.attribution_day", side_effect=AssertionError("cached")):
+                self.assertEqual(attribute(dates, one, trace, amounts, accounts, root), (combined, tables))
+            trace[one]["exposure"] = snap(2, 8, 10)
+            revised, _ = attribute(dates, one, trace, amounts, accounts, root)
+            self.assertEqual(revised[LEND][two], 0)
+            accounts[one] = cash(0, -5, 10, 10, [fill("revised-price", -5, 11)])
+            corrected, audit = attribute(dates, one, trace, amounts, accounts, root)
+            self.assertEqual(corrected[LEND][one], 4)
+            self.assertEqual(corrected[CLIENT][one], 7)
+            self.assertEqual(audit[2][2][0][2], "revised-price")
+            accounts[two][CODE]["pnl"] = D(7)
+            blocked, checks = attribute(dates, one, trace, amounts, accounts, root)
+            self.assertIsNone(blocked[LEND][two])
+            self.assertIn("与账户核算不符", checks[0][2][3][7])
+
+    def test_gap_with_trades_waits_for_repair_and_keeps_old_owners(self):
+        days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]
+        prior, first, gap, next_day, last = days
+        trace = {d: {"exposure": snap(-1, -3, 10), "asset_pnl": {}, "notes": {}} for d in days}
+        saved = trace[gap].pop("exposure")
+        amounts = {g: dict.fromkeys(days, D(0)) for g in (LEND, CLIENT)}
+        accounts = {first: cash(0, 4, 10, 10, [fill("new", 4, 10)]),
+                    gap: cash(4, 6, 10, 10, [fill("add", 2, 10)]),
+                    next_day: cash(6, 6, 10, 10, []), last: cash(6, 6, 10, 11, [])}
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            broken, tables = attribute(days, first, trace, amounts, accounts, root)
+            self.assertIsNone(broken[LEND][last])
+            self.assertIn("此前", tables[0][2][-2][7])
+            trace[gap]["exposure"] = saved
+            repaired, _ = attribute(days, first, trace, amounts, accounts, root)
+            self.assertEqual(repaired[LEND][last], D("1.5"))
+            self.assertEqual(repaired[CLIENT][last], D("4.5"))

@@ -74,6 +74,8 @@
 
 ## 工作区与发布
 
+- 每次任务按日期在仓库根《工作进度.md》追加完成内容、验证和公司待办，与开发工作区根的进度同步。向公司发布时一并提交仓库根进度，并核验远端包含本条记录。公司版只记可共享进度，保留已有记录。
+
 - 公司 Git 根：`D:/WORKSPACE/MAIN/SwhySc/DeltaOne/project/dashboard`；一次 `git pull --ff-only` 更新整个仓库，再正常重开相应应用。
 - 当前统一工作区：`P:/project/swhy/Delta1/company-apps-worktree`。每轮核验 `git rev-parse --show-toplevel`、分支、worktree、status、diff及远端；已有修改先审查，保留其他工作。
 - 用户持续授权本次必要实施、测试及向 `https://github.com/vanadium22/Delta1.git` 的统一分支提交推送。按精确文件清单暂存，更新交接、APP_RELEASE及COMPANY_SYNC，核验远端后报告提交号。本地验证与公司验收分开。

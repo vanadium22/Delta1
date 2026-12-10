@@ -302,7 +302,7 @@ def write_swap_business_chart(path, rows, *, title, start, scope):
         chart_header(canvas, title, start, day, scope=scope)
         profit_plot(canvas, rows, day, start)
         profit_metrics(canvas, latest, start)
-        canvas.text(49, 524, "收益互换日报 · 存续合约估值 · 相邻交易日四项结算货币收益变动", size=17, color=MUTED)
+        canvas.text(49, 524, "场外四项结算货币收益变动 ＋ 2602 逐笔归属净收益", size=17, color=MUTED)
 
 
 def write_desk_profit_chart(path, rows, *, title, start):

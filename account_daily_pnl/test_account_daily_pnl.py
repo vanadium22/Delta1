@@ -2,6 +2,7 @@ import argparse
 from collections import Counter
 from contextlib import redirect_stdout
 from datetime import date, datetime
+from decimal import Decimal
 from io import StringIO
 import json
 import os
@@ -143,7 +144,7 @@ class DailyReportTests(unittest.TestCase):
         manifest = app.read_json(result)
         mail = manifest["mail"]
         self.assertEqual(mail["subject"], "业务收益分拆 汇总-2025-12-30")
-        self.assertEqual(len(mail["attachments"]), 6)
+        self.assertEqual(len(mail["attachments"]), 8)
         image = manifest["mail"]["attachments"][1]
         self.assertEqual(image["content_id"], "strategy-pnl@daily")
         self.assertTrue(image["also_attach"])
@@ -154,7 +155,7 @@ class DailyReportTests(unittest.TestCase):
         exposure = mail["attachments"][3]
         self.assertEqual(exposure["content_id"], "index-exposure@daily")
         self.assertEqual(exposure["sha256"], sha256(self.outputs / EXPOSURE_CHART_NAME))
-        self.assertEqual([Path(item["path"]).name for item in mail["attachments"][4:]], [HISTORY_CHART_NAME, INDEX_HISTORY])
+        self.assertEqual([Path(item["path"]).name for item in mail["attachments"][4:6]], [HISTORY_CHART_NAME, INDEX_HISTORY])
         self.assertLess(mail["html_body"].index("cid:strategy-pnl"), mail["html_body"].index("cid:index-enhancement"))
         self.assertIn("账户收益截至 2025-12-31，策略台对账截至 2025-12-30", log.getvalue())
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], "2025-12-31")
@@ -263,10 +264,13 @@ class DailyReportTests(unittest.TestCase):
         atomic_json(self.root / "inputs/config.local.json", {})
         swaps = {}
         for stamp, value in ((prior, 10), (day, 28)):
-            write_source(self.root / "flows" / f"{stamp}.xlsx", "flow", stamp, [])
+            hedge = [record(day, "hedge", "SELLER", 3, 100, code="600001.SH")] if stamp == day else []
+            write_source(self.root / "flows" / f"{stamp}.xlsx", "flow", stamp, hedge)
             write_source(self.root / "snapshots" / f"{stamp}.xlsx", "snapshot", stamp, [
                 {"tradingDate": stamp, "instrumentId": "600000.SH", "currencyCode": "CNY",
                  "instrumentQuote": 100 + value, "netPosition": 10},
+                {"tradingDate": stamp, "instrumentId": "600001.SH", "currencyCode": "CNY",
+                 "instrumentQuote": 98, "netPosition": -3 if stamp == day else 0},
             ])
             swaps[stamp] = make_swap(self.root / "swap-source", stamp, rows=[
                 row("A", "510300.SH", "多头", "收取", name="指数ETF", values=(value, 2, -1, 5)),
@@ -298,9 +302,27 @@ class DailyReportTests(unittest.TestCase):
         series = info["swap_business"]["groups"]["lending"]["history"]
         self.assertEqual(series["latest"], day)
         self.assertEqual([x["daily"] for x in series["rows"]], ["18", None])
+        client = info["swap_business"]["groups"]["client_position"]["history"]["rows"]
+        self.assertEqual([Decimal(x["daily"]) if x["daily"] else None for x in client], [23, None])
+        from account_daily_pnl.supplemental import BOOK_NAME as SUPPLEMENTAL
+        with (self.outputs / SUPPLEMENTAL).open("rb") as stream:
+            book = load_workbook(stream, read_only=True, data_only=True)
+            try:
+                check = list(book["业务归属日汇总"].values)[2]
+                self.assertEqual((check[1], check[2], check[3], check[4], check[-1]), ("客户建仓收益", 18, 5, 23, 23))
+                self.assertEqual(list(book["2602逐笔归属"].values)[1][2:9],
+                                 ("hedge", "10:00:00", "TRADE", "客户建仓收益", -3, 100, 299))
+            finally:
+                book.close()
         expected = {name for views in CHARTS.values() for name in views.values()} | {f"{desk}收益.png" for desk in DESKS}
         self.assertEqual(set(info["additional_charts"]), expected)
         manifest = app.read_json(result)["mail"]
+        images = [a for a in manifest["attachments"] if a["path"].endswith(".png")]
+        self.assertEqual(len(images), 13)
+        self.assertEqual(len({a["content_id"] for a in images}), 13)
+        for a in images:
+            self.assertEqual(manifest["html_body"].count(f'cid:{a["content_id"]}"'), 1)
+            self.assertTrue(a["also_attach"])
         self.assertTrue(expected.issubset({Path(a["path"]).name for a in manifest["attachments"]}))
         for name in expected:
             self.assertEqual((self.outputs / name).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")

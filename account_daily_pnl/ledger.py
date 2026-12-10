@@ -139,7 +139,7 @@ class Ledger:
         self.unresolved_cash = defaultdict(set)
         self.legacy = {}
 
-    def advance(self, day, previous_day, rows):
+    def advance(self, day, previous_day, rows, *, strategy_events=None):
         before = self.positions.copy()
         if previous_day and previous_day[:4] < STRATEGY_YEAR <= day[:4]:
             self.legacy = {code: legs for (account, code), legs in before.items() if account == STRATEGY_ACCOUNT}
@@ -167,6 +167,11 @@ class Ledger:
                 book_issues.append(f"{day} {code} {kind} #{row['id']} 原账号为{source_account or '空白'}。"
                                    f"按场内现货口径归入 {account}。")
             try:
+                capture = strategy_events is not None and account == STRATEGY_ACCOUNT
+                if capture:
+                    move = moves[account, code]
+                    old_cash = move.cash - legacy_cash[code]
+                    old_active = net(self.positions.get((account, code), NO_POSITION)) - net(self.legacy.get(code, NO_POSITION))
                 if row["currencyCode"] != "CNY":
                     raise ValueError("未配置非人民币流水。")
                 if kind == "TRADE":
@@ -192,6 +197,15 @@ class Ledger:
                         self.legacy[code] = long + money(row["dealAmount"]) * fraction, short
                 else:
                     raise ValueError(f"尚未核实流水类型 {kind} 的入账方式。")
+                if capture:
+                    active = net(self.positions.get((account, code), NO_POSITION)) - net(self.legacy.get(code, NO_POSITION))
+                    quantity = active - old_active
+                    cash = move.cash - legacy_cash[code] - old_cash
+                    if quantity or cash:
+                        strategy_events.setdefault(code, []).append({
+                            "id": str(row["id"]), "time": str(row.get("dealTime") or ""), "kind": kind,
+                            "quantity": quantity, "cash": cash, "price": row.get("dealPrice"),
+                            "side": row["direction"], "open_close": row["openClose"], "raw_qty": row["dealAmount"]})
             except ValueError as exc:
                 message = f"{day} {code} {kind} #{row['id']}：{exc}"
                 issues[account].append(message)

@@ -59,7 +59,9 @@ class SwapBusinessTests(unittest.TestCase):
         sources[latest] = self.source(latest, [loan, {**client, EARNINGS_COLUMNS[3]: None}])
         with patch("account_daily_pnl.business_charts.write_swap_business_chart",
                    side_effect=lambda path, *a, **k: path.write_bytes(b"PNG")):
-            report = publish_swap_business(self.root, [prior, first, gap, after, latest, pending], first, sources, self.cache)
+            calendar = [prior, first, gap, after, latest, pending]
+            report = publish_swap_business(self.root, calendar, first, sources, self.cache,
+                                           accounts=dict.fromkeys(calendar, {}), tables=[])
         rows = report["groups"]["lending"]["history"]["rows"]
         self.assertEqual([row["daily"] for row in rows], ["0", None, None, "0", None])
         self.assertIsNone(rows[3]["cumulative"])
@@ -79,7 +81,8 @@ class SwapBusinessTests(unittest.TestCase):
         self.assertIn("跨年", trace[days[-1]]["notes"]["lending"])
         with patch("account_daily_pnl.business_charts.write_swap_business_chart",
                    side_effect=lambda path, *a, **k: path.write_bytes(b"PNG")):
-            report = publish_swap_business(self.root, days, days[1], sources, self.cache)
+            report = publish_swap_business(self.root, days, days[1], sources, self.cache,
+                                           accounts=dict.fromkeys(days, {}), tables=[])
         self.assertEqual(report["groups"]["lending"]["annual"]["start"], "2027-01-01")
         self.assertEqual(len(report["groups"]["lending"]["annual"]["rows"]), 1)
         self.assertEqual(len(report["groups"]["lending"]["history"]["rows"]), 3)

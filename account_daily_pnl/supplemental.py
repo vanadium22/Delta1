@@ -100,14 +100,20 @@ def strategy_account_table(root, facts, calendar, start, config, no_wind):
     return "2602每日收益", ACCOUNT_COLUMNS, rows
 
 
-def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state):
+def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state, *, allocation_tables=()):
     from .business_charts import write_desk_profit_chart
     from .desk_pnl import desk_tables
 
     desks = desk_tables(repo, calendar, REPORTING_START, cache_root=root / "desk_pnl_cache")
     tables = [strategy_account_table(root, facts, calendar, REPORTING_START, config, no_wind),
-              *desks]
+              *desks, *allocation_tables]
     formats = {field: "#,##0.00" for _, columns, _ in tables for field in columns if "（元）" in field}
+    for _, columns, _ in allocation_tables:
+        for field in columns:
+            if any(word in field for word in ("收益", "现金流")):
+                formats[field] = "#,##0.00"
+            elif any(word in field for word in ("数量", "敞口", "价格", "昨收", "收盘", "成交价", "尚需对冲")):
+                formats[field] = "#,##0.####"
     path = outputs / BOOK_NAME
     fingerprint = digest([(name, columns, [(day.isoformat(), *row) for day, *row in rows])
                           for name, columns, rows in tables])

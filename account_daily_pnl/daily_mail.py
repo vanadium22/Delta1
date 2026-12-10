@@ -3,8 +3,10 @@
 from datetime import date, datetime
 from decimal import Decimal
 import hashlib
+from html import escape
 import json
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
 
@@ -67,35 +69,49 @@ def create_manifest(outputs):
     if reporting:
         exposure_day = reporting["exposure"]["latest"]
         parts.extend(((outputs / EXPOSURE_CHART_NAME, EXPOSURE_CHART_NAME, "index-exposure@daily"),
-                      (outputs / STRATEGY_HISTORY_CHART, STRATEGY_HISTORY_CHART, None),
-                      (outputs / INDEX_HISTORY_CHART, INDEX_HISTORY_CHART, None)))
+                      (outputs / STRATEGY_HISTORY_CHART, STRATEGY_HISTORY_CHART, "strategy-history@daily"),
+                      (outputs / INDEX_HISTORY_CHART, INDEX_HISTORY_CHART, "index-history@daily")))
         expected.update({outputs / EXPOSURE_CHART_NAME: reporting["exposure"]["sha256"],
                          outputs / INDEX_HISTORY_CHART: reporting["profit"]["history"]["sha256"]})
     extra_charts = index_report.get("additional_charts", {})
-    allowed = {name for views in SWAP_BUSINESS_CHARTS.values() for name in views.values()}
-    allowed.update(f"{desk}收益.png" for desk in DESKS)
-    if not isinstance(extra_charts, dict) or extra_charts.keys() - allowed:
+    image_ids = {name: f"{group}-{scope}@daily" for group, views in SWAP_BUSINESS_CHARTS.items()
+                 for scope, name in views.items()}
+    image_ids.update({f"{desk}收益.png": f"desk-{idx}@daily" for idx, desk in enumerate(DESKS)})
+    if not isinstance(extra_charts, dict) or extra_charts.keys() - image_ids.keys():
         raise ValueError("补充收益图清单包含未知文件。")
-    for name, checksum in extra_charts.items():
-        parts.append((outputs / name, name, None))
-        expected[outputs / name] = checksum
+    account_charts = index_report.get("account_charts", {})
+    if account_charts and (not isinstance(account_charts, dict) or len(account_charts) != 2
+                           or "历史至今_账户收益.png" not in account_charts
+                           or not any(re.fullmatch(r"[0-9]{4}年_账户收益\.png", n) for n in account_charts)):
+        raise ValueError("账户收益图清单无效。")
+    for name in account_charts:
+        image_ids[name] = "account-history@daily" if name.startswith("历史") else "account-annual@daily"
+    manifest_charts = extra_charts | account_charts
+    for name, cid in image_ids.items():
+        if name in manifest_charts:
+            checksum = manifest_charts[name]
+            if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                raise ValueError("补充收益图清单缺少有效指纹。")
+            parts.append((outputs / name, name, cid))
+            expected[outputs / name] = checksum
     digests = {source: sha256(source) for source, _, _ in parts}
     if digests[book_path] != book_fingerprint or any(digests[path] != checksum for path, checksum in expected.items() if checksum):
         raise ValueError("生成邮件期间报表发生变化，请重试。")
     subject = f"业务收益分拆 汇总-{max(filter(None, (report_day, index_day, exposure_day)))}"
     body = f"策略台收益对账日 {report_day}。指数增强收益{index_status}。"
-    html = (f'<h2>策略台收益</h2><p>对账日 {report_day}</p>'
-            '<p><img src="cid:strategy-pnl@daily" alt="策略台收益" width="860" style="max-width:100%;height:auto"></p>'
-            f'<h2>指数增强收益</h2><p>{index_status}</p>'
-            '<p><img src="cid:index-enhancement@daily" alt="指数增强收益" width="860" style="max-width:100%;height:auto"></p>')
+    descriptions = {"strategy-pnl@daily": f"对账日 {report_day}", "index-enhancement@daily": index_status}
     if reporting:
         exposure_status = f"共同交易日 {exposure_day}" if exposure_day else "共同交易日待补"
         body += f"5524 敞口{exposure_status}。"
-        html += (f'<h2>5524 敞口占比</h2><p>{exposure_status}</p>'
-                 '<p><img src="cid:index-exposure@daily" alt="5524 敞口占比" width="860" style="max-width:100%;height:auto"></p>')
-    if extra_charts:
-        body += "补充业务收益图见附件。"
-        html += "<p>补充业务收益图见附件。</p>"
+        descriptions["index-exposure@daily"] = exposure_status
+    sections = []
+    for _, name, cid in parts:
+        if cid:
+            title = escape(Path(name).stem.replace("_", " · "))
+            subtitle = f"<p>{escape(descriptions[cid])}</p>" if cid in descriptions else ""
+            sections.append(f'<h2>{title}</h2>{subtitle}<p><img src="cid:{cid}" alt="{title}" '
+                            'width="860" style="max-width:100%;height:auto"></p>')
+    html = "".join(sections)
     identity = json.dumps({"subject": subject, "sheets": content, "html": html,
                            "source": (index_report.get("source") or {}).get("sha256"),
                            "common_source": (index_report.get("common_otc") or {}).get("sha256"),
