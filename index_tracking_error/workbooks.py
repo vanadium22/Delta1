@@ -189,7 +189,9 @@ def column_map(row):
     return columns
 
 
-def inspect_sheet(rows, required):
+def inspect_sheet(rows, kind):
+    required = set(KINDS[kind])
+    recognized = set()
     for i, header in enumerate(rows, 1):
         columns = column_map(header)
         found = set(columns)
@@ -199,11 +201,17 @@ def inspect_sheet(rows, required):
             found.add("trade_id")
         if "operation" in found:
             found.add("side")
-        if set(required) <= found:
-            return i, header, columns
-        if i >= 30:
-            break
-    return None
+        table = None
+        if set(KINDS["trades"]) <= found:
+            table = "trades"
+        elif {"symbol", "quantity", "entity", "market", "date"} <= found:
+            table = "holdings"
+        if table and kind != table:
+            recognized.add(table)
+            continue
+        if required <= found:
+            return (i, header, columns), recognized
+    return None, recognized
 
 
 def weight_value(value, formatted):
@@ -332,18 +340,27 @@ def preview(data, filename, kind, sheet="", unit="auto"):
         raise ValueError("请选择导入类型")
     with workbook(data, filename) as (names, read):
         matches = []
+        recognized, unreadable = set(), []
         for name in names[:60]:
             try:
-                result = inspect_sheet(read(name), KINDS[kind])
-            except ValueError:
+                result, detected = inspect_sheet(read(name), kind)
+            except ValueError as error:
                 if name == sheet:
                     raise
+                unreadable.append(error)
                 continue
+            recognized.update(detected)
             if result:
                 matches.append((name, result))
         if not matches:
+            if len(unreadable) == len(names[:60]) and unreadable:
+                raise unreadable[0]
+            if recognized == {"holdings"}:
+                raise ValueError("这份表是实盘持仓，请用「导入持仓」上传。")
+            if recognized == {"trades"}:
+                raise ValueError("这份表是实盘流水，请用「导入流水」上传。")
             required = "、".join(LABELS[key] for key in KINDS[kind])
-            raise ValueError(f"找不到对应表头，需要 {required}。请将表头放在前 30 行。")
+            raise ValueError(f"找不到当前导入类型的表头。请核对工作表是否包含 {required}。")
         selected = next((entry for entry in matches if entry[0] == sheet), None) if sheet else matches[0]
         if selected is None:
             raise ValueError("所选工作表的表头不符合此导入类型")
@@ -415,7 +432,7 @@ def preview(data, filename, kind, sheet="", unit="auto"):
             missing = sum("price" not in row for row in records)
             if missing:
                 warnings.append(f"{missing} 笔缺成交价，行情补齐后仍标为估算")
-        return {"records": records, "sheet": name, "sheets": [item[0] for item in matches],
+        return {"records": records, "sheet": name, "sheets": [item[0] for item in matches], "header_line": header_line,
                 "headers": {LABELS[k]: str(header[v][0]) for k, v in columns.items()},
                 "errors": errors, "warnings": warnings, "failed": failed, "rows_read": rows_read,
                 "date": dates[0] if len(dates) == 1 else "", "index": indices[0] if len(indices) == 1 else "",

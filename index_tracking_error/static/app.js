@@ -3,7 +3,7 @@
 const byId = (id) => document.getElementById(id);
 const settings = {
   index: "000300.SH", day: "", coverage: "", capital: 100000000, rounded: false,
-  basket: "default", lookback: null, view: null, report: null, reportRequest: 0,
+  basket: "", lookback: null, view: null, report: null, reportRequest: 0,
 };
 const upload = { kind: "", basket: "", revision: null, file: null, token: null, request: 0 };
 const kinds = { weights: "指数权重", holdings: "实盘持仓", blacklist: "黑名单", trades: "实盘流水" };
@@ -172,21 +172,23 @@ async function saveWindPython(event) {
 }
 
 function currentView() {
+  if (!settings.report?.actual) return "history";
   return settings.view || (settings.report?.actual.samples > 0 ? "actual" : "history");
 }
 
 function viewRows() {
   if (!settings.report) return [];
-  return settings.report[currentView()].daily;
+  return settings.report[currentView()]?.daily || [];
 }
 
 function renderChart() {
   const rows = viewRows();
-  const all = rows.slice(0, rows.findLastIndex(row => row.active != null) + 1);
+  let end = rows.length;
+  while (end > 0 && rows[end - 1].active == null) end -= 1;
   const selected = [];
-  for (let i = all.length - 1; i >= 0; i -= 1) {
-    if (all[i].active == null) break;
-    selected.unshift(all[i]);
+  for (let i = end - 1; i >= 0; i -= 1) {
+    if (rows[i].active == null) break;
+    selected.unshift(rows[i]);
   }
   byId("chart-empty").hidden = selected.length > 0;
   if (!selected.length) {
@@ -242,7 +244,7 @@ function drawChart() {
   ctx.textAlign = "left";
   ctx.fillText("起点", offset, height - 7);
   ctx.textAlign = "right";
-  ctx.fillText(daily.at(-1).day, right, height - 7);
+  ctx.fillText(daily[daily.length - 1].day, right, height - 7);
   for (const [column, color, dash] of [[1, "#60768f", [5, 4]], [0, "#08685d", []]]) {
     ctx.setLineDash(dash);
     ctx.strokeStyle = color;
@@ -251,8 +253,9 @@ function drawChart() {
     series.forEach((point, i) => i ? ctx.lineTo(x(i), y(point[column])) : ctx.moveTo(x(0), y(point[column])));
     ctx.stroke();
   }
-  canvas.setAttribute("aria-label", "截至 " + daily.at(-1).day + "，组合收益 "
-    + pct(series.at(-1)[0]) + "，基准指数收益 " + pct(series.at(-1)[1]));
+  const latest = series[series.length - 1];
+  canvas.setAttribute("aria-label", "截至 " + daily[daily.length - 1].day + "，组合收益 "
+    + pct(latest[0]) + "，基准指数收益 " + pct(latest[1]));
 }
 
 function renderOverview() {
@@ -260,13 +263,15 @@ function renderOverview() {
   if (!data) return;
   const view = currentView();
   const historical = view === "history";
-  const metric = data[view];
+  const metric = data[view] || { daily: [], samples: 0, days: 0 };
   for (const option of document.querySelectorAll("[data-view]")) {
+    option.disabled = option.dataset.view === "actual" && !data.actual;
     option.setAttribute("aria-pressed", String(option.dataset.view === view));
   }
-  byId("replay-weights").hidden = !historical || !metric.weights.length;
-  if (historical && metric.weights.length) {
-    const weights = metric.weights.map(([code, weight]) => [code, pct(weight, 4)]);
+  const replayWeights = historical ? metric.weights || [] : [];
+  byId("replay-weights").hidden = !replayWeights.length;
+  if (replayWeights.length) {
+    const weights = replayWeights.map(([code, weight]) => [code, pct(weight, 4)]);
     if (metric.cash_weight != null) weights.push(["现金", pct(metric.cash_weight, 4)]);
     tableRows("replay-weight-rows", weights, "", 2);
   }
@@ -276,13 +281,15 @@ function renderOverview() {
   text("metric-fund", pct(metric.portfolio_return));
   text("metric-fund-label", historical ? "模拟组合累计收益" : "实盘累计收益");
   text("metric-status", metric.samples + "/" + metric.days + " 个同日样本");
-  text("metric-index-note", metric.index_gaps.length ? "待补 " + metric.index_gaps.length + " 个指数收益日" : data.benchmark);
+  const indexGaps = metric.index_gaps?.length || 0;
+  const fundGaps = metric.fund_gaps?.length || 0;
+  text("metric-index-note", indexGaps ? "待补 " + indexGaps + " 个指数收益日" : data.benchmark);
   const notes = [];
-  if (metric.fund_gaps.length) notes.push("待补 " + metric.fund_gaps.length + " 个组合收益日");
+  if (fundGaps) notes.push("待补 " + fundGaps + " 个组合收益日");
   if (metric.estimated_days) notes.push("含 " + metric.estimated_days + " 个估算日");
   if (metric.carry_days) notes.push(metric.carry_days + " 日沿用前收盘");
   text("metric-fund-note", notes.join(" · "));
-  const latestDay = data.daily.at(-1);
+  const latestDay = data.daily[data.daily.length - 1];
   const batchStatus = latestDay && latestDay.issues.length
     ? " · " + latestDay.day + " " + latestDay.issues[0] : "";
   text("overview-note", historical
@@ -290,8 +297,9 @@ function renderOverview() {
       + (metric.position_day ? " · 持仓 " + metric.position_day : "")
       + (metric.quote_day ? " · 权重估值 " + metric.quote_day : "")
       + (metric.anchor_carried?.length ? " · 权重含 " + metric.anchor_carried.length + " 只证券前收盘" : "")
-      + (metric.weights.length ? " · " + (metric.cash_weight == null ? "股票市值归一化" : "现金权重 " + pct(metric.cash_weight)) : "")
+      + (replayWeights.length ? " · " + (metric.cash_weight == null ? "股票市值归一化" : "现金权重 " + pct(metric.cash_weight)) : "")
       + (metric.issue ? " · " + metric.issue : "")
+      + (!data.actual ? " · 后台仍是旧版，请退出应用后重新启动。" : "")
     : data.benchmark + " · " + data.lookback + " 自然日 · "
       + (metric.first_day || metric.start) + " 至 " + metric.end
       + batchStatus);
@@ -379,6 +387,7 @@ async function loadReport() {
     byId("benchmark").value = data.benchmark;
     byId("active-basket").replaceChildren(...data.baskets.map(basket =>
       new Option(basket.name, basket.id, false, basket.id === data.basket_id)));
+    if (byId("delete-basket")) byId("delete-basket").disabled = !data.can_archive_baskets;
     text("source-status", (data.ddb_configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
     renderOverview();
     renderBasket();
@@ -449,8 +458,9 @@ async function showPreview(file = upload.file, sheet = byId("sheet").value) {
     }));
     byId("review-warnings").hidden = !issues.length;
     const total = data.weight_total == null ? "" : " · 权重合计 " + pct(data.weight_total, 4);
+    const headerLine = data.header_line ? " · 表头第 " + data.header_line + " 行" : "";
     status("upload-status", data.errors.length ? "请修正问题后重试" + (data.failed ? " · " + data.failed + " 行有误" : "")
-      : "工作表「" + data.sheet + "」 · " + data.count + " 条有效记录" + total, Boolean(data.errors.length));
+      : "工作表「" + data.sheet + "」" + headerLine + " · " + data.count + " 条有效记录" + total, Boolean(data.errors.length));
     text("detected", "识别列 " + Object.values(data.headers).join(" · "));
     byId("detected").hidden = false;
     const columns = {
@@ -569,6 +579,22 @@ function switchBasket(basket) {
   return loadReport();
 }
 byId("active-basket").addEventListener("change", event => switchBasket(event.target.value));
+byId("delete-basket")?.addEventListener("click", async event => {
+  const basket = settings.report?.baskets.find(item => item.id === settings.basket);
+  if (!basket || !window.confirm(`删除「${basket.name}」？该篮子会从列表和跟踪总览移除，原账簿留在本机。`)) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const result = await api("/api/baskets/archive", { basket: basket.id });
+    if (settings.basket === basket.id) await switchBasket(result.basket_id);
+    else await loadReport();
+    status("market-status", `已删除「${basket.name}」。`);
+  } catch (error) {
+    status("market-status", error.message, true);
+  } finally {
+    button.disabled = !settings.report?.can_archive_baskets;
+  }
+});
 byId("new-basket").addEventListener("click", () => {
   byId("add-basket").reset();
   status("new-basket-status", "");
@@ -654,4 +680,11 @@ byId("confirm-import").addEventListener("submit", async (event) => {
   }
 });
 new ResizeObserver(drawChart).observe(byId("chart"));
+if (document.body.hasAttribute("data-manage-browser")) {
+  let presence = new EventSource("/api/browser-tab");
+  window.addEventListener("pagehide", () => presence.close());
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) presence = new EventSource("/api/browser-tab");
+  });
+}
 loadReport();

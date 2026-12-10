@@ -47,7 +47,12 @@ def initialize(path):
             create table if not exists baskets (
                 id text primary key, name text not null collate nocase unique, benchmark text not null
             );
-            insert or ignore into baskets values ('default', '默认篮子', '000300.SH');
+            create table if not exists archived_baskets (
+                id text primary key, name text not null, benchmark text not null, archived_at text not null
+            );
+            insert or ignore into baskets
+                select 'default', '默认篮子', '000300.SH'
+                where not exists (select 1 from archived_baskets where id='default');
         """)
         db.execute("begin immediate")
         if not any(row["name"] == "superseded_by" for row in db.execute("pragma table_info(imports)")):
@@ -100,7 +105,10 @@ def list_baskets(path):
 
 def basket_info(path, identifier):
     with transaction(path) as db:
-        row = db.execute("select * from baskets where id=?", (identifier,)).fetchone()
+        if identifier:
+            row = db.execute("select * from baskets where id=?", (identifier,)).fetchone()
+        else:
+            row = db.execute("select * from baskets order by rowid limit 1").fetchone()
     if row is None:
         raise ValueError("所选篮子不存在")
     return dict(row)
@@ -117,14 +125,29 @@ def create_basket(path, name, benchmark):
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 60:
         raise ValueError("请填写 1 至 60 字的篮子名称")
     name = name.strip()
-    identifier = uuid.uuid4().hex
-    target = Path(path).parent / "baskets" / (identifier + ".sqlite3")
     with transaction(path, update=True) as db:
         if db.execute("select 1 from baskets where name=?", (name,)).fetchone():
             raise ValueError("这个篮子名称已存在")
-        initialize(target)
-        db.execute("insert into baskets values (?,?,?)", (identifier, name, benchmark))
+        return insert_basket(db, path, name, benchmark)
+
+
+def insert_basket(db, path, name, benchmark):
+    identifier = uuid.uuid4().hex
+    initialize(Path(path).parent / "baskets" / (identifier + ".sqlite3"))
+    db.execute("insert into baskets values (?,?,?)", (identifier, name, benchmark))
     return {"id": identifier, "name": name, "benchmark": benchmark}
+
+
+def archive_basket(path, identifier):
+    with transaction(path, update=True) as db:
+        row = db.execute("select * from baskets where id=?", (identifier,)).fetchone()
+        if row is None:
+            raise ValueError("该篮子不存在或已删除，请刷新页面")
+        db.execute("insert into archived_baskets values (?,?,?,?)",
+                   (row["id"], row["name"], row["benchmark"], utc_now()))
+        db.execute("delete from baskets where id=?", (identifier,))
+        next_basket = db.execute("select id from baskets order by rowid limit 1").fetchone()
+        return next_basket["id"] if next_basket else insert_basket(db, path, "默认篮子", "000300.SH")["id"]
 
 
 def set_basket_benchmark(path, identifier, benchmark):

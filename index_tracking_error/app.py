@@ -2,17 +2,20 @@
 
 import argparse
 from datetime import date, time, timedelta
+from functools import partial
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+import secrets
 import sys
 import threading
 import webbrowser
 from zipfile import BadZipFile
 
-from flask import Flask, abort, jsonify, render_template, request, send_file
+from flask import Flask, Response, abort, jsonify, render_template, request, send_file
 from openpyxl.utils.exceptions import InvalidFileException
 
 from . import analytics, connection_settings, market, store, workbooks
+from .browser_lifecycle import BrowserLifecycle
 
 
 MODULE = Path(__file__).resolve().parent
@@ -62,12 +65,12 @@ def window_days(end, lookback):
 
 
 def basket_scope(config, identifier):
-    identifier = identifier or "default"
+    identifier = identifier or ""
     if not isinstance(identifier, str) or len(identifier) > 32:
         raise ValueError("所选篮子不存在")
     base = config["DATABASE"]
     basket = store.basket_info(base, identifier)
-    return basket, market.local_path(store.basket_database(base, identifier))
+    return basket, market.local_path(store.basket_database(base, basket["id"]))
 
 
 def saved_lookback(database):
@@ -270,7 +273,32 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
     @app.get("/")
     def page():
-        return render_template("index.html")
+        return render_template("index.html", manage_browser=bool(app.config.get("BROWSER_LIFECYCLE")))
+
+    @app.get("/api/browser-tab")
+    def browser_tab():
+        lifecycle = app.config.get("BROWSER_LIFECYCLE")
+        if lifecycle is None:
+            abort(404)
+        if (request.headers.get("Origin") not in (None, request.host_url.rstrip("/"))
+                or request.headers.get("Sec-Fetch-Site") not in (None, "same-origin")):
+            abort(403)
+        page_id = secrets.token_hex(16)
+
+        def presence():
+            lifecycle.update(page_id, "open")
+            try:
+                yield "retry: 400\n\n"
+                # Renew periodically so other tabs can use the browser's HTTP connection pool.
+                for _ in range(8):
+                    if lifecycle.exiting.wait(1):
+                        return
+                    lifecycle.update(page_id, "ping")
+                    yield ": connected\n\n"
+            finally:
+                lifecycle.update(page_id, "close")
+
+        return Response(presence(), mimetype="text/event-stream")
 
     @app.get("/api/dashboard")
     def dashboard():
@@ -284,6 +312,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         return jsonify(**report(app.config, index, day, coverage, capital,
                                 request.args.get("rounded") == "1", database=database, lookback=lookback),
                        basket_id=basket["id"], baskets=store.list_baskets(app.config["DATABASE"]),
+                       can_archive_baskets=True,
                        **enabled_sources(app.config))
 
     @app.post("/api/baskets")
@@ -291,6 +320,13 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         payload = request.get_json()
         benchmark = workbooks.symbol(payload.get("index") or DEFAULT_BENCHMARK, benchmark=True)
         return jsonify(store.create_basket(app.config["DATABASE"], payload.get("name"), benchmark)), 201
+
+    @app.post("/api/baskets/archive")
+    def remove_basket():
+        identifier = request.get_json().get("basket")
+        if not isinstance(identifier, str) or not identifier or len(identifier) > 32:
+            raise ValueError("请选择要删除的篮子")
+        return jsonify(basket_id=store.archive_basket(app.config["DATABASE"], identifier))
 
     @app.get("/api/connections")
     def connections():
@@ -310,7 +346,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         if callback is None:
             raise ValueError("当前运行环境请从启动终端关闭服务")
         threading.Timer(0.2, callback).start()
-        return jsonify(message="应用已退出，可以关闭这个浏览器标签页")
+        return jsonify(message="应用正在退出，可以关闭这个浏览器标签页")
 
     @app.post("/api/coverage")
     def save_coverage():
@@ -407,7 +443,7 @@ def main():
     parser.add_argument("--wind-python")
     parser.add_argument("--profile-endpoint", action="store_true", help="按已授权的连接配置端点连接")
     parser.add_argument("--index")
-    parser.add_argument("--basket", default="default", help="篮子 ID，缺省使用默认篮子")
+    parser.add_argument("--basket", default="", help="篮子 ID，缺省使用第一个在用篮子")
     parser.add_argument("--lookback", type=int)
     parser.add_argument("--as-of")
     parser.add_argument("--since")
@@ -420,10 +456,16 @@ def main():
     if args.action == "serve":
         from werkzeug.serving import make_server
         with make_server("127.0.0.1", args.port, app, threaded=True) as server:
-            app.config["STOP_SERVER"] = server.shutdown
+            lifecycle = BrowserLifecycle(server.shutdown)
+            app.config["BROWSER_LIFECYCLE"] = lifecycle
+            app.config["STOP_SERVER"] = lifecycle.stop
+            app.config["MARKET_RUNNER"] = partial(market.run_worker, owner=lifecycle)
             if args.open:
                 threading.Timer(0.4, webbrowser.open, args=(f"http://127.0.0.1:{args.port}/",)).start()
-            server.serve_forever()
+            try:
+                server.serve_forever()
+            finally:
+                lifecycle.stop(shutdown=False)
     else:
         try:
             basket, database = basket_scope(app.config, args.basket)

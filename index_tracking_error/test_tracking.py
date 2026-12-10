@@ -11,9 +11,10 @@ from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from . import analytics, connection_settings, market
+from . import analytics, connection_settings, market, store
 from .app import create_app
 from .app import window_days
+from .browser_lifecycle import BrowserLifecycle
 
 AUTH = {"X-Tracking-Request": "1"}
 
@@ -169,6 +170,65 @@ class ExcelImportTest(TestCase):
         report = self.client.get("/api/dashboard?day=2026-12-10").json
         self.assertEqual(report["trades_count"], 0)
         self.assertEqual(report["imports"][1]["superseded_by"], report["imports"][0]["id"])
+
+    def test_header_after_row_30_and_actionable_wrong_importer_error(self):
+        shifted = excel(("持仓", [["说明"], *([[]] * 39),
+                                  ["证券代码", "持仓股数"], ["600000.SH", 100]]))
+        self.assertEqual(self.preview("holdings", shifted)["header_line"], 41)
+        flow = excel(("流水", [["证券代码", "成交日期", "成交编号", "方向", "成交股数"],
+                                  ["600000.SH", 20261117, "1", "买入", 100]]))
+        result = self.client.post("/api/import/preview", data={
+            "kind": "holdings", "file": (BytesIO(flow), "input.xlsx")}, headers=AUTH)
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("导入流水", result.json["error"])
+
+    def test_archiving_releases_the_name_and_preserves_the_ledger(self):
+        database = self.app.config["DATABASE"]
+        result = self.client.post("/api/baskets", json={"name": "测试篮子"}, headers=AUTH)
+        identifier = result.json["id"]
+        old_db = store.basket_database(database, identifier)
+        store.set_preference(old_db, "lookback", "90")
+        self.assertEqual(self.client.post("/api/baskets/archive", json={"basket": identifier}).status_code, 403)
+        archived = self.client.post("/api/baskets/archive", json={"basket": identifier}, headers=AUTH)
+        self.assertEqual(archived.json["basket_id"], "default")
+        self.assertEqual(store.get_preference(old_db, "lookback"), "90")
+        self.assertEqual(self.client.get("/api/dashboard?basket=" + identifier).status_code, 400)
+        self.assertEqual(self.client.post("/api/baskets", json={"name": "测试篮子"}, headers=AUTH).status_code, 201)
+
+    def test_deleting_the_last_basket_starts_a_fresh_ledger(self):
+        initial = self.app.config["DATABASE"]
+        store.set_preference(initial, "lookback", "90")
+        archived = self.client.post("/api/baskets/archive", json={"basket": "default"}, headers=AUTH)
+        self.assertEqual(archived.status_code, 200, archived.json)
+        store.initialize(initial)
+        report = self.client.get("/api/dashboard").json
+        self.assertEqual(report["basket_id"], archived.json["basket_id"])
+        self.assertNotEqual(report["basket_id"], "default")
+        self.assertEqual(report["lookback"], 365)
+        self.assertEqual(store.get_preference(initial, "lookback"), "90")
+
+
+class BrowserLifecycleTest(TestCase):
+    def test_last_tab_shutdown_ignores_old_timers_and_ends_related_worker(self):
+        with patch("index_tracking_error.browser_lifecycle.Timer") as timer, \
+                patch("index_tracking_error.browser_lifecycle.monotonic", return_value=100):
+            lifecycle = BrowserLifecycle(timer.shutdown)
+            lifecycle.update("first", "open")
+            lifecycle.update("second", "open")
+            lifecycle.update("first", "close")
+            self.assertEqual(timer.call_args.args[0], 180)
+            self.assertEqual(set(lifecycle.pages), {"second"})
+            lifecycle.update("second", "close")
+            self.assertEqual(timer.call_args.args[0], 5)
+            closing = lifecycle.generation
+            lifecycle.update("reload", "open")
+            lifecycle.stop(closing)
+            timer.shutdown.assert_not_called()
+            with lifecycle.market_worker(timer.worker):
+                lifecycle.update("reload", "close")
+                lifecycle.stop(lifecycle.generation)
+            timer.worker.kill.assert_called_once_with()
+            timer.shutdown.assert_called_once_with()
 
 
 class TrackingMathTest(TestCase):

@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
   <script defer src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
-<body>
+<body{% if manage_browser %} data-manage-browser{% endif %}>
   <header class="masthead">
     <div class="shell masthead-row">
       <div class="title-block"><span class="brand-mark" aria-hidden="true">Δ</span><h1>指数跟踪误差</h1></div>
@@ -31,6 +31,7 @@
       <form id="settings" class="toolbar">
         <label>篮子<select id="active-basket"><option value="default">默认篮子</option></select></label>
         <button type="button" class="outline" id="new-basket">新建篮子</button>
+        <button type="button" class="outline" id="delete-basket" disabled>删除篮子</button>
         <label>基准指数<input id="benchmark" value="000300.SH" spellcheck="false" required></label>
         <label>估值日<input type="date" id="as-of" required></label>
         <label>历史回看（自然日）<input type="number" id="lookback" min="2" max="1095" step="1" value="365" required></label>
@@ -122,7 +123,7 @@
         </article>
         <article class="surface import-card">
           <h3>实盘持仓</h3><p class="muted" id="holdings-status">未导入持仓</p>
-          <p>识别建仓股数和持仓股数。首日可同时录入日终现金。</p>
+          <p>可导入「组合证券」或自定义持仓表。首日可同时录入日终现金。</p>
           <div class="card-actions"><button type="button" class="primary" data-import="holdings">导入持仓</button><a href="/api/template/holdings">模板</a></div>
         </article>
         <article class="surface import-card">
@@ -132,7 +133,7 @@
         </article>
         <article class="surface import-card">
           <h3>实盘流水</h3><p class="muted" id="trades-status">未导入流水</p>
-          <p>追加买卖成交。重复成交编号会核对，缺成交价可用行情估算。</p>
+          <p>可导入「流水查询」或自定义成交表，重复成交编号会核对。</p>
           <div class="card-actions"><button type="button" class="primary" data-import="trades">导入流水</button><a href="/api/template/trades">模板</a></div>
         </article>
       </div>
@@ -191,6 +192,7 @@
           <p id="wind-connection-feedback" class="notice" role="status"></p>
         </form>
       </div>
+      <p class="muted" id="close-note"{% if not manage_browser %} hidden{% endif %}>关闭最后一个应用标签页后，后台会在几秒内退出。</p>
       <button type="button" class="outline" id="stop-app">退出应用</button>
       <p id="stop-status" class="notice" role="status"></p>
     </section>

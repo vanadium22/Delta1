@@ -1,6 +1,7 @@
 """Isolated workers for authorized data sources. The web server never starts Wind."""
 
 from datetime import datetime, timedelta, timezone
+from contextlib import nullcontext
 import json
 from math import isfinite
 from pathlib import Path
@@ -46,7 +47,7 @@ def connection_defaults():
     return (connection if connection.is_file() else company, str(sdk) if sdk.is_file() else console_python())
 
 
-def run_worker(python, mode, arguments, *, timeout=150):
+def run_worker(python, mode, arguments, *, timeout=150, owner=None):
     interpreter = local_path(python)
     if mode == "ddb":
         date_batches = (len(arguments["days"]) + DDB_SESSION_BATCH - 1) // DDB_SESSION_BATCH + 1
@@ -55,14 +56,21 @@ def run_worker(python, mode, arguments, *, timeout=150):
         if arguments.get("vpn_profile"):
             timeout += 170
     try:
-        result = subprocess.run(
+        with subprocess.Popen(
             [str(interpreter), "-X", "utf8", "-m", "index_tracking_error.market", mode],
-            cwd=ROOT, input=json.dumps(arguments), text=True, encoding="utf8",
-            capture_output=True, timeout=timeout,
+            cwd=ROOT, text=True, encoding="utf8", stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        ) as process:
+            with owner.market_worker(process) if owner else nullcontext():
+                try:
+                    output, _ = process.communicate(json.dumps(arguments), timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
         # A vendor SDK can write startup banners to stdout.
-        line = next(line for line in reversed(result.stdout.splitlines()) if line.startswith("TRACK_RESULT "))
+        line = next(line for line in reversed(output.splitlines()) if line.startswith("TRACK_RESULT "))
         payload = json.loads(line.removeprefix("TRACK_RESULT "))
     except subprocess.TimeoutExpired:
         raise ValueError("行情请求超时，已保留既有行情") from None

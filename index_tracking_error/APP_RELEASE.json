@@ -11,6 +11,8 @@
   "tracking_metrics": ["annualized_tracking_error", "cumulative_excess_return", "benchmark_return", "portfolio_return"],
   "history_replay": {"calendar_days_default": 365, "weights": "current holdings valued at latest complete close"},
   "portfolio_selection": "independent baskets; legacy data in the default basket",
+  "basket_deletion": "remove from active list and retain original local ledger",
+  "browser_shutdown": "stop after the last app tab closes, with a grace period for reloads",
   "import_revisions": "supersedes prior batch and retains its audit record",
   "snapshot_rebalance": "hold positions without updates; residual changes priced at the close; late trades recompute returns",
   "missing_close": {"security_carry_weight_limit": 0.01, "benchmark_carry": false},
