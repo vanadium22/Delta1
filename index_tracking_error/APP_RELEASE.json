@@ -9,6 +9,7 @@
   "inputs": ["weights", "holdings", "blacklist", "trades"],
   "tracking_window": {"calendar_days_default": 365, "configurable_per_basket": true},
   "tracking_metrics": ["annualized_tracking_error", "cumulative_excess_return", "benchmark_return", "portfolio_return"],
+  "daily_valuation_display": "completion status or data gap with the calculation basis",
   "history_replay": {"calendar_days_default": 365, "weights": "current holdings valued at latest complete close"},
   "portfolio_selection": "independent baskets; legacy data in the default basket",
   "basket_deletion": "remove from active list and retain original local ledger",

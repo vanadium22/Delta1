@@ -258,6 +258,13 @@ function drawChart() {
     + pct(latest[0]) + "，基准指数收益 " + pct(latest[1]));
 }
 
+function valuationStatus(row, historical) {
+  if (row.quality === "缺口") return { text: "缺口", detail: row.issues.join("；"), className: "tag" };
+  const basis = historical ? "采用固定权重和历史收盘价计算" : row.calculation || "采用持仓和收盘价计算";
+  const detail = row.quality === "基准" ? [basis, ...row.issues].join("；") : row.issues.join("；") || basis;
+  return { text: "完成", detail };
+}
+
 function renderOverview() {
   const data = settings.report;
   if (!data) return;
@@ -286,7 +293,6 @@ function renderOverview() {
   text("metric-index-note", indexGaps ? "待补 " + indexGaps + " 个指数收益日" : data.benchmark);
   const notes = [];
   if (fundGaps) notes.push("待补 " + fundGaps + " 个组合收益日");
-  if (metric.estimated_days) notes.push("含 " + metric.estimated_days + " 个估算日");
   if (metric.carry_days) notes.push(metric.carry_days + " 日沿用前收盘");
   text("metric-fund-note", notes.join(" · "));
   const latestDay = data.daily[data.daily.length - 1];
@@ -310,7 +316,7 @@ function renderOverview() {
   tableRows("daily-rows", daily.slice(-30).reverse().map(row => [
     row.day, row.equity == null ? "—" : "¥" + format(row.equity, 2),
     pct(row.portfolio), pct(row.benchmark), signed(row.active == null ? null : row.active * 10000, 1) + (row.active == null ? "" : " bp"),
-    { text: row.quality, detail: row.issues.join("；"), className: row.quality === "缺口" ? "tag" : "" },
+    valuationStatus(row, historical),
   ]), "暂无估值记录", 6);
   drawChart();
 }
@@ -341,7 +347,7 @@ function renderBasket() {
   tableRows("basket-rows", rows.map(row => [
     { text: row.name || row.symbol, detail: row.name ? row.symbol : "" },
     pct(row.weight, 3), pct(row.allocation, 3), { text: format(row.price, 2), detail: row.price_source ? row.price_day + " " + row.price_source.split(" ")[0] : "" },
-    { text: format(row.held), detail: row.opening == null ? "" : "建仓 " + format(row.opening, 2) + " · " + row.opening_source },
+    { text: format(row.held), detail: row.opening == null ? "" : "建仓参考 " + format(row.opening, 2) + " · " + row.opening_source },
     format(row.target, row.blocked ? 0 : 2),
     { text: format(row.buy, settings.rounded || !row.buy ? 0 : 2), className: row.buy > 0 ? "number-positive" : "" },
     format(row.amount, 2),

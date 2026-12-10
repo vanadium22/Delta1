@@ -431,7 +431,7 @@ def preview(data, filename, kind, sheet="", unit="auto"):
         if kind == "trades":
             missing = sum("price" not in row for row in records)
             if missing:
-                warnings.append(f"{missing} 笔缺成交价，行情补齐后仍标为估算")
+                warnings.append(f"{missing} 笔缺成交价，将采用可用收盘价计算")
         return {"records": records, "sheet": name, "sheets": [item[0] for item in matches], "header_line": header_line,
                 "headers": {LABELS[k]: str(header[v][0]) for k, v in columns.items()},
                 "errors": errors, "warnings": warnings, "failed": failed, "rows_read": rows_read,

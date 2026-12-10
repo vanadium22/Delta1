@@ -269,7 +269,9 @@ class TrackingMathTest(TestCase):
         }
         rows = analytics.simulation(data, index, days, days[-1])
         self.assertEqual(rows[1]["quality"], "估算")
+        self.assertIn("缺成交价，采用收盘价计算", rows[1]["issues"])
         self.assertEqual(rows[2]["quality"], "估算")
+        self.assertIn("现金差额按收盘资金变动处理", rows[2]["issues"])
         self.assertAlmostEqual(rows[2]["active"], 0)
         self.assertEqual(rows[2]["equity"], 2950)
         self.assertEqual(rows[3]["quality"], "估算")
@@ -537,6 +539,7 @@ class ReplayAndCloseRebalanceTest(TestCase):
         repriced = analytics.simulation(data, index, days, "")[-1]
         self.assertAlmostEqual(repriced["portfolio"], .058)
         self.assertEqual(repriced["quality"], "正式")
+        self.assertEqual(repriced["calculation"], "采用实际成交价和收盘价计算")
         self.assertNotIn("等待", "".join(repriced["issues"]))
 
     def test_reference_adjustment_continues_the_portfolio_instead_of_stopping_it(self):
