@@ -332,12 +332,13 @@ def revision_plan(sources, rules, notes, cache_root):
     return plan
 
 
-def otc_changes(current_positions, anchor_positions, *, rollover_positions=None):
-    changes = {group: None for group in GROUPS}
+def otc_changes(current_positions, anchor_positions, *, rollover_positions=None, metrics=None):
+    metrics = metrics if metrics is not None else {group: PNL_METRICS[group] for group in GROUPS}
+    changes = dict.fromkeys(metrics)
     notes = {}
-    adjustments = {group: ZERO for group in GROUPS}
-    blocked = {group: [] for group in GROUPS}
-    retired = dict.fromkeys(GROUPS, 0)
+    adjustments = dict.fromkeys(metrics, ZERO)
+    blocked = {group: [] for group in metrics}
+    retired = dict.fromkeys(metrics, 0)
     for key, (group, settled, values) in anchor_positions.items():
         if key in current_positions:
             close_group = current_positions[key][0]
@@ -354,18 +355,18 @@ def otc_changes(current_positions, anchor_positions, *, rollover_positions=None)
                 blocked[group].append(key)
         elif group and not (settled and all(value == ZERO for value in values)):
             blocked[group].append(key)
-    for group in GROUPS:
+    for group, label in metrics.items():
         start = total([total(list(values)) for leg, _, values in anchor_positions.values() if leg == group])
         end = total([total(list(values)) for leg, _, values in current_positions.values() if leg == group])
         if blocked[group]:
             sample = "、".join(f"{contract} / {code}" for contract, code in blocked[group][:3])
-            notes[group] = f"{PNL_METRICS[group]}有 {len(blocked[group])} 个退出或改归属的合约待核（{sample}）。"
+            notes[group] = f"{label}有 {len(blocked[group])} 个退出或改归属的合约待核（{sample}）。"
         elif start is None or end is None:
-            notes[group] = f"{PNL_METRICS[group]}在期间端点缺少收益字段。"
+            notes[group] = f"{label}在期间端点缺少收益字段。"
         else:
             changes[group] = end - start + adjustments[group]
             if retired[group]:
-                notes[group] = f"{PNL_METRICS[group]}衔接跨年已结清退出的 {retired[group]} 个合约标的。"
+                notes[group] = f"{label}衔接跨年已结清退出的 {retired[group]} 个合约标的。"
     return changes, adjustments, notes
 
 

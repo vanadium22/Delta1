@@ -7,7 +7,7 @@ import shutil
 
 from dashboard.marketdata.overview_windpy import executable as wind_executable
 from index_futures_basis.wind import WindProvider
-from shared_data.io import atomic_json
+from shared_data.io import atomic_json, sha256
 
 from .daily_cache import digest
 from .ledger import STRATEGY_ACCOUNT, rounded, total
@@ -101,10 +101,12 @@ def strategy_account_table(root, facts, calendar, start, config, no_wind):
 
 
 def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state):
+    from .business_charts import write_desk_profit_chart
     from .desk_pnl import desk_tables
 
+    desks = desk_tables(repo, calendar, REPORTING_START, cache_root=root / "desk_pnl_cache")
     tables = [strategy_account_table(root, facts, calendar, REPORTING_START, config, no_wind),
-              *desk_tables(repo, calendar, REPORTING_START)]
+              *desks]
     formats = {field: "#,##0.00" for _, columns, _ in tables for field in columns if "（元）" in field}
     path = outputs / BOOK_NAME
     fingerprint = digest([(name, columns, [(day.isoformat(), *row) for day, *row in rows])
@@ -113,3 +115,14 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
         write_book(path, tables, number_formats=formats, filter_sheets={title for title, _, _ in tables})
         report_state["_supplemental"] = fingerprint
     print(f"补充业务收益：{path}", flush=True)
+    charts = {}
+    for title, columns, rows in desks:
+        daily, cumulative, interest = (columns.index(name) for name in
+                                       ("日收益（元）", "累计净利润（元）", "累计利息成本（元）"))
+        series = [{"day": row[0].isoformat(), "daily": row[daily],
+                   "cumulative": row[cumulative], "interest": row[interest]} for row in rows]
+        plot = outputs / f"{title}收益.png"
+        write_desk_profit_chart(plot, series, title=title, start=REPORTING_START)
+        charts[plot.name] = sha256(plot)
+        print(f"{title}收益图：{plot}", flush=True)
+    return charts

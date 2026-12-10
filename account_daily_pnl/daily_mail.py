@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from openpyxl import load_workbook
 
 from shared_data.io import atomic_json, file_lock, sha256
+from .desk_pnl import DESKS
 from .index_enhancement import CHART_NAME as INDEX_CHART, EXPOSURE_CHART_NAME
 from .index_enhancement import HISTORY_CHART_NAME as INDEX_HISTORY_CHART
 from .index_enhancement import REPORT_NAME as INDEX_REPORT
@@ -18,6 +19,7 @@ from .reporting import REPORTING_START
 from .strategy_reconciliation import BOOK_NAME, CHART_NAME
 from .strategy_reconciliation import HISTORY_CHART_NAME as STRATEGY_HISTORY_CHART
 from .supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK
+from .swap_business import CHARTS as SWAP_BUSINESS_CHARTS
 
 
 RECIPIENT = "meiyifan@swhysc.com"
@@ -69,6 +71,14 @@ def create_manifest(outputs):
                       (outputs / INDEX_HISTORY_CHART, INDEX_HISTORY_CHART, None)))
         expected.update({outputs / EXPOSURE_CHART_NAME: reporting["exposure"]["sha256"],
                          outputs / INDEX_HISTORY_CHART: reporting["profit"]["history"]["sha256"]})
+    extra_charts = index_report.get("additional_charts", {})
+    allowed = {name for views in SWAP_BUSINESS_CHARTS.values() for name in views.values()}
+    allowed.update(f"{desk}收益.png" for desk in DESKS)
+    if not isinstance(extra_charts, dict) or extra_charts.keys() - allowed:
+        raise ValueError("补充收益图清单包含未知文件。")
+    for name, checksum in extra_charts.items():
+        parts.append((outputs / name, name, None))
+        expected[outputs / name] = checksum
     digests = {source: sha256(source) for source, _, _ in parts}
     if digests[book_path] != book_fingerprint or any(digests[path] != checksum for path, checksum in expected.items() if checksum):
         raise ValueError("生成邮件期间报表发生变化，请重试。")
@@ -83,6 +93,9 @@ def create_manifest(outputs):
         body += f"5524 敞口{exposure_status}。"
         html += (f'<h2>5524 敞口占比</h2><p>{exposure_status}</p>'
                  '<p><img src="cid:index-exposure@daily" alt="5524 敞口占比" width="860" style="max-width:100%;height:auto"></p>')
+    if extra_charts:
+        body += "补充业务收益图见附件。"
+        html += "<p>补充业务收益图见附件。</p>"
     identity = json.dumps({"subject": subject, "sheets": content, "html": html,
                            "source": (index_report.get("source") or {}).get("sha256"),
                            "common_source": (index_report.get("common_otc") or {}).get("sha256"),

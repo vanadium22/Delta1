@@ -236,6 +236,7 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
     report_state = read_json(report_state_path, {})
     all_summaries = []
     account_positions = {}
+    desk_charts = {}
     if full_history and include_positions:
         from .position_reconciliation import account_close, exchange_trade_cash
 
@@ -289,14 +290,14 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
         if include_positions and any(day >= REPORTING_START for day in business_calendar):
             from .supplemental import publish_supplemental
 
-            publish_supplemental(REPO, root, outputs, business_calendar, facts, config, no_wind, report_state)
+            desk_charts = publish_supplemental(REPO, root, outputs, business_calendar, facts, config, no_wind, report_state)
     save(root, cache)
     atomic_json(report_state_path, report_state)
     print(f"账户报表：{outputs / ('场内账户_' + days[-1] + '.xlsx')}", flush=True)
     pnl_ready = sum(row["pnl"] is not None for row in overview[:-1])
     print(f"账户截止日 {days[-1]} 有盈亏数值的账户：{pnl_ready}/{len(ACCOUNTS)}；"
           f"有已核实输入的总权益：{sum(row['equity'] is not None for row in overview[:-1])}/{len(ACCOUNTS)}", flush=True)
-    return (days[-1] if pnl_ready == len(ACCOUNTS) else None), account_positions
+    return (days[-1] if pnl_ready == len(ACCOUNTS) else None), account_positions, desk_charts
 
 
 def run(args, root, outputs, now):
@@ -412,17 +413,29 @@ def run(args, root, outputs, now):
         if not days:
             print(f"截至 {target} 暂无可用于账户收益的连续流水。", flush=True)
             return 2
-    account_day, positions = export_reports(root, outputs, days, {target} if args.only_day else set(days), baseline,
-                                            config, args.no_wind, only_day=args.only_day, allow_fallback=automatic,
-                                            log_detail=getattr(args, "wind_log_detail", False),
-                                            include_positions=not args.skip_strategy, business_calendar=report_calendar)
+    account_day, positions, desk_charts = export_reports(
+        root, outputs, days, {target} if args.only_day else set(days), baseline, config, args.no_wind,
+        only_day=args.only_day, allow_fallback=automatic, log_detail=getattr(args, "wind_log_detail", False),
+        include_positions=not args.skip_strategy, business_calendar=report_calendar,
+    )
     if not (args.only_day or args.skip_strategy):
-        from .index_enhancement import publish_index_enhancement
+        from .index_enhancement import HISTORY_START, REPORT_NAME, publish_index_enhancement
 
         index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
                                                  cache_root=root / "index_enhancement_cache",
                                                  local_only=args.no_download or not swap.get("source_date"),
                                                  chart_start=chart_start, account_positions=positions)
+        if any(day >= max(chart_start, HISTORY_START) for day in report_calendar):
+            from .swap_business import publish_swap_business
+
+            other = publish_swap_business(outputs, report_calendar, chart_start, index_report["history_sources"],
+                                          root / "swap_business_cache")
+            index_report["swap_business"] = other
+            index_report["additional_charts"] = other["charts"] | desk_charts
+            atomic_json(outputs / REPORT_NAME, index_report)
+        elif desk_charts:
+            index_report["additional_charts"] = desk_charts
+            atomic_json(outputs / REPORT_NAME, index_report)
     if not account_day and (automatic or company_run or getattr(args, "scheduled", False)
                             or getattr(args, "setup_daily", False)):
         print("账户日报已保存，所需交易日的盈亏仍有缺项。", flush=True)

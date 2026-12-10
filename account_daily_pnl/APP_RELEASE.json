@@ -34,9 +34,11 @@
   "daily_checkpoint": {"file": "daily_cache.json", "schema_version": 3},
   "flow_account_policy": {"listed_stocks_and_etfs": "2602", "futures": "BCT tradeAccount"},
   "supplemental_pnl": {"workbook": "补充业务收益.xlsx", "start": "2026-12-01", "sheets": ["2602每日收益", "境内指数互换台", "境内期权对冲台"], "etf_overrides": "index_etf_classification"},
+  "supplemental_charts": ["境内指数互换台收益.png", "境内期权对冲台收益.png"],
+  "swap_business_pnl": {"source_sheet": "存续合约估值", "outputs": ["融券收益_年内.png", "融券收益_历史.png", "客户建仓收益_年内.png", "客户建仓收益_历史.png"], "chart_start": "uses business_chart_start", "report_key": "index_enhancement_pnl.json/swap_business", "cache": "swap_business_cache"},
   "flow_review": {"default_trading_days": 10, "local_config_key": "flow_review_days", "window_option": "--flow-review-days", "date_option": "--refresh-flow-date", "range_option": "--refresh-flow-range", "revision_directory": "flows/_revisions/<trading-day>/", "manual_pending_exit_code": 2},
   "wind_log_detail_option": "--wind-log-detail",
-  "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 补充业务收益.xlsx + 年内收益双图 + 5524敞口占比.png + 历史收益双图", "subject": "业务收益分拆 汇总-YYYY-MM-DD"},
+  "work_automation": {"name": "三账户场内持仓与盈亏", "schedule": "daily 09:25 Asia/Shanghai", "catch_up": true, "mail": "策略台PnL对账.xlsx + 补充业务收益.xlsx + 策略台和指增图 + 5524敞口占比.png + 融券和客户建仓年内历史图 + 两台收益图", "subject": "业务收益分拆 汇总-YYYY-MM-DD"},
   "trade_summary": {"name": "三账户当日成交汇总", "schedule": "daily 15:30 Asia/Shanghai", "catch_up": false, "setup_entry": "trade-summary.cmd", "workbench_entry": "trade_summary.py", "output": "账户成交汇总_YYYY-MM-DD.xlsx", "workbook_style": "instrument-bands-and-side-colors", "gross_amount_sign": "buy-positive-sell-negative", "trader_breakdown": "count BCT trade rows by customize.operatorNo within each summary row"},
   "company_checks": ["收益互换与策略台共享日报的最新日期及修订", "5526 逐日合约持仓与名本差额、5524 分指数多空与汇总敞口", "年内和历史收益图、5524 敞口图实际日期与邮件预览", "策略台跨年结清调整及历史累计", "Wind 登录及缺价补录", "期货日终估值字段对账", "三账户基准资金及出入金覆盖确认"]
 }

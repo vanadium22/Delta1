@@ -1,6 +1,7 @@
 """Read the two desks from the D1 scheduled report's local linear archive."""
 
 from datetime import date
+import json
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -9,7 +10,9 @@ from script_making.downloads import archive_path, local_files, report_day
 from script_making.query import HEADER_ROWS
 from script_making.statistics import decimal_value
 from script_making.storage import ReportError, Settings
+from shared_data.io import atomic_json
 
+from .daily_cache import decode, encode
 from .ledger import ZERO, rounded, total
 from .reporting import chart_days
 from .strategy_pnl import WORKBOOK_ERRORS
@@ -66,7 +69,27 @@ def summary_rows(path, day):
             book.close()
 
 
-def desk_tables(repo, calendar, start):
+def cached_summary(path, day, cache_root):
+    if cache_root is None:
+        return summary_rows(path, day)
+    stat = path.stat()
+    identity = [str(path), stat.st_size, stat.st_mtime_ns]
+    target = cache_root / f"{day}.json"
+    try:
+        cached = json.loads(target.read_text(encoding="utf-8"), object_hook=decode)
+        if cached["version"] == 1 and cached["identity"] == identity:
+            return cached["desks"]
+    except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
+        pass
+    desks = summary_rows(path, day)
+    after = path.stat()
+    if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ReportError("读取期间盈亏统计日报发生变化。")
+    atomic_json(target, encode({"version": 1, "identity": identity, "desks": desks}))
+    return desks
+
+
+def desk_tables(repo, calendar, start, *, cache_root=None):
     calendar = sorted(set(calendar))
     days = chart_days(calendar, start)
     if not days:
@@ -81,7 +104,7 @@ def desk_tables(repo, calendar, start):
         if day not in files:
             continue
         try:
-            snapshots[day] = summary_rows(Path(files[day]["path"]), day)
+            snapshots[day] = cached_summary(Path(files[day]["path"]), day, cache_root)
         except WORKBOOK_ERRORS as exc:
             errors[day] = str(exc)
     tables = []

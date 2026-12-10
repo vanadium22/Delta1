@@ -173,11 +173,11 @@ def wan_series(rows, field):
     return [float(Decimal(row[field]) / WAN) if row[field] is not None else None for row in rows]
 
 
-def profit_plot(canvas, rows, latest, start):
+def profit_plot(canvas, rows, latest, start, *, daily_label="每日总收益", cumulative_label="累计"):
     canvas.panel(46, 125, 1000, 365)
-    canvas.text(76, 173, "每日总收益", size=27, bold=True)
+    canvas.text(76, 173, daily_label, size=27, bold=True)
     canvas.text(79, 210, "当日（万元）", size=17, color=MUTED)
-    canvas.text(1010, 210, "累计（万元）", size=17, color=BLUE, align="right")
+    canvas.text(1010, 210, f"{cumulative_label}（万元）", size=17, color=BLUE, align="right")
     for x, color, label in ((656, RED, "盈利"), (744, GREEN, "亏损")):
         canvas.fill(x, 156, 22, 10, color)
         canvas.text(x + 30, 169, label, size=17, color=MUTED)
@@ -211,12 +211,13 @@ def profit_plot(canvas, rows, latest, start):
         canvas.text(x, y, label, size=17, color=color, bold=recent, align="center")
 
 
-def profit_metrics(canvas, latest, start):
+def profit_metrics(canvas, latest, start, *, daily_label="当日总收益", cumulative_label=None):
     canvas.panel(PANEL_X, 125, PANEL_W, 365)
     canvas.text(1097, 173, f"{latest['day']} 收益" if latest else "收益待补", size=27, bold=True)
     canvas.panel(1095, 199, 393, 111, HIGHLIGHT)
     for key, label, y in (
-        ("daily", "当日总收益", 283), ("cumulative", f"{start[5:].replace('-', '.')} 起累计总收益", 407),
+        ("daily", daily_label, 283),
+        ("cumulative", cumulative_label or f"{start[5:].replace('-', '.')} 起累计总收益", 407),
     ):
         value = latest[key] if latest else None
         canvas.text(1113, y - 47, label, size=19, color=MUTED)
@@ -292,6 +293,44 @@ def write_index_enhancement_chart(path, rows, *, start, scope, sources):
         profit_plot(canvas, rows, latest["day"] if latest else None, start)
         profit_metrics(canvas, latest, start)
         canvas.text(49, 531, source_caption(sources), size=17, color=MUTED)
+
+
+def write_swap_business_chart(path, rows, *, title, start, scope):
+    latest = latest_row(rows, "daily")
+    day = latest["day"] if latest else None
+    with image_canvas(path, 551) as canvas:
+        chart_header(canvas, title, start, day, scope=scope)
+        profit_plot(canvas, rows, day, start)
+        profit_metrics(canvas, latest, start)
+        canvas.text(49, 524, "收益互换日报 · 存续合约估值 · 相邻交易日四项结算货币收益变动", size=17, color=MUTED)
+
+
+def write_desk_profit_chart(path, rows, *, title, start):
+    latest = next((row for row in reversed(rows) if row["daily"] is not None or row["cumulative"] is not None), None)
+    latest_interest = latest_row(rows, "interest")
+    day = latest["day"] if latest else None
+    interest_day = latest_interest["day"] if latest_interest else None
+    latest_date = max(filter(None, (day, interest_day)), default=None)
+    with image_canvas(path, 875) as canvas:
+        chart_header(canvas, title + "收益", start, latest_date)
+        profit_plot(canvas, rows, day, start, daily_label="每日收益与累计净利润", cumulative_label="累计净利润")
+        profit_metrics(canvas, latest, start, daily_label="当日收益", cumulative_label="累计净利润")
+        canvas.panel(46, 509, 1000, 313)
+        canvas.text(76, 558, "累计利息成本", size=27, bold=True)
+        canvas.text(79, 597, "累计（万元）", size=17, color=MUTED)
+        xs = chart_axes(canvas, rows, 618, 769, interest_day)
+        if latest_interest:
+            values = wan_series(rows, "interest")
+            y_at, _ = y_axis(canvas, values, 618, 769)
+            curve(canvas, xs, values, y_at)
+        else:
+            canvas.text((LEFT + RIGHT) / 2, 695, "暂无可用利息成本", size=22, color=MUTED, align="center")
+        canvas.panel(PANEL_X, 509, PANEL_W, 313)
+        canvas.text(1097, 558, f"{interest_day} 利息成本" if interest_day else "利息成本待补", size=24, bold=True)
+        canvas.text(1113, 625, "累计利息成本", size=19, color=MUTED)
+        canvas.text(1113, 698, amount(latest_interest["interest"] if latest_interest else None), size=40, bold=True)
+        canvas.text(1473, 698, "万元", size=17, color=MUTED, align="right")
+        canvas.text(49, 851, "盈亏统计 linear · 累积盈亏统计 · 日期为源 Excel 报表日", size=17, color=MUTED)
 
 
 def percentage(value):

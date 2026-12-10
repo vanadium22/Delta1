@@ -219,6 +219,7 @@ class DailyReportTests(unittest.TestCase):
         from account_daily_pnl.daily_mail import create_manifest
         from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
         from account_daily_pnl.supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK
+        from account_daily_pnl.swap_business import CHARTS
 
         write_book(self.outputs / BOOK_NAME, [("收益汇总", ("项目 · 2026-11-30", "当日"), [("合计", 12)])])
         (self.outputs / CHART_NAME).write_bytes(b"test image bytes")
@@ -233,6 +234,76 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(Path(supplemental["path"]).name, SUPPLEMENTAL_BOOK)
         self.assertEqual(supplemental["sha256"], sha256(self.outputs / SUPPLEMENTAL_BOOK))
         self.assertEqual(create_manifest(self.outputs), new)
+        names = [*(name for views in CHARTS.values() for name in views.values()),
+                 "境内指数互换台收益.png", "境内期权对冲台收益.png"]
+        for name in names:
+            (self.outputs / name).write_bytes(name.encode())
+        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-01",
+                                                  "additional_charts": {name: sha256(self.outputs / name) for name in names}})
+        report = create_manifest(self.outputs)
+        self.assertEqual(len(report["mail"]["attachments"]), 10)
+        self.assertCountEqual([Path(x["path"]).name for x in report["mail"]["attachments"][4:]], names)
+        self.assertEqual(create_manifest(self.outputs), report)
+        (self.outputs / names[0]).write_bytes(b"modified")
+        with self.assertRaisesRegex(ValueError, "报表发生变化"):
+            create_manifest(self.outputs)
+
+    def test_full_workbench_run_includes_six_business_charts_with_lag(self):
+        from openpyxl import Workbook
+        from account_daily_pnl.desk_pnl import DESKS
+        from account_daily_pnl.strategy_pnl import DESK
+        from account_daily_pnl.swap_business import CHARTS
+        from account_daily_pnl.test_index_enhancement import row
+        from account_daily_pnl.test_strategy_pnl import make_report
+        from account_daily_pnl.test_swap_report import make_swap
+
+        prior, day, target = "2026-11-30", "2026-12-01", "2026-12-02"
+        strategy = self.root / "strategy-source"
+        pnl_archive = self.root / "desk-source"
+        atomic_json(self.root / "inputs/config.local.json", {})
+        swaps = {}
+        for stamp, value in ((prior, 10), (day, 28)):
+            write_source(self.root / "flows" / f"{stamp}.xlsx", "flow", stamp, [])
+            write_source(self.root / "snapshots" / f"{stamp}.xlsx", "snapshot", stamp, [
+                {"tradingDate": stamp, "instrumentId": "600000.SH", "currencyCode": "CNY",
+                 "instrumentQuote": 100 + value, "netPosition": 10},
+            ])
+            swaps[stamp] = make_swap(self.root / "swap-source", stamp, rows=[
+                row("A", "510300.SH", "多头", "收取", name="指数ETF", values=(value, 2, -1, 5)),
+                row("B", "600001.SH", "多头", "支付", values=(0, 0, value, -2))])
+            folder = pnl_archive / stamp
+            folder.mkdir(parents=True)
+            book = Workbook()
+            book.active.title = "累积盈亏统计"
+            book.active["B3"] = date.fromisoformat(stamp)
+            book.active.append(())
+            book.active.append(("交易台", "当日收入", "利息成本", "净利润"))
+            for desk in DESKS:
+                book.active.append((desk, value, 2, value - 2))
+            book.save(folder / f"盈亏统计_{stamp}_linear_real.xlsx")
+            book.close()
+        for stamp in (BASE_DAY, prior, day):
+            make_report(strategy, stamp, [(DESK, BASE_DAY, "600001.SH", "股票", "CNY", 1, 2, 3, 4)])
+        result = self.root / "wa-result.json"
+        args = ["--data", str(self.root), "--output", str(self.outputs), "--scheduled", "--no-download",
+                "--no-wind", "--strategy-source-dir", str(strategy), "--wa-output", str(result)]
+        swap = {"requested_date": target, "date": day, "path": str(swaps[day]), "sha256": sha256(swaps[day]), "notes": []}
+        with (patch.object(app, "trading_days", return_value=([prior, day, target], target)),
+              patch("account_daily_pnl.swap_report.check_swap", return_value=swap),
+              patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(swaps, [])),
+              patch("account_daily_pnl.desk_pnl.Settings"),
+              patch("account_daily_pnl.desk_pnl.archive_path", return_value=pnl_archive)):
+            self.assertEqual(app.main(args), 0)
+        info = app.read_json(self.outputs / INDEX_REPORT)
+        series = info["swap_business"]["groups"]["lending"]["history"]
+        self.assertEqual(series["latest"], day)
+        self.assertEqual([x["daily"] for x in series["rows"]], ["18", None])
+        expected = {name for views in CHARTS.values() for name in views.values()} | {f"{desk}收益.png" for desk in DESKS}
+        self.assertEqual(set(info["additional_charts"]), expected)
+        manifest = app.read_json(result)["mail"]
+        self.assertTrue(expected.issubset({Path(a["path"]).name for a in manifest["attachments"]}))
+        for name in expected:
+            self.assertEqual((self.outputs / name).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
     def test_workbench_output_is_published_only_after_successful_full_run(self):
         from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME
@@ -638,9 +709,9 @@ class DailyReportTests(unittest.TestCase):
         self.args.scheduled = True
         self.args.no_download = True
         self.args.date = "2025-12-30"
-        with patch("account_daily_pnl.__main__.export_reports", return_value=(None, {})):
+        with patch("account_daily_pnl.__main__.export_reports", return_value=(None, {}, {})):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 2)
-        with patch("account_daily_pnl.__main__.export_reports", return_value=(self.args.date, {})):
+        with patch("account_daily_pnl.__main__.export_reports", return_value=(self.args.date, {}, {})):
             self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
 
     def test_daily_falls_back_and_retries_when_bct_has_not_published_the_target(self):

@@ -121,9 +121,13 @@ class SupplementalTests(unittest.TestCase):
             self.assertEqual(rows[1][1:6], (None,) * 5)
             self.assertEqual(rows[2][1:6], (21, None, 16, None, 30))
             state = {}
-            publish_supplemental(self.root, self.root, self.root, calendar, {}, {}, True, state)
+            charts = publish_supplemental(self.root, self.root, self.root, calendar, {}, {}, True, state)
             first_bytes = (self.root / BOOK_NAME).read_bytes()
-            publish_supplemental(self.root, self.root, self.root, calendar, {}, {}, True, state)
+            self.assertEqual(set(charts), {f"{desk}收益.png" for desk in DESKS})
+            for chart in charts:
+                self.assertEqual((self.root / chart).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+            with patch("account_daily_pnl.desk_pnl.summary_rows", side_effect=AssertionError("cached")):
+                self.assertEqual(publish_supplemental(self.root, self.root, self.root, calendar, {}, {}, True, state), charts)
             self.assertEqual((self.root / BOOK_NAME).read_bytes(), first_bytes)
             book = load_workbook(self.root / BOOK_NAME, read_only=True, data_only=True)
             try:
