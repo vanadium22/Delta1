@@ -1,6 +1,6 @@
 """Versioned workbook inputs and dated quote cache."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -8,6 +8,18 @@ from pathlib import Path
 import secrets
 import sqlite3
 import uuid
+
+
+QUOTE_SCHEMA = """
+    create table if not exists quotes (
+        asset text not null, symbol text not null, day text not null, source text not null,
+        open real, close real not null, reference real, refreshed text not null,
+        primary key (asset, symbol, day, source)
+    );
+    create table if not exists preferences (
+        name text primary key, value text not null
+    );
+"""
 
 
 def utc_now():
@@ -25,7 +37,7 @@ def connect(path):
 def initialize(path):
     db = connect(path)
     try:
-        db.executescript("""
+        db.executescript(QUOTE_SCHEMA + """
             create table if not exists imports (
                 id integer primary key, kind text not null, day text not null, benchmark text not null,
                 filename text not null, digest text not null unique, saved_at text not null,
@@ -35,14 +47,6 @@ def initialize(path):
             create table if not exists drafts (
                 token text primary key, created text not null, base_version integer not null,
                 kind text not null, filename text not null, document text not null
-            );
-            create table if not exists quotes (
-                asset text not null, symbol text not null, day text not null, source text not null,
-                open real, close real not null, reference real, refreshed text not null,
-                primary key (asset, symbol, day, source)
-            );
-            create table if not exists preferences (
-                name text primary key, value text not null
             );
             create table if not exists baskets (
                 id text primary key, name text not null collate nocase unique, benchmark text not null
@@ -66,6 +70,11 @@ def initialize(path):
         db.commit()
     finally:
         db.close()
+
+
+def initialize_market_cache(path):
+    with closing(connect(path)) as db:
+        db.executescript(QUOTE_SCHEMA)
 
 
 @contextmanager
@@ -101,6 +110,28 @@ def set_preference(path, name, value):
 def list_baskets(path):
     with transaction(path) as db:
         return [dict(row) for row in db.execute("select * from baskets order by rowid")]
+
+
+def basket_cache_ids(path):
+    with transaction(path) as db:
+        return [row["id"] for row in db.execute(
+            "select id from baskets union select id from archived_baskets order by id") if row["id"] != "default"]
+
+
+def merge_legacy_ddb(shared, legacy, identifier):
+    marker = "shared-ddb-cache-v1:" + identifier
+    if get_preference(shared, marker) or not legacy.is_file():
+        return
+    with transaction(shared, update=True) as target, transaction(legacy) as source:
+        if target.execute("select 1 from preferences where name=?", (marker,)).fetchone():
+            return
+        target.executemany("""
+            insert into quotes values (?,?,?,?,?,?,?,?) on conflict (asset,symbol,day,source) do update
+            set open=excluded.open,close=excluded.close,reference=excluded.reference,refreshed=excluded.refreshed
+            where excluded.refreshed > quotes.refreshed
+        """, source.execute("select asset,symbol,day,source,open,close,reference,refreshed from quotes "
+                            "where source like 'DDB%' and close>0"))
+        target.execute("insert into preferences values (?,?)", (marker, "1"))
 
 
 def basket_info(path, identifier):
@@ -245,7 +276,7 @@ def commit(path, token, day, benchmark, cash, expected_kind):
         return {"saved": True, "count": len(rows), "message": f"{verb} {len(rows)} 条记录"}
 
 
-def state(path, benchmark, day):
+def state(path, benchmark, day, *, include_quotes=True):
     with transaction(path) as db:
         recent = [dict(row) for row in db.execute(
             "select id,kind,day,benchmark,filename,saved_at,cash,superseded_by,json_array_length(rows) as count,"
@@ -264,8 +295,17 @@ def state(path, benchmark, day):
         trades = [trade for trade in existing_trades(db).values() if trade["date"] <= day]
         quotes = [dict(row) for row in db.execute(
             "select * from quotes where day<=? and (asset='stock' or symbol=?)",
-            (day, benchmark))]
+            (day, benchmark))] if include_quotes else []
         return {**selected, "snapshots": snapshots, "trades": trades, "quotes": quotes, "recent": recent}
+
+
+def market_quotes(path, benchmark, stocks, end, *, start="", ddb=None):
+    source = "and source like 'DDB%'" if ddb is True else "and source not like 'DDB%'" if ddb is False else ""
+    with transaction(path) as db:
+        return [dict(row) for row in db.execute(
+            "select * from quotes where day between ? and ? and close>0 and "
+            "((asset='index' and symbol=?) or (asset='stock' and symbol in (select value from json_each(?)))) "
+            f"{source} order by refreshed desc, source", (start, end, benchmark, json.dumps(stocks)))]
 
 
 def store_quotes(path, quotes):

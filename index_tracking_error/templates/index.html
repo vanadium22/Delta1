@@ -38,6 +38,29 @@
         <button type="submit" class="outline">查询</button>
       </form>
       <p class="muted" id="market-status" role="status"></p>
+      <section class="ddb-progress" id="ddb-progress" aria-labelledby="ddb-progress-title" hidden>
+        <div class="ddb-progress-heading">
+          <strong id="ddb-progress-title">DDB 行情同步</strong>
+          <span class="muted" id="ddb-period"></span>
+        </div>
+        <progress id="ddb-meter" aria-label="DDB 行情已覆盖条数"></progress>
+        <p id="ddb-counts" class="muted" role="status"></p>
+        <p id="ddb-gap-summary" class="muted"></p>
+        <details id="ddb-gaps" hidden>
+          <summary>查看缺失证券和交易日</summary>
+          <div class="table-wrap" id="ddb-gap-table">
+            <table>
+              <thead><tr><th>证券</th><th>缺失条数</th><th>缺失交易日</th></tr></thead>
+              <tbody id="ddb-gap-rows"></tbody>
+            </table>
+          </div>
+          <div class="ddb-gap-controls">
+            <button id="ddb-gap-prev" type="button" class="outline">上一页</button>
+            <span class="muted" id="ddb-gap-page" role="status"></span>
+            <button id="ddb-gap-next" type="button" class="outline">下一页</button>
+          </div>
+        </details>
+      </section>
     </div>
 
     <nav class="navigation" aria-label="应用页面">

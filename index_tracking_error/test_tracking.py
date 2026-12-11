@@ -3,9 +3,12 @@ from io import BytesIO
 import json
 from math import sqrt
 from pathlib import Path
+import subprocess
 import sys
 from statistics import stdev
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -45,7 +48,7 @@ class ExcelImportTest(TestCase):
         self.app = create_app(path, runner=self.runner)
         self.client = self.app.test_client()
 
-    def runner(self, python, mode, arguments):
+    def runner(self, python, mode, arguments, *, on_batch=None):
         self.calls.append((mode, arguments))
         day = arguments["days"][-1]
         return [quote("index", arguments["benchmark"], day, 4000, opened=3990),
@@ -231,6 +234,116 @@ class BrowserLifecycleTest(TestCase):
             timer.shutdown.assert_called_once_with()
 
 
+class SharedDDBTest(TestCase):
+    day = "2026-11-20"
+    benchmark = "000300.SH"
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.database = Path(temporary.name) / "portfolio.sqlite3"
+        self.calls = []
+        self.app = create_app(self.database, runner=self.runner)
+        self.client = self.app.test_client()
+
+    def runner(self, python, mode, arguments, *, on_batch=None):
+        self.assertEqual(mode, "ddb")
+        self.calls.append(arguments)
+        for request in arguments["requests"]:
+            on_batch([quote(request["asset"], code, day, 100 + i) for i, day in enumerate(request["days"])
+                      for code in request["symbols"]])
+        return []
+
+    def basket(self, name, codes):
+        basket = self.client.post("/api/baskets", json={"name": name}, headers=AUTH).json["id"]
+        contents = excel(("持仓", [["证券代码", "持仓股数"], *[[code, 100] for code in codes]]))
+        preview = self.client.post("/api/import/preview", data={"basket": basket, "kind": "holdings",
+                                   "file": (BytesIO(contents), "input.xlsx")}, headers=AUTH).json
+        saved = self.client.post("/api/import/confirm", json={"basket": basket, "kind": "holdings",
+                                  "token": preview["token"], "date": "2026-11-17", "cash": 0}, headers=AUTH)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        return basket
+
+    def sync(self, basket):
+        return self.client.post("/api/quotes/ddb", json={"basket": basket, "day": self.day, "lookback": 4}, headers=AUTH)
+
+    def test_overlapping_baskets_reuse_index_and_stock_and_only_query_the_new_stock(self):
+        first = self.basket("第一篮子", ["600519.SH", "000333.SZ"])
+        second = self.basket("第二篮子", ["600519.SH", "512000.SH"])
+        initial = self.sync(first).json
+        self.assertEqual(initial["downloaded"], initial["expected"])
+        following = self.sync(second).json
+        requests = self.calls[-1]["requests"]
+        self.assertEqual([(item["asset"], item["symbols"]) for item in requests], [("stock", ["512000.SH"])])
+        self.assertEqual(following["downloaded"], len(requests[0]["days"]))
+        self.assertEqual(following["reused"], following["downloaded"] * 2)
+        self.assertEqual(following["remaining"], 0)
+        self.assertEqual(self.sync(second).json["downloaded"], 0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue(self.app.config["DDB_CACHE"].is_file())
+        self.assertEqual(self.client.get(f"/api/dashboard?basket={second}&day={self.day}").json["valued_day"], self.day)
+        reopened = create_app(self.database, runner=self.runner).test_client()
+        reused = reopened.post("/api/quotes/ddb", json={"basket": second, "day": self.day, "lookback": 4}, headers=AUTH)
+        self.assertEqual(reused.json["reused"], following["expected"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_legacy_root_and_archived_basket_ddb_quotes_are_migrated_without_wind(self):
+        first = self.basket("旧篮子", ["600519.SH"])
+        old = store.basket_database(self.database, first)
+        cache = self.app.config["DDB_CACHE"]
+        # A first upgrade sees the older ledger files before it has marked them migrated.
+        with store.transaction(cache, update=True) as db:
+            db.execute("delete from preferences")
+        store.store_quotes(self.database, [quote("index", self.benchmark, self.day, 4000)])
+        store.store_quotes(old, [quote("stock", "600519.SH", self.day, 100),
+                                 quote("stock", "000333.SZ", self.day, 12, source="Wind 日终")])
+        store.archive_basket(self.database, first)
+        new_app = create_app(self.database, runner=self.runner)
+        self.assertEqual({row["symbol"] for row in store.market_quotes(new_app.config["DDB_CACHE"], self.benchmark,
+                         ["600519.SH", "000333.SZ"], self.day)}, {self.benchmark, "600519.SH"})
+        self.assertTrue(all("Wind" not in row["source"] for row in store.market_quotes(cache, self.benchmark,
+                        ["600519.SH", "000333.SZ"], self.day)))
+        self.assertEqual(len(store.state(old, self.benchmark, self.day)["quotes"]), 2)
+
+    def test_async_batch_progress_failure_and_retry_keep_committed_quotes(self):
+        first_batch = Event()
+        finish = Event()
+
+        def interrupted(python, mode, arguments, *, on_batch):
+            day = arguments["requests"][0]["days"][0]
+            on_batch([quote("index", self.benchmark, day, 4000)])
+            first_batch.set()
+            if not finish.wait(3):
+                raise AssertionError("test did not release worker")
+            raise ValueError("测试断线")
+
+        basket = self.basket("进度篮子", ["600519.SH"])
+        self.app.config["MARKET_RUNNER"] = interrupted
+        started = self.client.post("/api/quotes/ddb/jobs", json={"basket": basket, "day": self.day, "lookback": 4},
+                                   headers=AUTH)
+        self.assertEqual(started.status_code, 202, started.json)
+        path = "/api/quotes/ddb/jobs/" + started.json["id"]
+        try:
+            self.assertTrue(first_batch.wait(3))
+            running = self.client.get(path).json
+            self.assertEqual((running["stage"], running["downloaded"], running["reused"]), ("downloading", 1, 0))
+            self.assertEqual(running["remaining"], running["expected"] - 1)
+            self.assertEqual(running["remaining"], sum(row["count"] for row in self.client.get(path + "/missing").json["rows"]))
+            self.assertEqual(self.sync(basket).status_code, 400)
+        finally:
+            finish.set()
+        deadline = monotonic() + 3
+        while self.client.get(path).json["stage"] == "downloading" and monotonic() < deadline:
+            sleep(.01)
+        failed = self.client.get(path).json
+        self.assertEqual((failed["stage"], failed["downloaded"], failed["error"]), ("failed", 1, "测试断线"))
+        self.app.config["MARKET_RUNNER"] = self.runner
+        retried = self.sync(basket).json
+        self.assertEqual((retried["reused"], retried["downloaded"], retried["remaining"]), (1, failed["remaining"], 0))
+        index_request = next(item for item in self.calls[-1]["requests"] if item["asset"] == "index")
+        self.assertEqual(index_request["days"], failed["index_missing"])
+
+
 class TrackingMathTest(TestCase):
     def test_tracking_uses_sample_std_and_excludes_intraday_quotes_and_gaps(self):
         days = [(date(2026, 10, 13) + timedelta(days=i)).isoformat() for i in range(22)]
@@ -279,6 +392,17 @@ class TrackingMathTest(TestCase):
 
 
 class MarketRoutingTest(TestCase):
+    def test_worker_stream_reads_each_batch_and_retains_it_on_source_error(self):
+        script = ("import json, sys; assert json.load(sys.stdin)['stream_batches']; "
+                  "print('SDK banner', flush=True); print('TRACK_BATCH [{\"close\":10}]', flush=True); "
+                  "print('TRACK_RESULT {\"error\":\"source\"}', flush=True)")
+        batches = []
+        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, encoding="utf8") as process:
+            payload = market.stream_worker(process, {}, batches.append, timeout=5)
+        self.assertEqual(payload, {"error": "source"})
+        self.assertEqual(batches, [[{"close": 10}]])
+
     def test_stock_uses_pkey_for_recent_dates_and_keeps_the_legacy_history(self):
         groups = list(market.grouped_dates("stock", "600519.SH", ["2026-11-09", "2026-11-10", "2026-12-08"]))
         self.assertEqual([(plan["db"], plan["table"], days) for plan, days in groups], [
@@ -334,7 +458,7 @@ class ConnectionSettingsTest(TestCase):
         self.calls = []
         self.sealed = {}
 
-    def runner(self, python, mode, arguments):
+    def runner(self, python, mode, arguments, *, on_batch=None):
         self.calls.append((mode, arguments))
         return [quote("index", arguments["benchmark"], arguments["days"][-1], 4000)]
 

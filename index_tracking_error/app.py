@@ -6,6 +6,7 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 import secrets
+import sqlite3
 import sys
 import threading
 import webbrowser
@@ -16,6 +17,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 from . import analytics, connection_settings, market, store, workbooks
 from .browser_lifecycle import BrowserLifecycle
+from .ddb_sync import DDBDownload, DDBJobs
 
 
 MODULE = Path(__file__).resolve().parent
@@ -84,12 +86,40 @@ def stock_codes(data):
     return sorted(result)
 
 
+def ddb_arguments(config, index, stocks, days, allow_vpn):
+    profile, own_endpoint, _ = connection_settings.active_ddb(config)
+    arguments = {"benchmark": index, "stocks": stocks, "days": days,
+                 "profile": str(profile), "profile_endpoint": own_endpoint}
+    if allow_vpn:
+        arguments["vpn_profile"] = str(connection_settings.profile_path(config, "vpn"))
+    return arguments
+
+
+def sync_ddb(config, index, stocks, days, *, force, allow_vpn, job):
+    shared = config["DDB_CACHE"]
+    cached = [] if force else store.market_quotes(shared, index, stocks, days[-1], start=days[0], ddb=True)
+    download = DDBDownload(index, stocks, days, cached)
+    if job is not None:
+        job.prepared(download)
+    plan = download.requests()
+    if plan:
+        def save(rows):
+            download.save_batch(rows, partial(store.store_quotes, shared))
+
+        arguments = ddb_arguments(config, index, stocks, days, allow_vpn)
+        arguments["requests"] = plan
+        rows = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", arguments, on_batch=save)
+        if rows:
+            save(rows)
+    return download.snapshot()
+
+
 def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False, database=None, lookback=None,
-            allow_vpn=False):
+            allow_vpn=False, job=None):
     database = database or config["DATABASE"]
     today = market.china_now()
     today_text = today.date().isoformat()
-    snapshot = store.state(database, index, as_of)
+    snapshot = store.state(database, index, as_of, include_quotes=False)
     yesterday = (today.date() - timedelta(days=1)).isoformat()
     cutoff = min(as_of, yesterday) if source == "ddb" else as_of
     if source == "wind-close" and as_of == today_text and today.time() < time(15, 15):
@@ -131,26 +161,20 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
     if source == "wind-live" and days[-1] != today_text:
         raise ValueError("今天不是已核验的沪深交易日")
     stocks = ["600519.SH"] if smoke else stock_codes(snapshot)
-    stock_set = set(stocks)
     if len(stocks) > 1500:
         raise ValueError("当前篮子超过 1,500 个证券，请核对导入范围")
-    expected_days = days
-    if source == "ddb" and not smoke and not since:
-        cached = {(row["asset"], row["symbol"], row["day"]) for row in snapshot["quotes"]
-                  if row["source"].startswith("DDB")}
-        # Revisiting a recent close allows late source revisions to be picked up.
-        days = [day for day in days if day == days[-1] or ("index", index, day) not in cached
-                or any(("stock", code, day) not in cached for code in stocks)]
-    arguments = {"benchmark": index, "stocks": stocks, "days": days}
-    if source == "ddb":
-        profile, own_endpoint, _ = connection_settings.active_ddb(config)
-        arguments.update(profile=str(profile), profile_endpoint=own_endpoint)
-        if allow_vpn:
-            arguments["vpn_profile"] = str(connection_settings.profile_path(config, "vpn"))
-        rows = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", arguments)
+    if source == "ddb" and not smoke:
+        if job is not None:
+            return sync_ddb(config, index, stocks, days, force=bool(since), allow_vpn=allow_vpn, job=job)
+        with config["DDB_JOBS"].exclusive():
+            return sync_ddb(config, index, stocks, days, force=bool(since), allow_vpn=allow_vpn, job=None)
+    if smoke:
+        args = ddb_arguments(config, index, stocks, days, allow_vpn)
+        rows = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", args)
     else:
         mode = source.removeprefix("wind-")
-        rows = config["MARKET_RUNNER"](connection_settings.wind_python(config), mode, arguments)
+        rows = config["MARKET_RUNNER"](connection_settings.wind_python(config), mode,
+                                       {"benchmark": index, "stocks": stocks, "days": days})
     if not rows:
         raise ValueError("行情源未返回有效开收盘。已保留既有行情。")
     if not smoke:
@@ -160,23 +184,25 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
     if smoke and index_rows in (0, len(rows)):
         raise ValueError(f"DDB 已连接，指数日线 {index_rows} 条，股票日线 {len(rows) - index_rows} 条。请核对缺项源表。")
     covered = {(row["asset"], row["symbol"], row["day"]) for row in rows}
-    expected = len(expected_days) * (len(stocks) + 1)
-    if source == "ddb" and not smoke and not since:
-        selected = set(expected_days)
-        covered.update(key for key in cached if key[2] in selected and
-                       (key[:2] == ("index", index) or key[0] == "stock" and key[1] in stock_set))
-    saved_index_days = {row["day"] for row in snapshot["quotes"] if row["asset"] == "index" and
-                        row["symbol"] == index and row["source"] != "Wind 实时"}
+    expected = len(days) * (len(stocks) + 1)
+    saved_index_days = set()
     if source != "wind-live":
+        existing = store.market_quotes(database, index, [], days[-1], start=days[0], ddb=False)
+        existing.extend(store.market_quotes(config["DDB_CACHE"], index, [], days[-1], start=days[0], ddb=True))
+        saved_index_days = {row["day"] for row in existing if row["source"] != "Wind 实时"}
         saved_index_days.update(day for asset, code, day in covered if asset == "index" and code == index)
-    index_missing = [day for day in expected_days if day not in saved_index_days] if source != "wind-live" else []
+    index_missing = [day for day in days if day not in saved_index_days] if source != "wind-live" else []
     return {"count": len(rows), "index_rows": index_rows, "stock_rows": len(rows) - index_rows,
             "through": max(row["day"] for row in rows), "expected": expected, "covered": len(covered),
             "sources": sources, "index_missing": index_missing, "checked": smoke, "sample": rows if smoke else []}
 
 
 def report(config, index, as_of, coverage, notional, rounded, *, database=None, lookback=DEFAULT_LOOKBACK):
-    state = store.state(database or config["DATABASE"], index, as_of)
+    database = database or config["DATABASE"]
+    state = store.state(database, index, as_of, include_quotes=False)
+    stocks = stock_codes(state)
+    state["quotes"] = store.market_quotes(database, index, stocks, as_of, ddb=False)
+    state["quotes"].extend(store.market_quotes(config["DDB_CACHE"], index, stocks, as_of, ddb=True))
     market_end = as_of
     today = market.china_now().date()
     if as_of == today.isoformat() and not any(
@@ -239,10 +265,26 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         DDB_PYTHON=str(market.local_path(ddb_python or fallback_python)),
         WIND_PYTHON=str(market.local_path(wind_python or market.console_python())),
         MARKET_RUNNER=runner, PROFILE_ENDPOINT=profile_endpoint,
+        DDB_JOBS=DDBJobs(),
         MAX_CONTENT_LENGTH=MAX_FILE + 65536, TRUSTED_HOSTS=["localhost", "127.0.0.1"],
         MAX_FORM_MEMORY_SIZE=512 * 1024,
     )
     store.initialize(app.config["DATABASE"])
+    root_database = app.config["DATABASE"]
+    shared = market.local_path(root_database.with_name("ddb_quotes.sqlite3"))
+    if shared == root_database:
+        raise ValueError("篮子数据库请使用与 DDB 共享行情库不同的文件名")
+    store.initialize_market_cache(shared)
+    app.config["DDB_CACHE"] = shared
+    store.merge_legacy_ddb(shared, root_database, "default")
+    legacy_dir = root_database.parent / "baskets"
+    for identifier in store.basket_cache_ids(root_database):
+        try:
+            legacy = market.local_path(legacy_dir / (identifier + ".sqlite3"))
+            if legacy.parent == legacy_dir:
+                store.merge_legacy_ddb(shared, legacy, identifier)
+        except (ValueError, sqlite3.Error) as error:
+            app.logger.warning("旧篮子 DDB 缓存未复制（%s）", type(error).__name__)
 
     @app.before_request
     def require_local_ui():
@@ -312,7 +354,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         return jsonify(**report(app.config, index, day, coverage, capital,
                                 request.args.get("rounded") == "1", database=database, lookback=lookback),
                        basket_id=basket["id"], baskets=store.list_baskets(app.config["DATABASE"]),
-                       can_archive_baskets=True,
+                       can_archive_baskets=True, ddb_progress=True,
                        **enabled_sources(app.config))
 
     @app.post("/api/baskets")
@@ -430,6 +472,32 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         return jsonify(refresh(app.config, index, request_day(payload.get("day")), source,
                                since=payload.get("since", ""), recent=payload.get("recent") is True,
                                database=database, lookback=lookback, allow_vpn=source == "ddb"))
+
+    @app.post("/api/quotes/ddb/jobs")
+    def start_ddb_job():
+        payload = request.get_json()
+        basket, database = basket_scope(app.config, payload.get("basket"))
+        index = workbooks.symbol(payload.get("index") or basket["benchmark"], benchmark=True)
+        lookback = requested_lookback(payload.get("lookback") or saved_lookback(database))
+        day = request_day(payload.get("day"))
+        run = partial(refresh, app.config, index, day, "ddb", database=database, lookback=lookback, allow_vpn=True)
+        job = app.config["DDB_JOBS"].start(basket["name"], index, run)
+        return jsonify(job.snapshot()), 202
+
+    @app.get("/api/quotes/ddb/jobs/<identifier>")
+    def ddb_progress(identifier):
+        job = app.config["DDB_JOBS"].find(identifier)
+        if job is None:
+            abort(404)
+        return jsonify(job.snapshot())
+
+    @app.get("/api/quotes/ddb/jobs/<identifier>/missing")
+    def missing_ddb_quotes(identifier):
+        job = app.config["DDB_JOBS"].find(identifier)
+        if job is None:
+            abort(404)
+        offset = workbooks.number(request.args.get("offset", "0"), "缺口页起始行", integer=True)
+        return jsonify(job.missing(offset, 12))
 
     return app
 
