@@ -1,5 +1,6 @@
 from decimal import Decimal
 from datetime import date
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,7 +11,7 @@ from shared_data.io import atomic_json, sha256
 from .baseline import BASE_DAY
 from .index_enhancement import (
     CHART_NAME, EXPOSURE_CHART_NAME, HISTORY_CHART_NAME, REVISION_COLUMNS,
-    period_comparison, publish_index_enhancement, read_snapshot,
+    period_comparison, publish_index_enhancement, read_archived_snapshot, read_snapshot,
 )
 from .index_positions import MARKET, POSITION_FIELDS, daily_index_exposure, snapshot_positions
 from .position_reconciliation import AccountPosition, exposure_ratio_5524
@@ -40,12 +41,13 @@ class IndexEnhancementTests(unittest.TestCase):
 
     def test_filter_signs_duplicates_and_incomplete_fields(self):
         short = row("A", "000852.SH", desk="量化策略交易台1")
-        hedge = row("H", "IF2609.CFE", "多头", "收取", desk="量化策略交易台２", values=(2, 3, -4, 5))
+        hedge = row("H", "921446.CSI", "多头", "收取", desk="量化策略交易台２", values=(2, 3, -4, 5))
+        future = row("IF", "IF2609.CFE", "多头", "收取", desk="量化策略交易台２", values=(10, 20, 30, 40))
         partial = row("P", "000905.SH", values=(4, None, 11, -2))
-        rows = [short, short, hedge, partial, row("E", "510500.SH", name="中证500ETF"),
+        rows = [short, short, hedge, future, partial, row("E", "510500.SH", name="中证500ETF"),
                 row("F", "000300.SH", "多头", "收取", desk="量化交易台1组合"),
                 row("G", "000300.SH", "多头", "支付", desk="量化交易台1")]
-        result, _ = read_snapshot(self.report("2026-11-24", rows))
+        result, positions = read_snapshot(self.report("2026-11-24", rows))
         self.assertEqual(result["rows"], {"customer": 2, "otc_hedge": 1})
         self.assertEqual(result["duplicates"], 1)
         self.assertEqual(result["internal_customer_rows"], 1)
@@ -53,6 +55,8 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(result["amounts"]["customer"], ["5.00", None, "16.00", "-3.00"])
         self.assertEqual(result["amounts"]["otc_hedge"], ["2.00", "3.00", "-4.00", "5.00"])
         self.assertEqual(result["amounts"]["otc_total"], ["7.00", None, "12.00", "2.00"])
+        self.assertIsNone(positions["IF", "IF2609.CFE"][0])
+        self.assertIn(("IF", "IF2609.CFE"), snapshot_positions(result, {}))
         self.assertIsNone(result["totals"]["otc_total"])
         self.assertIn("已实现利率收益", result["issues"][0])
         rows.append({**short, EARNINGS_COLUMNS[0]: 100})
@@ -68,6 +72,34 @@ class IndexEnhancementTests(unittest.TestCase):
         invalid = {**position, SETTLEMENT_CURRENCY: "USD"}
         value, _ = read_snapshot(self.report("2026-11-24", [invalid], columns=columns))
         self.assertIsNone(value["totals"]["customer"])
+
+    def test_legacy_index_cache_only_reparses_days_with_futures_in_pnl(self):
+        day = "2026-11-24"
+        direct = row("L", "000852.SH", "多头", "收取", desk="量化交易台1")
+        future = row("F", "IM2612.CFE", "多头", "收取", desk="量化交易台1")
+        source = self.report(day, [direct, future])
+        path = Path(source["path"])
+        cache = self.root / "cache"
+        cache_path = cache / f"{day}.json"
+        with patch("account_daily_pnl.index_enhancement.row_group", return_value="otc_hedge"):
+            old, _ = read_archived_snapshot(path, day, cache)
+        self.assertEqual(old["rows"]["otc_hedge"], 2)
+        saved = json.loads(cache_path.read_text(encoding="utf-8"))
+        saved["version"] = 5
+        atomic_json(cache_path, saved)
+        updated, records = read_archived_snapshot(path, day, cache)
+        self.assertEqual(updated["rows"]["otc_hedge"], 1)
+        self.assertEqual(records["F", "IM2612.CFE"], (None, True, ()))
+        self.assertEqual(updated["index_positions"], old["index_positions"])
+
+        saved = json.loads(cache_path.read_text(encoding="utf-8"))
+        saved["version"] = 5
+        atomic_json(cache_path, saved)
+        with patch("account_daily_pnl.index_enhancement.read_snapshot", side_effect=AssertionError("应复用安全的历史缓存")):
+            reused, reused_positions = read_archived_snapshot(path, day, cache)
+        self.assertEqual(reused, updated)
+        self.assertEqual(reused_positions["L", "000852.SH"], records["L", "000852.SH"])
+        self.assertIsNone(reused_positions["F", "IM2612.CFE"][0])
 
     def test_uses_most_recent_common_day_with_complete_otc_and_real_account_zero(self):
         sample = row("A", "000852.SH")
@@ -409,6 +441,18 @@ class IndexEnhancementTests(unittest.TestCase):
                          [None, "0.00", "0.00", "0.00", "0.00"])
         self.assertEqual([(item["date"], item["correction_date"], item["to_group"])
                           for item in report["direction_revisions"]], [(days[3], days[4], None)])
+
+    def test_futures_direction_correction_is_used_by_exposure_only(self):
+        adjustment = {"标的物代码": "IM2612.CFE", "交易对手名称": "量化策略交易台1"}
+        changes = dict.fromkeys(("2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26"), adjustment)
+        days, sources, paths = self.direction_history(changes=changes)
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, chart_start=days[1])
+        self.assertEqual([row["daily"]["otc_hedge"] for row in report["timeline"][1:]], ["0.00"] * 4)
+        self.assertEqual([item["to_group"] for item in report["direction_revisions"]], [None, None])
+        futures = report["exposure_components"][days[2]]["otc_futures"]["000852.SH"]
+        self.assertEqual(futures["多头"][0], "0")
+        self.assertEqual(futures["空头"][0], "10")
 
     def test_newer_swap_can_restate_history_when_account_has_lagged(self):
         days, sources, paths = self.direction_history(account_through="2026-11-24")

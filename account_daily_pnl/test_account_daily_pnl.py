@@ -278,7 +278,8 @@ class DailyReportTests(unittest.TestCase):
                  "源合同备注": "源明细001", "源日期": datetime(2026, 12, 10, 9, 30)},
                 row("B", "600001.SH", "多头", "支付", values=(0, 0, value, -2)),
                 row("C", "000852.SH", "空头", "支付", values=(value, 1, 2, 3)),
-                row("D", "000905.SH", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value / 2, 0))])
+                row("D", "000905.SH", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value / 2, 0)),
+                row("F", "IM2612.CFE", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value * 100, 0))])
             folder = pnl_archive / stamp
             folder.mkdir(parents=True)
             book = Workbook()
@@ -339,11 +340,17 @@ class DailyReportTests(unittest.TestCase):
                 _, index_client, index_hedge, *_ = list(book["指增合约计算"].values)
                 self.assertEqual((index_client[3], index_client[9], index_client[16:18]), ("C", 18, (5, 5)))
                 self.assertEqual((index_hedge[3], index_hedge[9]), ("D", 9))
+                raw_header, *raw_rows = list(book["指增合约原表"].values)
+                self.assertEqual({r[raw_header.index("合约编号")] for r in raw_rows}, {"C", "D"})
                 _, *profit = list(book["指增收益日汇总"].values)
                 self.assertEqual([(r[0].date().isoformat(), r[4]) for r in profit],
                                  [(earlier, 6), (day, 27), (target, None)])
                 self.assertEqual({r[0].date().isoformat() for r in list(book["业务敞口明细"].values)[1:]}, {day})
                 self.assertEqual({r[0].date().isoformat() for r in list(book["指数敞口日汇总"].values)[1:]}, {earlier, day})
+                otc_futures = next(r for r in list(book["指数敞口日汇总"].values)[1:]
+                                   if r[0].date().isoformat() == day and r[3:5] == ("场外股指期货", "多头")
+                                   and r[1] == "000852.SH")
+                self.assertEqual(otc_futures[11], 1800)
             finally:
                 book.close()
         expected = {name for views in CHARTS.values() for name in views.values()} | {f"{desk}收益.png" for desk in DESKS}

@@ -14,7 +14,7 @@ from shared_data.io import atomic_json, sha256
 
 from .index_positions import (
     INDEX_QUOTE_FIELDS, LONG, SHORT, SWAP_SIDES, POSITION_FIELDS, daily_index_exposure, index_code, index_position,
-    is_direct_index, snapshot_positions, split_index_exposure,
+    is_direct_index, is_index_future, snapshot_positions, split_index_exposure,
 )
 from .ledger import ZERO, rounded, total
 from .reporting import REPORTING_START, chart_days, latest_row, profit_views, stored_rows
@@ -33,7 +33,7 @@ HISTORY_START = "2026-03-04"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
-SNAPSHOT_CACHE_VERSION = 5
+SNAPSHOT_CACHE_VERSION = 6
 PNL_METRICS = {"customer": "指增空头", "otc_hedge": "场外对冲", "on_exchange_hedge": "5524 场内对冲",
                "all_hedges": "所有对冲", "business_total": "指数增强合计"}
 KEY_FIELDS = ("业务日", "合约编号", "标的物代码")
@@ -70,6 +70,8 @@ def label(value):
 
 
 def row_group(row, code, quant_desk):
+    if is_index_future(code):
+        return None
     side = SWAP_SIDES.get(swap_direction(row))
     if side == SHORT and code in CUSTOMER_INDEXES and "ETF" not in label(row["标的物名称"]).upper():
         return "customer"
@@ -86,6 +88,7 @@ def read_snapshot(report):
     records = {}
     index_positions = {}
     index_quotes = {}
+    futures_hedge_keys = set()
     issues = []
     duplicates = 0
     internal_shorts = 0
@@ -119,6 +122,8 @@ def read_snapshot(report):
             currency = settlement_currency(row)
             contract = label(row["合约编号"])
             swap_side = SWAP_SIDES.get(swap_direction(row))
+            if contract and quant_desk and swap_side == LONG and is_index_future(code):
+                futures_hedge_keys.add((contract, code))
             if swap_side and index_code(code):
                 key = (contract or f"缺合约编号@{number}", code)
                 index_amounts = amounts if group else tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
@@ -176,6 +181,7 @@ def read_snapshot(report):
                 "amounts": {group: [amount_text(value) for value in values] for group, values in subtotals.items()},
                 "totals": {group: amount_text(total(list(values))) for group, values in subtotals.items()}, "issues": issues,
                 "index_positions": [[*key, *fields] for key, fields in index_positions.items()],
+                "futures_hedge_keys": [list(key) for key in sorted(futures_hedge_keys)],
                 "index_closes": {code: str(next(iter(values))) for code, values in index_quotes.items() if len(values) == 1}}
     return snapshot, positions
 
@@ -295,6 +301,10 @@ def direction_corrections(current, following, cache_root):
         return {}
     candidates = {key for key, (group, _, _) in positions.items()
                   if key in next_positions and group != next_positions[key][0]}
+    # Continue to validate direction corrections for the independent futures exposure.
+    old_futures = set(map(tuple, snapshot.get("futures_hedge_keys", ())))
+    new_futures = set(map(tuple, next_snapshot.get("futures_hedge_keys", ())))
+    candidates |= (old_futures ^ new_futures) & positions.keys() & next_positions.keys()
     if not candidates:
         return {}
     earlier = revision_rows(snapshot, candidates, cache_root)
@@ -442,7 +452,9 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None, include_
         try:
             saved = json.loads(cached_file.read_text(encoding="utf-8"))
             snapshot = saved["snapshot"]
-            if (saved["version"] == SNAPSHOT_CACHE_VERSION and saved["identity"] == identity and snapshot["date"] == day
+            version_matches = saved["version"] == SNAPSHOT_CACHE_VERSION or (
+                saved["version"] == 5 and not any(is_index_future(code) for _, code, *_ in saved["positions"]))
+            if (version_matches and saved["identity"] == identity and snapshot["date"] == day
                     and (not include_index_closes or "index_closes" in snapshot)
                     and (expected_sha is None or expected_sha == snapshot["sha256"])):
                 positions = {tuple(key): (None, False, ()) for key in saved["other_keys"]}

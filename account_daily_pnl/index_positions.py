@@ -34,6 +34,10 @@ def is_direct_index(code, name):
     return index_code(code) == code and "ETF" not in str(name or "").upper()
 
 
+def is_index_future(code):
+    return code.endswith(".CFE") and index_code(code) is not None
+
+
 def decimal_value(value):
     try:
         number = Decimal(str(value))
