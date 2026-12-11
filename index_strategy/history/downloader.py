@@ -71,6 +71,16 @@ class Client:
         day_col, code_col = ("TRADE_DT", "S_INFO_WINDCODE") if daily else ("TradingDate", "Symbol")
         self.session.upload({"downloadDate": np.datetime64(day, "D")})
         condition = f"{day_col} = downloadDate, {code_col} = downloadCode"
+        if "minute_labels" in request:
+            if source["frequency"] != "1m" or request.get("mode") != "native" or l2:
+                raise ValueError("指定分钟收盘标签只适用于原生分钟行情")
+            labels = np.asarray(request["minute_labels"], dtype="datetime64[ms]")
+            if labels.ndim != 1 or not 0 < len(labels) <= 240 or np.isnat(labels).any():
+                raise ValueError("指定分钟标签无效")
+            if not (labels.astype("datetime64[D]") == np.datetime64(day, "D")).all():
+                raise ValueError("指定分钟标签不在请求交易日")
+            self.session.upload({"downloadMinutes": labels})
+            condition += ", TradingTime in downloadMinutes"
         fields = [f"{day_col} as trading_date", ("TRADE_DT" if daily else "TradingTime") + " as timestamp"]
         fields += [f"{column} as {name}" for name, column in mapping.items()]
         start = clock.perf_counter()

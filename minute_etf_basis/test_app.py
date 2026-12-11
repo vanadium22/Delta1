@@ -60,6 +60,7 @@ class DesktopTests(unittest.TestCase):
         trade_day = date(2026, 12, 10)
         prices = pd.DataFrame({"minute_end": [pd.Timestamp("2026-12-10 15:00")]})
         sample = trade_day, date(2026, 12, 9), None, {}, prices, {}
+        requested = (trade_day, trade_day)
         for reachable, calls in (([True], 0), ([False, False, True], 1)):
             with (
                 self.subTest(reachable=reachable),
@@ -69,18 +70,24 @@ class DesktopTests(unittest.TestCase):
                 patch.object(ddb_vpn, "login_lock", return_value=nullcontext()),
                 patch.object(ddb_vpn, "invoke", return_value={"mode": "native_login"}) as invoke,
                 patch("minute_etf_basis.app_download.open_direct") as connect,
-                patch("minute_etf_basis.app_download.download", return_value=sample) as download,
+                patch("minute_etf_basis.app_download.date_pairs", return_value=[sample[:2]]),
+                patch("minute_etf_basis.app_download.download_day", return_value=sample) as download,
                 patch("minute_etf_basis.app_download.export_sample", return_value={"complete": True}) as export,
+                patch("minute_etf_basis.app_download.Daily") as daily,
+                patch("minute_etf_basis.app_download.export_range", return_value=(chosen / "ranges", {"complete": True})),
             ):
+                daily.return_value.basis.return_value = prices
+                daily.return_value.quality.return_value = {}
                 report = Mock()
-                result = run(profiles, chosen, trade_day, report, lambda: False)
+                result = run(profiles, chosen, requested, report, lambda: False)
                 self.assertEqual(invoke.call_count, calls)
-                self.assertEqual(result.directory.parent, chosen)
-                self.assertTrue(result.directory.name.startswith("2026-12-10_"))
+                self.assertEqual(result.directory, chosen / "ranges")
                 download.assert_called_once()
                 connect.return_value.close.assert_called_once()
-                export.assert_called_once_with(result.directory, sample)
-                self.assertIn("已自动连接" if calls else "DDB 网络已连通", report.call_args_list[1].args[0])
+                export.assert_called_once()
+                self.assertTrue(export.call_args.args[0].name.startswith("2026-12-10_"))
+                self.assertEqual(export.call_args.args[1], sample)
+                self.assertIn("已自动连接" if calls else "DDB 网络已连通", report.call_args_list[2].args[0])
 
     def test_write_error_never_publishes_partial_batch(self):
         destination = self.home / "exports" / "batch"

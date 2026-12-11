@@ -34,7 +34,9 @@ def align(frame: pd.DataFrame, labels: pd.DatetimeIndex, info: dict):
     valid = np.isfinite(close) & close.gt(0)
     missing = labels.difference(regular.index)
     invalid = regular.index[~valid]
-    aligned = regular.assign(close=close.where(valid)).reindex(labels)
+    volume = pd.to_numeric(regular["volume"], errors="coerce")
+    volume = volume.where(np.isfinite(volume) & volume.ge(0))
+    aligned = regular.assign(close=close.where(valid), volume=volume).reindex(labels)
     audit = {
         "source": info.get("source"),
         "source_rows": info["source_rows"],
@@ -47,7 +49,7 @@ def align(frame: pd.DataFrame, labels: pd.DatetimeIndex, info: dict):
         "excluded_labels": [t.isoformat() for t in observed.index[~in_session]],
         "missing_labels": [t.isoformat() for t in missing],
         "invalid_close_labels": [t.isoformat() for t in invalid],
-        "missing_volume_labels": [t.isoformat() for t in regular.index[regular["volume"].isna()]],
+        "missing_volume_labels": [t.isoformat() for t in regular.index[volume.isna()]],
     }
     return aligned, audit
 
@@ -67,6 +69,7 @@ def calculate(day, aligned, contracts, anchors):
             factor = 365 / days * 100 if days > 0 else np.nan
             parts.append(pd.DataFrame({
                 "trade_date": day.isoformat(), "product": product, "slot": f"{slot:02d}",
+                "series": f"{product}{slot:02d}",
                 "contract": contract, "expiry": expiry.isoformat(), "remaining_days": days,
                 "index": index_code, "etf": etf_code, "index_close": index["close"],
                 "etf_close": etf["close"], "etf_volume_shares": etf["volume"],

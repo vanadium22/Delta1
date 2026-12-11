@@ -6,7 +6,7 @@
   "command_line_entry": "python -B -X utf8 -m minute_etf_basis",
   "handoff": "PROJECT_HANDOFF.md",
   "source": "DolphinDB",
-  "scope": "Completed session download, coverage audit and two annualized basis series",
+  "scope": "Incremental minute date ranges, continuous contract mapping and local basis chart",
   "sample_trade_date": "2026-12-10",
   "sample_instruments": 24,
   "sample_basis_rows": 3840

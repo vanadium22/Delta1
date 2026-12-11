@@ -17,22 +17,44 @@ NAV_SOURCE = "dfs://ods_pkey_hash100_wind/chinamutualfundnav"
 NAV = 'loadTable("dfs://ods_pkey_hash100_wind","chinamutualfundnav")'
 
 
-def dates(session, now, requested=None):
+def last_closed_date(now):
     local_now = pd.Timestamp(now).tz_convert(TIMEZONE)
     latest = local_now.date()
     if local_now.time() < time(15):
         latest -= timedelta(days=1)
+    return latest
+
+
+def calendar_days(session, first, last):
+    session.upload({"basisFrom": np.datetime64(first - timedelta(days=30), "D"),
+                    "basisThrough": np.datetime64(last, "D")})
+    rows = session.run(f"select distinct TRADE_DAYS from {CALENDAR} where "
+                       'S_INFO_EXCHMARKET="CFFEX", TRADE_DAYS between basisFrom:basisThrough')
+    return sorted({pd.Timestamp(d).date() for d in rows.TRADE_DAYS.dropna()})
+
+
+def dates(session, now, requested=None):
+    latest = last_closed_date(now)
     end = requested or latest
     if end > latest:
         raise ValueError("请求日期尚未收盘")
-    session.upload({"basisFrom": np.datetime64(end - timedelta(days=30), "D"),
-                    "basisThrough": np.datetime64(end, "D")})
-    rows = session.run(f"select distinct TRADE_DAYS from {CALENDAR} where "
-                       'S_INFO_EXCHMARKET="CFFEX", TRADE_DAYS between basisFrom:basisThrough')
-    available = sorted({pd.Timestamp(d).date() for d in rows.TRADE_DAYS.dropna()})
+    available = calendar_days(session, end, end)
     if len(available) < 2 or (requested and available[-1] != requested):
         raise ValueError("中金所交易日历缺少样本日或上一交易日")
     return available[-1], available[-2]
+
+
+def date_pairs(session, now, start, end):
+    latest = last_closed_date(now)
+    if end > latest:
+        raise ValueError("请求日期尚未收盘")
+    available = calendar_days(session, start, end)
+    selected = [(day, available[i-1]) for i, day in enumerate(available) if i and start <= day <= end]
+    if not selected:
+        raise ValueError("所选范围没有已收盘交易日")
+    if available[0] >= start:
+        raise ValueError("中金所交易日历缺少上一交易日")
+    return selected
 
 
 def listed(session, day):
@@ -66,17 +88,19 @@ def listed(session, day):
                    for code in coverage[root]["contracts"]] for root in PRODUCTS}
 
 
-def fetch(client, code, day, frequency):
+def fetch(client, code, day, frequency, labels=None):
     asset, table = route(code, frequency)
-    data, info = client.fetch(table, code, day, {
+    request = {
         "asset": asset["asset"], "depth": 0, "oi": asset["asset"] == "future",
         "mode": "native", "frequency": frequency,
-    })
+    }
+    if labels is not None:
+        request["minute_labels"] = labels.tz_localize(None).to_numpy(dtype="datetime64[ms]")
+    data, info = client.fetch(table, code, day, request)
     return data, {"source": f"{table['db']}/{table['table']}", **info}
 
 
-def unit_nav(session, previous, day):
-    etfs = [etf for _, etf in PRODUCTS.values()]
+def unit_nav(session, previous, day, etfs):
     aliases = [f"{code[:6]}{suffix}" for code in etfs for suffix in (".SH", ".OF", "")]
     session.upload({"basisEtfs": aliases, "basisAnchor": np.datetime64(previous, "D"),
                     "basisDate": np.datetime64(day, "D")})
@@ -96,20 +120,33 @@ def unit_nav(session, previous, day):
     return values
 
 
-def anchors(client, previous, day):
-    nav = unit_nav(client.session, previous, day)
+def anchors(client, previous, day, existing=None, previous_closes=None):
+    existing = existing or {}
+    previous_closes = previous_closes or {}
+    for_economic_date = {root: row for root, row in existing.items()
+                         if row.get("anchor_date") == previous.isoformat()}
+    needed = [etf for root, (_, etf) in PRODUCTS.items()
+              if pd.isna(for_economic_date.get(root, {}).get("etf_unit_nav"))]
+    nav = unit_nav(client.session, previous, day, needed) if needed else {}
     result = {}
     close_label = minute_labels(previous)[-1:]
     for product, (index, etf) in PRODUCTS.items():
-        frame, info = fetch(client, index, previous, "1m")
-        aligned, _ = align(frame, close_label, info)
-        price = aligned["close"].iloc[0]
+        row = for_economic_date.get(product, {})
+        price, source = row.get("index_anchor_close"), row.get("index_anchor_source")
+        if pd.isna(price):
+            price, source = previous_closes.get(index, (None, None))
+        if pd.isna(price):
+            frame, info = fetch(client, index, previous, "1m", labels=close_label)
+            aligned, _ = align(frame, close_label, info)
+            price, source = aligned["close"].iloc[0], info["source"]
         close = float(price) if pd.notna(price) else None
-        nav_value, announced = nav.get(etf, (None, None))
+        nav_value, announced = row.get("etf_unit_nav"), row.get("etf_nav_ann_date")
+        if pd.isna(nav_value):
+            nav_value, announced = nav.get(etf, (None, None))
         result[product] = {
             "anchor_date": previous.isoformat(), "index_anchor_close": close,
             "index_anchor_minute": close_label[0].isoformat(),
-            "index_anchor_source": info["source"], "etf_unit_nav": nav_value,
+            "index_anchor_source": source, "etf_unit_nav": nav_value,
             "etf_nav_ann_date": announced, "etf_nav_source": NAV_SOURCE if nav_value else None,
             "etf_scale": close / nav_value if close and nav_value else np.nan,
         }

@@ -15,6 +15,7 @@ from index_strategy.history.protected_config import CredentialError
 
 from .app_download import error_message, run
 from .app_settings import DEFAULT_HOME, DEFAULT_OUTPUT, Settings, credential_fields, local_path, output_directory
+from .chart import BasisChart
 from .sample import REPO
 
 
@@ -49,10 +50,12 @@ class App:
         work = ttk.Frame(tabs, padding=15, style="Panel.TFrame")
         accounts = ttk.Frame(tabs, padding=18, style="Panel.TFrame")
         tabs.add(work, text="下载与处理")
+        self.chart = BasisChart(tabs, lambda: self.directory.get())
+        tabs.add(self.chart, text="基差走势")
         tabs.add(accounts, text="账号设置")
         self.build_work(work)
         self.build_accounts(accounts)
-        self.status = tk.StringVar(value="选择保存目录后下载。日期留空时使用最近已收盘交易日。")
+        self.status = tk.StringVar(value="选择目录和起止日期后补数，两栏留空时取最近已收盘日。")
         ttk.Label(root, textvariable=self.status, style="Footer.TLabel", wraplength=775,
                   padding=(19, 0, 12, 12)).pack(fill="x")
         self.load_accounts()
@@ -87,7 +90,8 @@ class App:
         frame.rowconfigure(3, weight=1)
         default = self.settings.data.get("output_directory") or str(DEFAULT_OUTPUT)
         self.directory = tk.StringVar(value=default)
-        self.date = tk.StringVar()
+        self.first_date = tk.StringVar()
+        self.last_date = tk.StringVar()
         ttk.Label(frame, text="保存目录", style="Panel.TLabel").grid(row=0, column=0, sticky="w")
         self.directory_entry = ttk.Entry(frame, textvariable=self.directory)
         self.directory_entry.grid(row=0, column=1, sticky="ew", padx=(12, 8))
@@ -95,12 +99,15 @@ class App:
         self.browse_button.grid(row=0, column=2, sticky="ew")
         self.open_button = ttk.Button(frame, text="打开结果目录", command=self.open_output, state="disabled")
         self.open_button.grid(row=0, column=3, padx=(8, 0))
-        ttk.Label(frame, text="交易日", style="Panel.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Label(frame, text="日期范围", style="Panel.TLabel").grid(row=1, column=0, sticky="w")
         date_area = ttk.Frame(frame, style="Panel.TFrame")
         date_area.grid(row=1, column=1, sticky="ew", padx=(12, 8), pady=8)
-        self.date_entry = ttk.Entry(date_area, textvariable=self.date, width=15)
-        self.date_entry.pack(side="left")
-        ttk.Label(date_area, text="YYYY-MM-DD，留空取最近已收盘日", style="Hint.TLabel").pack(side="left", padx=8)
+        self.start_entry = ttk.Entry(date_area, textvariable=self.first_date, width=13)
+        self.start_entry.pack(side="left")
+        ttk.Label(date_area, text="至", style="Panel.TLabel").pack(side="left", padx=6)
+        self.end_entry = ttk.Entry(date_area, textvariable=self.last_date, width=13)
+        self.end_entry.pack(side="left")
+        ttk.Label(date_area, text="YYYY-MM-DD", style="Hint.TLabel").pack(side="left", padx=8)
         self.run_button = ttk.Button(frame, text="下载并处理", style="Primary.TButton", command=self.start)
         self.run_button.grid(row=1, column=2, sticky="ew", pady=8)
         self.cancel_button = ttk.Button(frame, text="停止", command=self.cancel, state="disabled")
@@ -108,7 +115,7 @@ class App:
         cards = ttk.Frame(frame, style="Panel.TFrame", padding=(0, 8, 0, 10))
         cards.grid(row=2, column=0, columnspan=4, sticky="ew")
         self.metrics = {}
-        for i, name in enumerate(("样本交易日", "标的数", "基差行数", "缺失分钟")):
+        for i, name in enumerate(("交易日数", "跳过完整日", "基差行数", "缺失分钟")):
             cards.columnconfigure(i, weight=1)
             cell = ttk.Frame(cards, style="Panel.TFrame")
             cell.grid(row=0, column=i, sticky="w", padx=(0, 14))
@@ -243,19 +250,18 @@ class App:
     def start(self):
         if self.running:
             return
-        requested = self.date.get().strip()
+        first_raw, last_raw = self.first_date.get().strip(), self.last_date.get().strip()
         try:
-            day = date.fromisoformat(requested) if requested else None
-            if day and day.isoformat() != requested:
+            first = date.fromisoformat(first_raw or last_raw) if first_raw or last_raw else None
+            last = date.fromisoformat(last_raw or first_raw) if first else None
+            if first and (first.isoformat() != (first_raw or last_raw)
+                          or last.isoformat() != (last_raw or first_raw) or first > last):
                 raise ValueError()
         except ValueError:
-            self.status.set("请按 YYYY-MM-DD 输入交易日，或留空取最近已收盘日。")
+            self.status.set("请按 YYYY-MM-DD 输入日期，开始日期应早于或等于结束日期。")
             return
         try:
             output = output_directory(self.directory.get().strip())
-            if not self.settings.ddb.is_file():
-                self.status.set("请先在「账号设置」保存 DDB 账号。")
-                return
             self.settings.update(output_directory=str(output))
         except (ValueError, OSError) as exc:
             self.status.set(str(exc) if isinstance(exc, ValueError) else "保存目录设置失败。")
@@ -263,11 +269,11 @@ class App:
         self.stop.clear()
         self.set_running(True)
         self.status.set("正在准备下载")
-        Thread(target=self.worker, args=(output, day), daemon=True).start()
+        Thread(target=self.worker, args=(output, (first, last)), daemon=True).start()
 
-    def worker(self, output, day):
+    def worker(self, output, requested):
         try:
-            result = run(self.settings, output, day, lambda msg: self.events.put(("status", msg)), self.stop.is_set)
+            result = run(self.settings, output, requested, lambda msg: self.events.put(("status", msg)), self.stop.is_set)
         except VPNCancelled:
             self.events.put(("done", "已停止下载。"))
         except Exception as exc:
@@ -277,7 +283,7 @@ class App:
 
     def set_running(self, running):
         self.running = running
-        for item in (self.run_button, self.directory_entry, self.date_entry, self.browse_button,
+        for item in (self.run_button, self.directory_entry, self.start_entry, self.end_entry, self.browse_button,
                      self.save_ddb, self.save_vpn):
             item.configure(state="disabled" if running else "normal")
         self.cancel_button.configure(state="normal" if running else "disabled")
@@ -316,7 +322,7 @@ class App:
 
     def show_result(self, result):
         summary = result.summary
-        for name, key in (("样本交易日", "trade_date"), ("标的数", "symbols"),
+        for name, key in (("交易日数", "trading_days"), ("跳过完整日", "reused_days"),
                           ("基差行数", "basis_rows"), ("缺失分钟", "missing_minute_rows")):
             self.metrics[name].set(str(summary[key]))
         for table in (self.coverage, self.basis):
@@ -334,7 +340,8 @@ class App:
             ))
         self.last_output = result.directory
         self.open_button.configure(state="normal")
-        label = "已保存，分钟及基差完整" if summary["complete"] else "已保存，有缺项，详见目录内的验收文件"
+        self.chart.set_range(summary["first_session"], summary["last_session"])
+        label = "已保存，分钟及基差完整" if not summary["incomplete_sessions"] else "已保存，有缺项，详见范围汇总"
         self.status.set(f"{label}  {result.directory}")
 
 
