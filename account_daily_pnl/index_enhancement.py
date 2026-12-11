@@ -476,9 +476,10 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None, include_
 
 
 def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_root=None, local_only=False,
-                              chart_start=REPORTING_START, account_positions=None, contract_audit=None):
+                              chart_start=REPORTING_START, account_positions=None, contract_audit=None,
+                              exposure_tables=None, data_root=None, config=None, no_wind=False):
     from .business_charts import write_index_enhancement_chart
-    from .position_reconciliation import exposure_ratio_5524
+    from .index_exposure import exposure_summary, latest_exposure
 
     path = outputs / SERIES_FILENAME
     fingerprint = sha256(path)
@@ -714,10 +715,10 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                           "latest": account_values(through), "last_available_date": max(usable, default=None),
                           "same_day": account_values(common) if common else None}, "notes": notes}
     views = profit_views(calendar_days, chart_start, chart_daily)
-    account_positions = account_positions or {}
-    exposure_rows = [{"day": day, **exposure_ratio_5524(exposure_by_day.get(day),
-                                                        account_positions.get(day, {}).get(ACCOUNT_ID))}
-                     for day in chart_days(calendar_days, chart_start)]
+    exposure_sheet, exposure_rows = exposure_summary(calendar_days, chart_start, exposure_components,
+                                                     account_positions or {}, data_root, config, no_wind)
+    if exposure_tables is not None:
+        exposure_tables.append(exposure_sheet)
     sources_through = {"account": through,
                        "swap": max((day for day, values in exposure_by_day.items() if values is not None), default=None)}
     annual_exposure = [row for row in exposure_rows if row["day"] >= views["annual"][0]]
@@ -729,8 +730,8 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         latest_profit = latest_row(chart_rows, "daily")
         chart_info["profit"][scope] = {"start": start, "latest": latest_profit["day"] if latest_profit else None,
                                       "rows": stored_rows(chart_rows), "sha256": sha256(outputs / name)}
-    latest_exposure = latest_row(annual_exposure, "net", "single_side")
-    chart_info["exposure"] = {"latest": latest_exposure["day"] if latest_exposure else None,
+    exposure_close = latest_exposure(annual_exposure)
+    chart_info["exposure"] = {"latest": exposure_close["day"] if exposure_close else None,
                               "rows": stored_rows(exposure_rows)}
     report["reporting"] = chart_info
     report["chart_sha256"] = chart_info["profit"]["annual"]["sha256"]

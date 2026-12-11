@@ -1,5 +1,6 @@
-"""Separate index, OTC futures and exchange positions for the daily exposure workbook."""
+"""Calculate daily index and 5524 exposure for the workbook and chart."""
 
+from collections import defaultdict
 from datetime import date
 from decimal import Decimal
 from typing import NamedTuple
@@ -47,25 +48,24 @@ def total_leg(legs):
     return Leg(*(total([leg[field] for leg in legs]) for field in range(3)))
 
 
-def exposure_table(calendar, start, components, account_positions, root, config, no_wind):
+def exposure_summary(calendar, start, components, account_positions, root=None, config=None, no_wind=False):
     days = chart_days(calendar, start)
     names, prices, positions, missing = {}, {}, {}, set()
+    covered = set()
     for day in days:
         snapshot = components.get(day, {})
         direct = snapshot.get("index")
-        futures = snapshot.get("otc_futures")
         equity = exchange_by_index(account_positions.get(day, {}).get("5524"))
-        indexes = (direct or {}).keys() | (futures or {}).keys() | {code for code, _ in (equity or {})}
-        for code, info in (futures or {}).items():
-            names.setdefault(code, info["name"])
+        if direct is not None and equity is not None:
+            covered.add(day)
+        indexes = (direct or {}).keys() | {code for code, _ in (equity or {})}
         names.update({code: info["name"] for code, info in (direct or {}).items()})
         for code in indexes:
             records = []
             for side in (LONG, SHORT):
                 direct_leg = otc_leg(direct, code, side, snapshot.get("has_prior"))
-                futures_leg = otc_leg(futures, code, side, snapshot.get("has_prior"))
                 account_leg = exchange_leg(equity, code, side)
-                records.append((direct_leg, futures_leg, account_leg, total_leg([direct_leg, futures_leg, account_leg])))
+                records.append((direct_leg, account_leg, total_leg([direct_leg, account_leg])))
             positions[day, code] = records
             close = decimal_value(snapshot.get("index_closes", {}).get(code))
             if close is not None:
@@ -74,9 +74,9 @@ def exposure_table(calendar, start, components, account_positions, root, config,
                 missing.add((day, code))
             names.setdefault(code, INDEX_NAMES.get(code, code))
 
-    if missing:
+    if missing and root is not None:
         try:
-            marks, notes = resolve(missing, root, config, no_wind=no_wind, session_days=calendar)
+            marks, notes = resolve(missing, root, config or {}, no_wind=no_wind, session_days=calendar)
         except (OSError, ValueError) as exc:
             print(f"指数点位补查待核：{exc}", flush=True)
         else:
@@ -85,9 +85,11 @@ def exposure_table(calendar, start, components, account_positions, root, config,
                 print(f"指数点位补查：{note}", flush=True)
 
     rows = []
-    labels = ("指数本身", "场外股指期货", "场内5524", "合计")
+    net_by_day, direct_shorts = defaultdict(list), defaultdict(list)
+    labels = ("指数本身", "场内5524", "合计")
     for (day, code), records in sorted(positions.items()):
         price, source = prices.get((day, code), (None, None))
+        direct_shorts[day].append(records[1][0].market)
         for label, (long, short) in zip(labels, zip(*records)):
             net = Leg(difference(long.quantity, short.quantity), difference(long.market, short.market),
                       total([long.pnl, short.pnl]), difference(long.lots, short.lots))
@@ -95,6 +97,8 @@ def exposure_table(calendar, start, components, account_positions, root, config,
             for side, leg in ((LONG, long), (SHORT, signed_short), ("净额", net)):
                 index_mark = ZERO if leg.quantity == ZERO else (
                     leg.quantity * price if leg.quantity is not None and price is not None else None)
+                if label == "合计" and side == "净额":
+                    net_by_day[day].append((leg.market, index_mark))
                 status = "；".join(message for missing_value, message in (
                     (leg.quantity is None, "数量或来源待补"),
                     (leg.market is None, "实际市值待补"),
@@ -103,7 +107,20 @@ def exposure_table(calendar, start, components, account_positions, root, config,
                 ) if missing_value)
                 rows.append((date.fromisoformat(day), code, INDEX_NAMES.get(code, names[code]), label, side, leg.lots,
                              leg.quantity, price, source, index_mark, leg.market, leg.pnl, status))
-    return INDEX_EXPOSURE_SHEET, EXPOSURE_COLUMNS, rows
+    chart_rows = []
+    for day in days:
+        net = index_mark = single_side = None
+        if day in covered:
+            net = total([market for market, _ in net_by_day[day]])
+            index_mark = total([mark for _, mark in net_by_day[day]])
+            single_side = total(direct_shorts[day])
+        ratio = net / single_side if net is not None and single_side else None
+        chart_rows.append({"day": day, "net": net, "index_mark": index_mark, "single_side": single_side, "ratio": ratio})
+    return (INDEX_EXPOSURE_SHEET, EXPOSURE_COLUMNS, rows), chart_rows
+
+
+def latest_exposure(rows):
+    return next((row for row in reversed(rows) if row["net"] is not None or row["index_mark"] is not None), None)
 
 
 def index_profit_table(calendar, start, business_daily):

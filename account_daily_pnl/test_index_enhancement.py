@@ -13,8 +13,8 @@ from .index_enhancement import (
     CHART_NAME, HISTORY_CHART_NAME, REVISION_COLUMNS,
     period_comparison, publish_index_enhancement, read_archived_snapshot, read_snapshot,
 )
-from .index_positions import MARKET, POSITION_FIELDS, daily_index_exposure, snapshot_positions
-from .position_reconciliation import AccountPosition, exposure_ratio_5524
+from .index_positions import INDEX_QUOTE_FIELDS, MARKET, POSITION_FIELDS, daily_index_exposure, snapshot_positions
+from .position_reconciliation import AccountPosition
 from .reporting import profit_views
 from .series import SERIES_FILENAME
 from .swap_report import EARNINGS_COLUMNS, SETTLEMENT_CURRENCY, VALUATION_COLUMNS, ReportError
@@ -156,12 +156,13 @@ class IndexEnhancementTests(unittest.TestCase):
     def test_december_first_charts_run_from_prior_close_and_keep_lagging_dates(self):
         days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04",
                 "2026-12-07", "2026-12-08"]
-        columns = (*VALUATION_COLUMNS, *POSITION_FIELDS)
+        columns = (*VALUATION_COLUMNS, *POSITION_FIELDS, *INDEX_QUOTE_FIELDS)
         reports = []
         for i, day in enumerate(days[:5]):
-            short = {**row("S", "000905.SH", values=(0, 0, 50 + 10 * i, 0)), MARKET: 600000}
+            quote = {"行情获取日期": day, "标的估值价格": 6000, "标的乘数": 1}
+            short = {**row("S", "000905.SH", values=(0, 0, 50 + 10 * i, 0)), **quote, MARKET: 600000}
             long = {**row("L", "000905.SH", "多头", "收取", desk="量化交易台1", values=(0, 0, 10 + 4 * i, 0)),
-                    MARKET: 500000}
+                    **quote, MARKET: 500000}
             reports.append(self.report(day, [short, long], columns=columns))
         latest = reports[-1]
         paths = {report["date"]: Path(report["path"]) for report in reports}
@@ -195,10 +196,10 @@ class IndexEnhancementTests(unittest.TestCase):
                              ["20.00", "40.00", "60.00", "80.00", None, None])
         ratio_chart = reporting["exposure"]
         self.assertEqual(ratio_chart["latest"], "2026-12-04")
-        self.assertEqual(ratio_chart["rows"][3], {"day": "2026-12-04", "net": "-25000", "single_side": "600000",
+        self.assertEqual(ratio_chart["rows"][3], {"day": "2026-12-04", "net": "-25000", "index_mark": "1200000",
+                                                 "single_side": "600000",
                                                  "ratio": str(Decimal(-25000) / Decimal(600000))})
         self.assertTrue(all(row["ratio"] is None for row in ratio_chart["rows"][-2:]))
-        self.assertEqual(exposure_ratio_5524({}, exchange), {"net": Decimal(75000), "single_side": Decimal(0), "ratio": None})
         annual_image = (self.root / CHART_NAME).read_bytes()
         history_image = (self.root / HISTORY_CHART_NAME).read_bytes()
         for image in (annual_image, history_image):
@@ -395,11 +396,11 @@ class IndexEnhancementTests(unittest.TestCase):
         missing = daily_index_exposure(snapshot_positions(current, {}), None, after["date"])
         self.assertIsNone(missing["921446.CSI"]["多头"][3])
 
-    def test_index_sheet_separates_sources_and_both_exposure_measures(self):
-        from .index_exposure import exposure_table
-        from .index_positions import INDEX_QUOTE_FIELDS, split_index_exposure
+    def test_index_sheet_excludes_otc_futures_and_both_exposure_measures_match_chart(self):
+        from .index_exposure import exposure_summary
+        from .index_positions import split_index_exposure
 
-        prior, day, pending = "2026-12-08", "2026-12-09", "2026-12-10"
+        prior, day, no_price, no_market, pending = ("2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14")
         columns = (*VALUATION_COLUMNS, *POSITION_FIELDS, *INDEX_QUOTE_FIELDS)
         code = "000852.SH"
 
@@ -419,25 +420,34 @@ class IndexEnhancementTests(unittest.TestCase):
                     for stamp, offset in ((prior, 0), (day, 1))]
         self.assertEqual(new["index_closes"], {code: "6000"})
         split = split_index_exposure(snapshot_positions(new, {}), snapshot_positions(old, {}), day)
-        components = {day: {**split, "index_closes": new["index_closes"], "has_prior": True}}
+        components = {day: {**split, "index_closes": new["index_closes"], "has_prior": True},
+                      no_price: {**split, "has_prior": True},
+                      no_market: {**split, "index_closes": new["index_closes"], "has_prior": True}}
+        short_missing_market = split["index"][code]["空头"].copy()
+        short_missing_market[2] = None
+        components[no_market]["index"] = {code: {**split["index"][code], "空头": short_missing_market}}
         exchange = {"IM2612.CFE": AccountPosition(244, 0, Decimal(296704000), 0, 200, 12, 0)}
-        accounts = {day: {"5524": exchange}, pending: {"5524": exchange}}
+        accounts = {stamp: {"5524": exchange} for stamp in (day, no_price, no_market, pending)}
         with patch("account_daily_pnl.index_exposure.resolve", return_value=({}, [])) as lookup:
-            _, _, rows = exposure_table([prior, day, pending], day, components, accounts, self.root, {}, True)
+            (_, _, rows), chart = exposure_summary([prior, day, no_price, no_market, pending], day,
+                                                  components, accounts, self.root, {}, True)
         lookup.assert_called_once()
-        self.assertEqual(lookup.call_args.args[0], {(pending, code)})
+        self.assertEqual(lookup.call_args.args[0], {(no_price, code), (pending, code)})
         by_source = {(r[0].isoformat(), r[3], r[4]): r for r in rows}
         self.assertEqual(set(r[1] for r in rows), {code})
         self.assertEqual(by_source[day, "指数本身", "多头"][6:12],
                          (70000, 6000, "互换日报同日指数估值价", 420000000, 420000000, 1))
         self.assertEqual(by_source[day, "指数本身", "空头"][6:12],
                          (-120000, 6000, "互换日报同日指数估值价", -720000000, -720000000, 2))
-        self.assertEqual(by_source[day, "场外股指期货", "多头"][6:12],
-                         (600, 6000, "互换日报同日指数估值价", 3600000, 3612000, 3))
+        self.assertEqual({r[3] for r in rows}, {"指数本身", "场内5524", "合计"})
         self.assertEqual(by_source[day, "场内5524", "多头"][5:12],
                          (244, 48800, 6000, "互换日报同日指数估值价", 292800000, 296704000, 12))
         self.assertEqual(by_source[day, "合计", "净额"][6:12],
-                         (-600, 6000, "互换日报同日指数估值价", -3600000, 316000, 18))
+                         (-1200, 6000, "互换日报同日指数估值价", -7200000, -3296000, 15))
+        self.assertEqual([(r["index_mark"], r["net"]) for r in chart],
+                         [(-7200000, -3296000), (None, -3296000), (-7200000, None), (None, None)])
+        for chart_row in chart:
+            self.assertEqual((chart_row["index_mark"], chart_row["net"]), by_source[chart_row["day"], "合计", "净额"][9:11])
         self.assertIsNone(by_source[pending, "场内5524", "多头"][9])
         self.assertEqual(by_source[pending, "场内5524", "多头"][10], 296704000)
         self.assertIsNone(by_source[pending, "合计", "净额"][10])

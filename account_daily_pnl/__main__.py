@@ -427,11 +427,13 @@ def run(args, root, outputs, now):
         from .index_enhancement import REPORT_NAME, publish_index_enhancement
 
         contract_audit = ContractAudit(report_calendar, chart_start)
+        exposure_tables = []
         index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
                                                  cache_root=root / "index_enhancement_cache",
                                                  local_only=args.no_download or not swap.get("source_date"),
                                                  chart_start=chart_start, account_positions=positions,
-                                                 contract_audit=contract_audit)
+                                                 contract_audit=contract_audit, exposure_tables=exposure_tables,
+                                                 data_root=root, config=config, no_wind=args.no_wind)
         tables = []
         charts = {}
         publish_swap_tables = contract_audit.days and (contract_audit.day is not None or target >= REPORTING_START)
@@ -444,7 +446,7 @@ def run(args, root, outputs, now):
             index_report["swap_business"] = other
             charts.update(other["charts"])
         if tables or any(day >= REPORTING_START for day in report_calendar):
-            from .index_exposure import exposure_table, index_profit_table
+            from .index_exposure import index_profit_table
             from .supplemental import publish_supplemental
 
             state_path = root / "reports.json"
@@ -454,8 +456,7 @@ def run(args, root, outputs, now):
             if publish_swap_tables:
                 tables.extend([
                     index_profit_table(report_calendar, chart_start, index_report["business_daily"]),
-                    exposure_table(report_calendar, chart_start, index_report["exposure_components"],
-                                   positions, root, config, args.no_wind),
+                    *exposure_tables,
                 ])
             charts.update(publish_supplemental(REPO, root, outputs, report_calendar, business["facts"], config,
                                               args.no_wind, report_state, allocation_tables=tables,

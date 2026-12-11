@@ -255,6 +255,7 @@ class DailyReportTests(unittest.TestCase):
     def test_full_workbench_run_includes_six_business_charts_with_lag(self):
         from openpyxl import Workbook
         from account_daily_pnl.desk_pnl import DESKS
+        from account_daily_pnl.index_positions import INDEX_QUOTE_FIELDS, MARKET, POSITION_FIELDS
         from account_daily_pnl.strategy_pnl import DESK
         from account_daily_pnl.swap_business import CHARTS
         from account_daily_pnl.test_index_enhancement import row
@@ -267,6 +268,7 @@ class DailyReportTests(unittest.TestCase):
         pnl_archive = self.root / "desk-source"
         atomic_json(self.root / "inputs/config.local.json", {})
         swaps = {}
+        swap_columns = (*VALUATION_COLUMNS, *POSITION_FIELDS, *INDEX_QUOTE_FIELDS, "源合同备注", "源日期")
         for stamp, value in ((prior, 6), (earlier, 10), (day, 28)):
             hedge = [record(day, "hedge", "SELLER", 3, 100, code="600001.SH")] if stamp == day else []
             write_source(self.root / "flows" / f"{stamp}.xlsx", "flow", stamp, hedge)
@@ -276,13 +278,17 @@ class DailyReportTests(unittest.TestCase):
                 {"tradingDate": stamp, "instrumentId": "600001.SH", "currencyCode": "CNY",
                  "instrumentQuote": 98, "netPosition": -3 if stamp == day else 0},
             ])
-            swaps[stamp] = make_swap(self.root / "swap-source", stamp, columns=(*VALUATION_COLUMNS, "源合同备注", "源日期"), rows=[
+            quote = {"行情获取日期": stamp, "标的乘数": 1}
+            swaps[stamp] = make_swap(self.root / "swap-source", stamp, columns=swap_columns, rows=[
                 {**row("A", "510300.SH", "多头", "收取", name="指数ETF", values=(value, 2, -1, 5)),
-                 "源合同备注": "源明细001", "源日期": datetime(2026, 12, 10, 9, 30)},
-                row("B", "600001.SH", "多头", "支付", values=(0, 0, value, -2)),
-                row("C", "000852.SH", "空头", "支付", values=(value, 1, 2, 3)),
-                row("D", "000905.SH", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value / 2, 0)),
-                row("F", "IM2612.CFE", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value * 100, 0))])
+                 **quote, "源合同备注": "源明细001", "源日期": datetime(2026, 12, 10, 9, 30)},
+                {**row("B", "600001.SH", "多头", "支付", values=(0, 0, value, -2)), **quote},
+                {**row("C", "000852.SH", "空头", "支付", values=(value, 1, 2, 3)),
+                 **quote, "标的估值价格": 6000, MARKET: 61500},
+                {**row("D", "000905.SH", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value / 2, 0)),
+                 **quote, "标的估值价格": 1200, MARKET: 12500},
+                {**row("F", "IH2612.CFE", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value * 100, 0)),
+                 **quote, "标的乘数": 300, MARKET: 2000000}])
             folder = pnl_archive / stamp
             folder.mkdir(parents=True)
             book = Workbook()
@@ -335,7 +341,7 @@ class DailyReportTests(unittest.TestCase):
                     self.assertEqual(head[3:10], ("合约编号", "标的代码", "标的名称", "我方资产方向", "我方利率方向",
                                                  "标的名义数量", "当日收益（元）"))
                     raw_header, *original_rows = list(raw.values)
-                    self.assertEqual(raw_header[7:], (*VALUATION_COLUMNS, "源合同备注", "源日期"))
+                    self.assertEqual(raw_header[7:], swap_columns)
                     self.assertEqual({(r[0].date().isoformat(), r[6]) for r in original_rows}, {(day, "当日估值")})
                 row_a = list(book["融券合约原表"].values)[1]
                 self.assertEqual(row_a[5], 3)
@@ -349,11 +355,15 @@ class DailyReportTests(unittest.TestCase):
                 self.assertEqual([(r[0].date().isoformat(), r[4]) for r in profit],
                                  [(earlier, 6), (day, 27), (target, None)])
                 self.assertEqual({r[0].date().isoformat() for r in list(book["业务敞口明细"].values)[1:]}, {day})
-                self.assertEqual({r[0].date().isoformat() for r in list(book["指数敞口日汇总"].values)[1:]}, {earlier, day})
-                otc_futures = next(r for r in list(book["指数敞口日汇总"].values)[1:]
-                                   if r[0].date().isoformat() == day and r[3:5] == ("场外股指期货", "多头")
-                                   and r[1] == "000852.SH")
-                self.assertEqual(otc_futures[11], 1800)
+                exposure = list(book["指数敞口日汇总"].values)[1:]
+                self.assertEqual({r[0].date().isoformat() for r in exposure}, {earlier, day})
+                self.assertEqual({r[1] for r in exposure}, {"000852.SH", "000905.SH"})
+                self.assertEqual({r[3] for r in exposure}, {"指数本身", "场内5524", "合计"})
+                net_rows = [r for r in exposure if r[0].date().isoformat() == day and r[3:5] == ("合计", "净额")]
+                self.assertEqual([r[9:12] for r in net_rows], [(-60000, -61500, 18), (12000, 12500, 9)])
+                chart = next(r for r in info["reporting"]["exposure"]["rows"] if r["day"] == day)
+                self.assertEqual((Decimal(chart["index_mark"]), Decimal(chart["net"])),
+                                 tuple(sum(r[col] for r in net_rows) for col in (9, 10)))
             finally:
                 book.close()
         expected = {name for views in CHARTS.values() for name in views.values()} | {f"{desk}收益.png" for desk in DESKS}
