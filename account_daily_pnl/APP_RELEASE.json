@@ -21,7 +21,7 @@
   "strategy_reconciliation_bar_colors": {"profit": "red", "loss": "green"},
   "strategy_reconciliation_chart_metrics": ["当日总收益", "起算累计总收益", "累计盈亏差额", "当日持仓差异"],
   "business_chart_start": {"default": "2026-12-01", "local_config_key": "chart_start", "option": "--chart-start"},
-  "index_exposure_chart": {"file": "指数增强收益.png", "panel": "below index enhancement profit", "series": ["实际市值净敞口", "指数点位折算净敞口"], "denominator": "absolute day-end market value of qualifying direct OTC index short positions"},
+  "index_exposure_chart": {"file": "指数增强收益.png", "panel": "below index enhancement profit", "bars": "实际市值净敞口（万元）", "line": "净敞口占比（%）", "denominator": "absolute day-end market value of qualifying direct OTC index short positions"},
   "strategy_reconciliation_history": ["历史累计", "ETF跨年核对"],
   "strategy_position_reconciliation_sheet": "持仓与敞口对账",
   "strategy_position_detail_sheets": ["5526差异明细", "5526分指数敞口", "5524指数多空"],

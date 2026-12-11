@@ -8,13 +8,12 @@ import os
 from pathlib import Path
 
 from .charts import _amount_ticks, _draw_text, _save_png, chart_font
-from .index_exposure import latest_exposure
 from .reporting import latest_row
 
 
 INK, MUTED = "#172B44", "#52677E"
 BLUE, RED, GREEN = "#25598E", "#B94945", "#317B63"
-OCHRE = "#9F591F"
+EXPOSURE_BAR = "#85A7C9"
 BACKGROUND, WHITE, HIGHLIGHT = "#EEF3F8", "#FFFFFF", "#ECF4FC"
 GRID, ZERO_LINE, PENDING = "#DFE8F0", "#8397AC", "#F0F3F6"
 WAN = Decimal(10000)
@@ -62,11 +61,8 @@ class Canvas:
     def fill(self, x, y, width, height, color):
         self.painter.fillRect(self.rect(x, y, width, height), self.color(color))
 
-    def line(self, x1, y1, x2, y2, color=GRID, width=1, *, dashed=False):
-        pen = self.pen(self.color(color), width)
-        if dashed:
-            pen.setDashPattern([3, 2])
-        self.painter.setPen(pen)
+    def line(self, x1, y1, x2, y2, color=GRID, width=1):
+        self.painter.setPen(self.pen(self.color(color), width))
         self.painter.drawLine(self.point(x1, y1), self.point(x2, y2))
 
     def dot(self, x, y, color, radius):
@@ -123,7 +119,7 @@ def chart_axes(canvas, rows, top, bottom, latest, *, pending_label="数据待补
     return xs
 
 
-def y_axis(canvas, values, top, bottom, *, secondary=None):
+def y_axis(canvas, values, top, bottom, *, secondary=None, secondary_suffix=""):
     floor, ceiling, step, ticks, digits = _amount_ticks(values)
     pad = max(step * 0.18, (ceiling - floor) * 0.04)
     floor, ceiling = floor - pad, ceiling + pad
@@ -148,11 +144,11 @@ def y_axis(canvas, values, top, bottom, *, secondary=None):
         canvas.text(LEFT - 12, y + 5, f"{tick:,.{digits}f}", size=16, color=MUTED, align="right")
         if second is not None:
             label = f"{tick * second:,.6f}".rstrip("0").rstrip(".")
-            canvas.text(RIGHT + 12, y + 5, label, size=16, color=BLUE)
+            canvas.text(RIGHT + 12, y + 5, label + secondary_suffix, size=16, color=BLUE)
     return point, second
 
 
-def curve(canvas, xs, values, y_at, *, label=None, color=BLUE, dashed=False):
+def curve(canvas, xs, values, y_at, *, label=None):
     previous = None
     last = max((i for i, val in enumerate(values) if val is not None), default=-1)
     for i, (x, value) in enumerate(zip(xs, values)):
@@ -161,15 +157,15 @@ def curve(canvas, xs, values, y_at, *, label=None, color=BLUE, dashed=False):
             continue
         y = y_at(value)
         if previous is not None:
-            canvas.line(*previous, x, y, color, 3, dashed=dashed)
+            canvas.line(*previous, x, y, BLUE, 3)
         if len(xs) < 65 or i == last:
-            canvas.dot(x, y, color, 4 if i == last else 3)
+            canvas.dot(x, y, BLUE, 4 if i == last else 3)
         previous = x, y
     if label is not None and last >= 0:
         x, value = xs[last], values[last]
         room = RIGHT - x >= 95
         canvas.text(x + 12 if room else x - 7, y_at(value) + (5 if room else -9),
-                    label, size=16, color=color, bold=True,
+                    label, size=16, color=BLUE, bold=True,
                     align="left" if room else "right")
 
 
@@ -344,35 +340,43 @@ def percentage(value):
 
 
 def draw_index_exposure(canvas, rows):
-    latest = latest_exposure(rows)
+    latest = latest_row(rows, "net")
     canvas.panel(46, 512, 1000, 376)
-    canvas.text(76, 559, "指数增强净敞口", size=27, bold=True)
+    canvas.text(76, 559, "指数增强净敞口及占比", size=27, bold=True)
+    canvas.fill(665, 550, 22, 10, EXPOSURE_BAR)
+    canvas.text(697, 561, "实际市值净敞口", size=17, color=MUTED)
+    canvas.line(840, 555, 874, 555, BLUE, 3)
+    canvas.text(883, 561, "净敞口占比", size=17, color=MUTED)
     canvas.text(79, 599, "净敞口（万元）", size=17, color=MUTED)
-    for x, color, dashed, label in (
-        (674, BLUE, False, "按实际市值"), (833, OCHRE, True, "按指数点位折算"),
-    ):
-        canvas.line(x, 555, x + 30, 555, color, 3, dashed=dashed)
-        canvas.text(x + 40, 561, label, size=17, color=MUTED)
+    canvas.text(1010, 599, "占比（%）", size=17, color=BLUE, align="right")
     xs = chart_axes(canvas, rows, 621, 836, latest["day"] if latest else None)
     if latest:
         actual = wan_series(rows, "net")
-        marked = wan_series(rows, "index_mark")
-        y_at, _ = y_axis(canvas, actual + marked, 621, 836)
-        curve(canvas, xs, actual, y_at)
-        curve(canvas, xs, marked, y_at, color=OCHRE, dashed=True)
+        ratios = [float(Decimal(row["ratio"]) * 100) if row["ratio"] is not None else None for row in rows]
+        secondary = ratios if any(ratio is not None for ratio in ratios) else None
+        y_at, scale = y_axis(canvas, actual, 621, 836, secondary=secondary, secondary_suffix="%")
+        baseline = y_at(0)
+        width = min(76, max(1.5, (RIGHT - LEFT) / len(rows) * 0.47))
+        for x, value in zip(xs, actual):
+            if value is not None:
+                y = y_at(value)
+                canvas.fill(x - width / 2, min(y, baseline), width, max(1, abs(y - baseline)), EXPOSURE_BAR)
+        if secondary is not None:
+            curve(canvas, xs, ratios, lambda value: y_at(value / scale))
     else:
         canvas.text((LEFT + RIGHT) / 2, 739, "起算日后暂无可用净敞口", size=22, color=MUTED, align="center")
     canvas.panel(PANEL_X, 512, PANEL_W, 376)
     canvas.text(1097, 559, f"{latest['day']} 日终" if latest else "同日敞口待补", size=27, bold=True)
-    for key, label, color, y in (("net", "按实际市值", BLUE, 647), ("index_mark", "按指数点位折算", OCHRE, 743)):
-        canvas.text(1106, y - 38, label, size=19, color=MUTED)
-        canvas.text(1106, y, amount(latest[key] if latest else None), size=37, color=color, bold=True)
-        canvas.text(1483, y, "万元", size=17, color=MUTED, align="right")
-        canvas.line(1097, y + 19, 1486, y + 19)
+    canvas.text(1106, 609, "实际市值净敞口", size=19, color=MUTED)
+    canvas.text(1106, 647, amount(latest["net"] if latest else None), size=37, color=INK, bold=True)
+    canvas.text(1483, 647, "万元", size=17, color=MUTED, align="right")
+    canvas.line(1097, 666, 1486, 666)
+    canvas.text(1106, 705, "净敞口占比", size=19, color=MUTED)
+    canvas.text(1106, 743, percentage(latest["ratio"] if latest else None), size=37, color=BLUE, bold=True)
+    canvas.line(1097, 762, 1486, 762)
     denominator = latest["single_side"] if latest else None
     short_value = f"{denominator / WAN:,.2f} 万元" if denominator is not None else "—"
-    canvas.text(1106, 803, "实际市值净敞口占比", size=19, color=MUTED)
-    canvas.text(1106, 840, percentage(latest["ratio"] if latest else None), size=30, color=INK, bold=True)
-    canvas.text(1106, 873, f"场外指数空头市值 {short_value}", size=17, color=MUTED)
+    canvas.text(1106, 803, "场外指数空头市值", size=19, color=MUTED)
+    canvas.text(1106, 840, short_value, size=30, color=INK, bold=True)
     canvas.text(49, 927, "合计范围为指数本身与场内 5524。占比＝实际市值净敞口 ÷ 场外指数空头市值绝对值。",
                 size=17, color=MUTED)

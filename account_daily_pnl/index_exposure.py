@@ -119,10 +119,6 @@ def exposure_summary(calendar, start, components, account_positions, root=None, 
     return (INDEX_EXPOSURE_SHEET, EXPOSURE_COLUMNS, rows), chart_rows
 
 
-def latest_exposure(rows):
-    return next((row for row in reversed(rows) if row["net"] is not None or row["index_mark"] is not None), None)
-
-
 def index_profit_table(calendar, start, business_daily):
     fields = ("customer", "otc_hedge", "on_exchange_hedge", "business_total")
     rows = []

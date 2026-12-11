@@ -479,7 +479,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                               chart_start=REPORTING_START, account_positions=None, contract_audit=None,
                               exposure_tables=None, data_root=None, config=None, no_wind=False):
     from .business_charts import write_index_enhancement_chart
-    from .index_exposure import exposure_summary, latest_exposure
+    from .index_exposure import exposure_summary
 
     path = outputs / SERIES_FILENAME
     fingerprint = sha256(path)
@@ -730,7 +730,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         latest_profit = latest_row(chart_rows, "daily")
         chart_info["profit"][scope] = {"start": start, "latest": latest_profit["day"] if latest_profit else None,
                                       "rows": stored_rows(chart_rows), "sha256": sha256(outputs / name)}
-    exposure_close = latest_exposure(annual_exposure)
+    exposure_close = latest_row(annual_exposure, "net")
     chart_info["exposure"] = {"latest": exposure_close["day"] if exposure_close else None,
                               "rows": stored_rows(exposure_rows)}
     report["reporting"] = chart_info

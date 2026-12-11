@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from shared_data.io import atomic_json, sha256
 
@@ -206,6 +206,26 @@ class IndexEnhancementTests(unittest.TestCase):
             self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
         self.assertGreater(int.from_bytes(annual_image[20:24], "big"), int.from_bytes(history_image[20:24], "big"))
         self.assertFalse((self.root / "5524敞口占比.png").exists())
+
+    def test_exposure_chart_draws_market_bars_and_one_ratio_line(self):
+        from .business_charts import EXPOSURE_BAR, draw_index_exposure, y_axis
+
+        rows = [
+            {"day": "2026-12-01", "net": 25000, "index_mark": 200000, "single_side": 100000, "ratio": Decimal("0.25")},
+            {"day": "2026-12-02", "net": -50000, "index_mark": 80000, "single_side": 500000, "ratio": Decimal("-0.1")},
+            {"day": "2026-12-03", "net": 50000, "index_mark": 20000, "single_side": 0, "ratio": None},
+            {"day": "2026-12-04", "net": None, "index_mark": 20000, "single_side": None, "ratio": None},
+        ]
+        canvas = Mock()
+        with (patch("account_daily_pnl.business_charts.y_axis", wraps=y_axis) as axes,
+              patch("account_daily_pnl.business_charts.curve") as line):
+            draw_index_exposure(canvas, rows)
+        self.assertEqual(axes.call_args.args[1], [2.5, -5, 5, None])
+        self.assertEqual(axes.call_args.kwargs, {"secondary": [25, -10, None, None], "secondary_suffix": "%"})
+        line.assert_called_once()
+        self.assertEqual(line.call_args.args[2], [25, -10, None, None])
+        self.assertEqual(sum(call.args[-1] == EXPOSURE_BAR for call in canvas.fill.call_args_list), 4)
+        self.assertTrue(any(call.args[2] == "2026-12-03 日终" for call in canvas.text.call_args_list))
 
     def test_annual_profit_restarts_at_year_boundary_and_history_keeps_unfilled_gap(self):
         days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-31", "2027-01-04"]
