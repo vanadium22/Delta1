@@ -1,5 +1,7 @@
 # Delta1 公司应用与数据工作区
 
+本组各项目的最新结果和待验证事项见 [D1 工作进度](工作进度.md)。
+
 所有模块统一使用 `codex/company-apps`。公司仓库根目录是 `D:/WORKSPACE/MAIN/SwhySc/DeltaOne/project/dashboard`；各应用、配置与数据并列维护。
 
 ## 日常入口
