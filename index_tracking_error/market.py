@@ -5,9 +5,12 @@ from contextlib import nullcontext
 import json
 from math import isfinite
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import re
 import subprocess
 import sys
+from threading import Thread
+from time import monotonic
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,31 +50,70 @@ def connection_defaults():
     return (connection if connection.is_file() else company, str(sdk) if sdk.is_file() else console_python())
 
 
-def run_worker(python, mode, arguments, *, timeout=150, owner=None):
+def stream_worker(process, arguments, on_batch, timeout):
+    messages = SimpleQueue()
+
+    def read_output():
+        try:
+            for line in process.stdout:
+                if line.startswith(("TRACK_BATCH ", "TRACK_RESULT ")):
+                    messages.put(line)
+        finally:
+            messages.put(None)
+
+    deadline = monotonic() + timeout
+    reader = Thread(target=read_output, daemon=True)
+    reader.start()
+    try:
+        process.stdin.write(json.dumps({**arguments, "stream_batches": True}))
+        process.stdin.close()
+        while True:
+            line = messages.get(timeout=max(0, deadline - monotonic()))
+            if line is None:
+                raise StopIteration
+            marker, data = line.split(" ", 1)
+            payload = json.loads(data)
+            if marker == "TRACK_RESULT":
+                process.wait(timeout=max(0, deadline - monotonic()))
+                return payload
+            on_batch(payload)
+    except Empty:
+        raise subprocess.TimeoutExpired(process.args, timeout) from None
+    finally:
+        if process.poll() is None:
+            process.kill()
+        reader.join(timeout=2)
+
+
+def run_worker(python, mode, arguments, *, timeout=150, owner=None, on_batch=None):
     interpreter = local_path(python)
     if mode == "ddb":
-        date_batches = (len(arguments["days"]) + DDB_SESSION_BATCH - 1) // DDB_SESSION_BATCH + 1
-        symbol_batches = (len(arguments["stocks"]) + 99) // 100 + 1
-        timeout = max(timeout, min(900, 45 + 8 * date_batches * symbol_batches))
+        ranges = arguments.get("requests", [{"symbols": [arguments["benchmark"], *arguments["stocks"]],
+                                             "days": arguments["days"]}])
+        queries = sum(((len(request["days"]) + DDB_SESSION_BATCH - 1) // DDB_SESSION_BATCH + 1)
+                      * ((len(request["symbols"]) + 99) // 100 + 1) for request in ranges)
+        timeout = max(timeout, min(900, 45 + 8 * queries))
         if arguments.get("vpn_profile"):
             timeout += 170
     try:
         with subprocess.Popen(
             [str(interpreter), "-X", "utf8", "-m", "index_tracking_error.market", mode],
-            cwd=ROOT, text=True, encoding="utf8", stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=ROOT, text=True, encoding="utf8", errors="replace", stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as process:
             with owner.market_worker(process) if owner else nullcontext():
-                try:
-                    output, _ = process.communicate(json.dumps(arguments), timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.communicate()
-                    raise
-        # A vendor SDK can write startup banners to stdout.
-        line = next(line for line in reversed(output.splitlines()) if line.startswith("TRACK_RESULT "))
-        payload = json.loads(line.removeprefix("TRACK_RESULT "))
+                if on_batch is not None:
+                    payload = stream_worker(process, arguments, on_batch, timeout)
+                else:
+                    try:
+                        output, _ = process.communicate(json.dumps(arguments), timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                        raise
+                    line = next(line for line in reversed(output.splitlines()) if line.startswith("TRACK_RESULT "))
+                    payload = json.loads(line.removeprefix("TRACK_RESULT "))
     except subprocess.TimeoutExpired:
         raise ValueError("行情请求超时，已保留既有行情") from None
     except (OSError, ValueError, StopIteration):
@@ -170,7 +212,27 @@ def instrument_type(code):
     return "stock"
 
 
-def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None):
+def ddb_requests(benchmark, stocks, days, requests):
+    if requests is None:
+        requests = [{"asset": "index", "symbols": [benchmark], "days": days},
+                    {"asset": "stock", "symbols": stocks, "days": days}]
+    calendar, securities = set(days), set(stocks)
+    for request in requests:
+        asset, symbols, sessions = request["asset"], request["symbols"], request["days"]
+        if not sessions or not set(sessions) <= calendar:
+            raise ValueError("DDB 分批日期超出同步范围")
+        if asset == "index" and symbols == [benchmark]:
+            yield asset, symbols, sessions
+        elif asset == "stock" and set(symbols) <= securities:
+            for kind in ("stock", "etf"):
+                selected = [code for code in symbols if instrument_type(code) == kind]
+                if selected:
+                    yield kind, selected, sessions
+        else:
+            raise ValueError("DDB 分批证券超出同步范围")
+
+
+def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None, requests=None, on_batch=None):
     import numpy as np
     from dashboard.marketdata.ddb_connection import app_endpoint
     from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError
@@ -186,12 +248,8 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
     output = []
     try:
         client = connect_ddb(profile, None if profile_endpoint else app_endpoint({}), vpn_profile)
-        instruments = (("index", [benchmark]), *((kind, [code for code in stocks if instrument_type(code) == kind])
-                                                 for kind in ("stock", "etf")))
-        for asset, symbols in instruments:
-            if not symbols:
-                continue
-            for source, sessions in grouped_dates(asset, symbols[0], days):
+        for asset, symbols, requested_days in ddb_requests(benchmark, stocks, days, requests):
+            for source, sessions in grouped_dates(asset, symbols[0], requested_days):
                 client.bind(source, symbols[0])
                 columns = {column["name"] for column in source["columns"]}
                 fields = "S_INFO_WINDCODE as symbol,TRADE_DT as trade_date,S_DQ_OPEN as open,S_DQ_CLOSE as close"
@@ -220,12 +278,15 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
                                              "未返回日线表，请重试该区间")
                         if len(frame) > maximum:
                             raise ValueError("DDB 返回的行情修订超出批次上限，请缩短同步区间")
-                        for code, day, (opened, closed, reference) in verified_daily_rows(
-                            frame.to_dict("records"), codes, batch_days
-                        ):
-                            output.append({"asset": "stock" if asset == "etf" else asset, "symbol": code, "day": day,
-                                           "source": f"DDB {source['db']}/{source['table']}",
-                                           "open": opened, "close": closed, "reference": reference})
+                        rows = [{"asset": "stock" if asset == "etf" else asset, "symbol": code, "day": day,
+                                 "source": f"DDB {source['db']}/{source['table']}",
+                                 "open": opened, "close": closed, "reference": reference}
+                                for code, day, (opened, closed, reference) in verified_daily_rows(
+                                    frame.to_dict("records"), codes, batch_days)]
+                        if on_batch is None:
+                            output.extend(rows)
+                        else:
+                            on_batch(rows)
     except CredentialsUnavailable:
         raise ValueError("DDB 连接配置或登录凭据不可用") from None
     except DDBConnectionError as error:
@@ -302,6 +363,10 @@ def main():
         if mode == "ddb":
             if request.get("vpn_profile"):
                 request["vpn_profile"] = local_path(request["vpn_profile"])
+            if request.pop("stream_batches", False):
+                def send_batch(rows):
+                    print("TRACK_BATCH " + json.dumps(rows, ensure_ascii=False, allow_nan=False), flush=True)
+                request["on_batch"] = send_batch
             rows = ddb_rows(local_path(request.pop("profile")), **request)
         else:
             rows = wind_rows(mode, **request)

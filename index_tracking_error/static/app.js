@@ -6,6 +6,8 @@ const settings = {
   basket: "", lookback: null, view: null, report: null, reportRequest: 0,
 };
 const upload = { kind: "", basket: "", revision: null, file: null, token: null, request: 0 };
+const ddbProgress = { job: null, offset: 0, request: 0 };
+const ddbJobKey = "index-tracking-ddb-job";
 const kinds = { weights: "指数权重", holdings: "实盘持仓", blacklist: "黑名单", trades: "实盘流水" };
 const format = (value, digits = 0) => value == null ? "—" : new Intl.NumberFormat("zh-CN", {
   minimumFractionDigits: digits, maximumFractionDigits: digits,
@@ -504,6 +506,85 @@ async function showPreview(file = upload.file, sheet = byId("sheet").value) {
   }
 }
 
+async function loadDdbGaps(offset) {
+  const job = ddbProgress.job;
+  const generation = ++ddbProgress.request;
+  try {
+    const page = await api(`/api/quotes/ddb/jobs/${job.id}/missing?offset=${offset}`);
+    if (generation !== ddbProgress.request) return;
+    ddbProgress.offset = page.offset;
+    tableRows("ddb-gap-rows", page.rows.map(row => [
+      row.symbol + (row.asset === "index" ? "（指数）" : ""), format(row.count),
+      row.ranges.map(([start, end]) => start === end ? start : start + " 至 " + end).join("、"),
+    ]), "行情已齐全", 3);
+    const end = page.offset + page.rows.length;
+    text("ddb-gap-page", page.total ? `${page.offset + 1}–${end} / ${page.total} 个标的` : "");
+    byId("ddb-gap-prev").disabled = page.offset === 0;
+    byId("ddb-gap-next").disabled = end >= page.total;
+    byId("ddb-gap-next").dataset.offset = end;
+  } catch (error) {
+    if (generation === ddbProgress.request) text("ddb-gap-page", error.message);
+  }
+}
+
+function renderDdbProgress(job) {
+  const previous = ddbProgress.job;
+  if (previous?.id !== job.id) {
+    ddbProgress.offset = 0;
+    byId("ddb-gaps").open = false;
+  }
+  ddbProgress.job = job;
+  byId("ddb-progress").hidden = false;
+  text("ddb-progress-title", `DDB 行情同步 · ${job.basket}`);
+  text("ddb-period", job.start ? `${job.benchmark} · ${job.start} 至 ${job.end}` : job.benchmark);
+  const meter = byId("ddb-meter");
+  const countsReady = job.expected !== undefined;
+  if (countsReady) {
+    meter.max = job.expected;
+    meter.value = job.covered;
+  } else meter.removeAttribute("value");
+  const state = job.stage === "preparing" ? "正在核对共享缓存" : job.stage === "downloading" ? "同步中"
+    : job.stage === "failed" ? "同步中断" : job.remaining ? "同步结束，仍有缺项" : "同步完成";
+  const counts = countsReady ? `共需 ${format(job.expected)} 条 · 已复用 ${format(job.reused)} 条 · 本次已下载 ${format(job.downloaded)} 条 · 还缺 ${format(job.remaining)} 条` : "";
+  status("ddb-counts", counts ? `${state} · ${counts}` : state, job.stage === "failed");
+  const breakdown = job.remaining ? `指数缺 ${format(job.index_missing.length)} 个交易日，${format(job.stocks_missing)} 只股票或 ETF 有缺项。` : "";
+  status("ddb-gap-summary", [breakdown, job.error].filter(Boolean).join(" "), Boolean(
+    job.error || (job.stage === "finished" && job.index_missing?.length)
+  ));
+  const details = byId("ddb-gaps");
+  details.hidden = !job.remaining;
+  if (details.open && job.remaining && previous?.remaining !== job.remaining) loadDdbGaps(ddbProgress.offset);
+}
+
+async function watchDdb(job) {
+  renderDdbProgress(job);
+  while (job.stage === "preparing" || job.stage === "downloading") {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    const update = await api(`/api/quotes/ddb/jobs/${job.id}`);
+    if (update.stage !== job.stage || update.downloaded !== job.downloaded) renderDdbProgress(update);
+    job = update;
+  }
+  await loadReport();
+}
+
+function marketButtons() {
+  return [byId("ddb"), ...document.querySelectorAll("[data-source]")];
+}
+
+async function resumeDdb() {
+  const id = sessionStorage.getItem(ddbJobKey);
+  if (!id || !settings.report?.ddb_progress) return;
+  const buttons = marketButtons();
+  for (const button of buttons) button.disabled = true;
+  try {
+    await watchDdb(await api(`/api/quotes/ddb/jobs/${encodeURIComponent(id)}`));
+  } catch {
+    sessionStorage.removeItem(ddbJobKey);
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+}
+
 async function sync(source, trigger) {
   if (!settings.report) {
     status("market-status", "正在读取当前篮子，请稍后再同步。");
@@ -514,7 +595,7 @@ async function sync(source, trigger) {
     since = window.prompt("输入 Wind 历史补齐起始日期（YYYY-MM-DD）", "");
     if (!since) return;
   }
-  const buttons = [byId("ddb"), ...document.querySelectorAll("[data-source]")];
+  const buttons = marketButtons();
   for (const button of buttons) button.disabled = true;
   byId("wind").open = false;
   const sourceName = source === "ddb" ? "DDB" : trigger.textContent;
@@ -531,8 +612,15 @@ async function sync(source, trigger) {
       if (settings.basket !== basket) return;
       settings.lookback = lookback;
     }
-    const data = await api("/api/quotes/" + source, { basket, index: settings.index, day: settings.day,
-      lookback: settings.lookback, since });
+    const payload = { basket, index: settings.index, day: settings.day, lookback: settings.lookback, since };
+    if (source === "ddb" && settings.report.ddb_progress) {
+      const job = await api("/api/quotes/ddb/jobs", payload);
+      sessionStorage.setItem(ddbJobKey, job.id);
+      status("market-status", "");
+      await watchDdb(job);
+      return;
+    }
+    const data = await api("/api/quotes/" + source, payload);
     if (settings.basket !== basket) return;
     const missingIndex = data.index_missing?.length || 0;
     status("market-status", sourceName + " · " + data.through + " · 已取 " + data.covered + "/" + data.expected
@@ -650,6 +738,11 @@ byId("round").addEventListener("click", () => {
 byId("basket-search").addEventListener("input", renderBasket);
 byId("basket-filter").addEventListener("change", renderBasket);
 byId("ddb").addEventListener("click", () => sync("ddb", byId("ddb")));
+byId("ddb-gaps")?.addEventListener("toggle", event => {
+  if (event.currentTarget.open && ddbProgress.job?.remaining) loadDdbGaps(ddbProgress.offset);
+});
+byId("ddb-gap-prev")?.addEventListener("click", () => loadDdbGaps(Math.max(0, ddbProgress.offset - 12)));
+byId("ddb-gap-next")?.addEventListener("click", event => loadDdbGaps(Number(event.currentTarget.dataset.offset)));
 for (const button of document.querySelectorAll("[data-source]")) {
   button.addEventListener("click", () => sync(button.dataset.source, button));
 }
@@ -693,4 +786,4 @@ if (document.body.hasAttribute("data-manage-browser")) {
     if (event.persisted) presence = new EventSource("/api/browser-tab");
   });
 }
-loadReport();
+loadReport().then(resumeDdb);

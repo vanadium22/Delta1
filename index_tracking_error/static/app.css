@@ -48,6 +48,16 @@ button:disabled { opacity: .55; cursor: wait; }
 #active-basket { min-width: 120px; max-width: 240px; }
 #market-status { margin-top: 8px; }
 #market-status:empty { display: none; }
+.ddb-progress { display: grid; gap: 7px; margin: 10px 0 5px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 9px; }
+.ddb-progress-heading, .ddb-gap-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+#ddb-meter { width: 100%; height: 8px; accent-color: var(--accent); }
+#ddb-counts { font-variant-numeric: tabular-nums; }
+#ddb-gap-summary:empty { display: none; }
+#ddb-gaps summary { width: fit-content; min-height: 0; padding: 4px 8px; }
+#ddb-gap-table { margin: 7px 0; max-height: 350px; }
+#ddb-gap-table th { position: sticky; top: 0; }
+#ddb-gap-table td:last-child { white-space: normal; min-width: 120px; overflow-wrap: anywhere; }
+.ddb-gap-controls { justify-content: flex-start; }
 .error { color: #9a2e20; }
 .navigation { display: flex; gap: 16px; margin-bottom: 22px; border-bottom: 1px solid var(--line); }
 .navigation button { min-height: 43px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: transparent; padding: 9px 4px; color: var(--muted); }
