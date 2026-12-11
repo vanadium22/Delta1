@@ -7,6 +7,7 @@
 | 指数跟踪误差 | index_tracking_error/ | Excel 导入、实盘持仓、跟踪误差及按本金试算目标篮子 |
 | 独立回测项目 | dashboard/backtest/ | 大表回测、临期强平、连续档位因子/CTA 及数据/成交接口；真实输入与输出仅本机 |
 | 基础采集与兼容工具 | index_strategy/ | 历史/实时 SDK 与采集、旧桌面/前端兼容 |
+| ETF 与期指分钟基差 | minute_etf_basis/ | DDB 单日下载、对齐审计及两种分钟基差 |
 | 公共数据接口 | shared_data/、SHARED_DATA.md | 公共目录、登记、原有复制校验迁移 |
 | 配置模板 | config/examples/、模块 *.example.* | 可提交模板；真实配置不放这里 |
 | 本机配置与凭据 | localsetting/、模块 *.local.*、环境变量 | 保留原位置与用户保护方式，Git 忽略 |
