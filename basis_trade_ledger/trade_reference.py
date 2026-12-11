@@ -64,7 +64,8 @@ def strategy_basis_snapshot(config, index, futures, discount, *, day=None):
     if not (spot and spot > 0 and future and future > 0 and ratio is not None):
         return None
     actual = spot - future
-    return dict(time=stamp.isoformat(), kind='close' if day else 'live', live=index.get('kind') == futures.get('kind') == 'live',
+    return dict(time=stamp.isoformat(), kind='close' if day else 'live',
+                live=not day and index.get('kind') == futures.get('kind') == 'live',
                 index_basis=str(actual), corrected_basis=str(spot * (1 + ratio) - future), ratio=str(ratio),
                 index_source=index.get('source') or '', index_time=index['time'],
                 futures_source=futures.get('source') or '', futures_time=futures['time'])

@@ -21,8 +21,9 @@ from .model import SHANGHAI, calculate, group_config, now, revalue, trade_data
 from .portfolio import ALL_GROUPS, borrow_capacity, daily_trades, daily_trades_text, filtered, group_rollup, index_section, portfolio_values
 from .quotes import MarketQuotes, compatible_marks, local_closes
 from .store import Ledger, data_paths
-from .trade_reference import capture_snapshot, closing_strategy_basis, wind_discount
-from .wind_close import TEST_ETF, WIND_CLOSE, discount_quote, download_closes, probe_python, verify_connection
+from .trade_reference import basis_symbols, capture_snapshot, closing_strategy_basis, strategy_basis_snapshot, wind_discount
+from .wind_close import (TEST_ETF, WIND_CLOSE, WIND_SNAPSHOT, basis_quote_report, discount_quote, download_basis_quotes,
+                         download_closes, probe_python, verify_connection)
 from .wind_environment import discover_python, python_path
 
 
@@ -158,6 +159,42 @@ class LedgerMathTest(unittest.TestCase):
         self.assertEqual((discount['sign'], Decimal(discount['ratio'])), (1, Decimal('-0.000536')))
         self.assertIsNone(wind_discount(dict(sample, raw='0.0006')))
         self.assertIsNone(wind_discount(dict(sample, raw='0.00055')))
+
+    def test_wind_same_batch_binds_values_to_returned_codes_and_checks_each_source_time(self):
+        etf, index, futures = basis_symbols(CONFIG)
+        sdk = Mock()
+        sdk.wsq.return_value = Mock(ErrorCode=0, Codes=[futures, etf, index],
+            Fields=['RT_TIME', 'RT_DISCOUNT_RATIO', 'RT_LAST', 'RT_IOPV', 'RT_DATE'],
+            Data=[[100323, 100321, 100322], [None, -0.005, None], [6010, 4.975, 6000],
+                  [None, 5, None], [20261209, 20261209, 20261209]])
+        result = basis_quote_report(sdk, (etf, index, futures))
+        sdk.wsq.assert_called_once_with(','.join((etf, index, futures)), 'rt_discount_ratio,rt_last,rt_iopv,rt_date,rt_time')
+        first, second = result['marks']['index'], result['marks']['futures']
+        self.assertEqual((first['code'], first['price'], second['code'], second['price']), (index, '6000', futures, '6010'))
+        sample = strategy_basis_snapshot(CONFIG, first, second, result['discount'])
+        self.assertEqual((sample['index_basis'], Decimal(sample['corrected_basis'])), ('-10', Decimal('-40')))
+        for stamp in ('2026-12-09T10:03:25', '2026-12-08T10:03:22'):
+            self.assertIsNone(strategy_basis_snapshot(CONFIG, dict(first, time=stamp), second, result['discount']))
+
+    def test_wind_rejects_mixed_matrix_without_all_codes_and_keeps_etf_only_evidence(self):
+        codes = basis_symbols(CONFIG)
+        sdk = Mock()
+        etf = Mock(ErrorCode=0, Codes=[codes[0]], Fields=['RT_DISCOUNT_RATIO', 'RT_LAST', 'RT_IOPV', 'RT_DATE', 'RT_TIME'],
+                   Data=[[-0.005], [4.975], [5], [20261209], [150030]])
+        batch = Mock(ErrorCode=0, Codes=list(codes), Fields=['RT_LAST', 'RT_DATE', 'RT_TIME'],
+                     Data=[[4.975, 6000, 6010], [20261209] * 3, [150030, 150030, 150030]])
+        sdk.wsq.side_effect = [etf, etf, etf, batch]
+        report = basis_quote_report(sdk, codes)
+        self.assertEqual(set(report['marks']), {'index', 'futures'})
+        self.assertEqual(report['discount']['time'], '2026-12-09T15:00:30')
+        sdk.wsq.assert_called_with(','.join(codes), 'rt_last,rt_date,rt_time')
+        for price, stamp in ((4.975, 150031), (4.98, 150030)):
+            with self.subTest(price=price, stamp=stamp):
+                batch.Data[0][0], batch.Data[2][0] = price, stamp
+                sdk.wsq.side_effect = [etf, etf, etf, batch]
+                report = basis_quote_report(sdk, codes)
+                self.assertEqual(report['marks'], {})
+                self.assertEqual(report['discount']['time'], '2026-12-09T15:00:30')
 
     def test_closing_basis_rejects_cross_day_and_intraday_discounts(self):
         day = '2026-12-09'
@@ -854,12 +891,15 @@ class Wind:
     def start(self, **kwargs):
         return R(ErrorCode=int(os.environ.get('LEDGER_TEST_WIND_ERROR', '0')))
     def wsq(self, code, fields):
-        assert code == '510500.SH'
         if 'rt_iopv' in fields:
             return R(ErrorCode=-40522001)
         assert fields == 'rt_discount_ratio,rt_last,iopv,rt_date,rt_time'
-        return R(ErrorCode=0, Codes=[code], Fields=['RT_DISCOUNT_RATIO','RT_LAST','IOPV','RT_DATE','RT_TIME'],
-                 Data=[[-0.5], [4.975], [5.0], [20261209], [100321]])
+        codes = code.split(',')
+        values = {'510500.SH': (-0.5, 4.975, 5.0, 20261209, 100321),
+                  '000300.SH': (None, 6000, None, 20261209, 100322),
+                  'IF2912.CFE': (None, 6010, None, 20261209, 100323)}
+        return R(ErrorCode=0, Codes=codes, Fields=['RT_DISCOUNT_RATIO','RT_LAST','IOPV','RT_DATE','RT_TIME'],
+                 Data=[list(row) for row in zip(*(values[item] for item in codes))])
     def stop(self):
         pass
 w = Wind()
@@ -874,6 +914,10 @@ w = Wind()
             for expected in ('实时连接通过', '现价 4.975', 'IOPV 5.0', 'rt_discount_ratio 原始值 -0.5', '正值为溢价'):
                 self.assertIn(expected, message)
             self.assertIn('参考快照', connection_message(report, received + timedelta(minutes=5)))
+            batch = download_basis_quotes((TEST_ETF, CONFIG['index'], CONFIG['futures']),
+                                         {'ledger_wind_python': sys.executable})
+            self.assertEqual(batch['marks']['futures']['time'], '2026-12-09T10:03:23')
+            self.assertEqual(batch['discount']['code'], TEST_ETF)
             with patch.dict('os.environ', LEDGER_TEST_WIND_ERROR='-40520014'):
                 report = verify_connection(sys.executable)
                 self.assertEqual(report, {'error': 'wind_connection', 'wind_code': -40520014})
@@ -917,7 +961,7 @@ class DesktopQuoteScopeTest(unittest.TestCase):
         self.group = self.ledger.create(CONFIG)
         self.ledger.save_trade(self.group, fills('买基差'), 'posted')
         self.window = LedgerWindow(self.ledger, self.paths)
-        self.window.refresh_discount = Mock()
+        self.window.refresh_wind_basis = Mock()
         self.addCleanup(self.close_window)
         clock = RealtimeTest.CLOCK
         subscription_root = self.paths.root / 'market' / 'index_futures' / 'dashboard' / 'realtime'
@@ -934,7 +978,7 @@ class DesktopQuoteScopeTest(unittest.TestCase):
         deadline = monotonic() + 8
         while monotonic() < deadline:
             self.app.processEvents()
-            if self.window.quote_job is None and self.window.portfolio_job is None and self.window.discount_job is None:
+            if self.window.quote_job is None and self.window.portfolio_job is None and self.window.wind_basis_job is None:
                 return
             sleep(0.01)
         self.fail('后台行情请求未结束')
@@ -1012,11 +1056,11 @@ class DesktopQuoteScopeTest(unittest.TestCase):
                                           for leg, price in (('index', 6000), ('futures', 6010))], 'local')
         discount = wind_discount(fill_snapshot(day + ' 15:00:30')['discount'])
         with patch('basis_trade_ledger.desktop.now', return_value=clock), \
-             patch('basis_trade_ledger.desktop.download_discount', return_value=discount) as download:
+             patch('basis_trade_ledger.desktop.download_basis_quotes', return_value=dict(marks={}, discount=discount)) as download:
             window.select_group(self.group)
             card = window.strategy_basis_cards['etf']
             self.assertEqual(card.value.text(), '待补')
-            type(window).refresh_discount(window)
+            type(window).refresh_wind_basis(window)
             self.drain_quotes()
             download.assert_called_once()
             self.assertEqual(card.value.text(), '-40.0000')
@@ -1035,6 +1079,72 @@ class DesktopQuoteScopeTest(unittest.TestCase):
             window.load_group()
             self.assertEqual(card.value.text(), '-20.0000')
             self.assertEqual(card.context.text(), '最近完整 · 2026-12-10 11:29:30')
+
+    def test_wind_batch_drives_both_cards_and_stale_batch_is_labeled(self):
+        window = self.window
+        window.auto_quotes.setChecked(False)
+        timestamp = datetime.fromisoformat(FILL_AT).replace(tzinfo=SHANGHAI)
+        discount = wind_discount(fill_snapshot()['discount'])
+        marks = {leg: dict(code=CONFIG[leg], price=price, time=FILL_AT, source=WIND_SNAPSHOT, kind='live')
+                 for leg, price in (('index', 6000), ('futures', 6010))}
+        with patch('basis_trade_ledger.desktop.now', return_value=timestamp), \
+             patch('basis_trade_ledger.desktop.download_basis_quotes', return_value=dict(marks=marks, discount=discount)):
+            window.select_group(self.group)
+            type(window).refresh_wind_basis(window)
+            self.drain_quotes()
+            self.assertEqual(window.strategy_basis_cards['index'].value.text(), '-10.0000')
+            self.assertEqual(window.strategy_basis_cards['etf'].value.text(), '-40.0000')
+            self.assertIn('实时', window.strategy_basis_cards['etf'].context.text())
+        with patch('basis_trade_ledger.desktop.now', return_value=timestamp + timedelta(seconds=16)):
+            window.render_strategy_basis()
+            self.assertIn('最近完整', window.strategy_basis_cards['etf'].context.text())
+
+    def test_saved_etf_close_completes_after_restart_when_daily_closes_arrive_later(self):
+        window = self.window
+        window.auto_quotes.setChecked(False)
+        day = '2026-12-09'
+        clock = datetime.fromisoformat(day + ' 15:00:50').replace(tzinfo=SHANGHAI)
+        discount = wind_discount(fill_snapshot(day + ' 15:00:30')['discount'])
+        next_day = wind_discount(fill_snapshot('2026-12-10 09:38:42')['discount'])
+        with patch('basis_trade_ledger.desktop.now', return_value=clock), \
+             patch('basis_trade_ledger.desktop.download_basis_quotes', return_value=dict(marks={}, discount=discount)):
+            window.select_group(self.group)
+            type(window).refresh_wind_basis(window)
+            self.drain_quotes()
+            self.assertEqual(window.strategy_basis_cards['etf'].value.text(), '待补')
+        reopened = Ledger(self.ledger.path)
+        self.assertEqual(reopened.closing_discount(CONFIG['etf']), discount)
+        self.assertIsNone(reopened.save_closing_discount(next_day))
+        self.assertFalse(reopened.strategy_basis_references(CONFIG))
+        reopened.set_marks(self.group, [dict(code=CONFIG[leg], price=price, time=day, source=WIND_CLOSE)
+                                       for leg, price in (('index', 6000), ('futures', 6010))], 'local')
+        window.discount_history.clear()
+        window.wind_basis_observation = None
+        with patch('basis_trade_ledger.desktop.now', return_value=clock + timedelta(hours=2)):
+            window.load_group()
+            self.assertEqual(window.strategy_basis_cards['etf'].value.text(), '-40.0000')
+            self.assertIn(day, window.strategy_basis_cards['etf'].context.text())
+        self.assertIn('close', reopened.strategy_basis_references(CONFIG))
+
+    def test_pending_wind_batch_saves_close_when_user_exits(self):
+        window = self.window
+        window.auto_quotes.setChecked(False)
+        day = '2026-12-09'
+        close = day + 'T15:00:30'
+        clock = datetime.fromisoformat(close).replace(tzinfo=SHANGHAI)
+        discount = wind_discount(fill_snapshot(close)['discount'])
+        marks = {leg: dict(code=CONFIG[leg], price=price, time=close, source=WIND_SNAPSHOT, kind='live')
+                 for leg, price in (('index', 6000), ('futures', 6010))}
+        with patch('basis_trade_ledger.desktop.now', return_value=clock), \
+             patch('basis_trade_ledger.desktop.download_basis_quotes', return_value=dict(marks=marks, discount=discount)):
+            window.select_group(self.group)
+            type(window).refresh_wind_basis(window)
+            window.close()
+            self.drain_quotes()
+        snapshot = self.ledger.strategy_basis_references(CONFIG)['close']
+        self.assertEqual(snapshot['kind'], 'close')
+        self.assertFalse(snapshot['live'])
+        self.assertEqual(round(Decimal(snapshot['corrected_basis']), 4), Decimal('-40.0000'))
 
     def test_detail_unsubscribes_on_full_close_and_resumes_with_a_draft(self):
         window = self.window

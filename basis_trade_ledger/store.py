@@ -7,12 +7,13 @@ import sqlite3
 from shared_data.paths import DataPaths
 
 from .model import LEGS, borrow_etf_code, code, group_config, group_index, now, number, plan_config, trade_data
-from .trade_reference import basis_priority, basis_symbols, clean_snapshot
+from .trade_reference import basis_priority, basis_symbols, clean_snapshot, closing_tick, quote_time, wind_discount
 from .wind_environment import python_path
 
 
 BORROW_LIMIT_PREFIX = 'borrow-limit:'
 BASIS_REFERENCE_PREFIX = 'strategy-basis:'
+CLOSING_DISCOUNT_PREFIX = 'closing-discount:'
 TRADED_FIELDS = ('etf', 'futures', 'multiplier')
 GROUP_EDIT_FIELDS = ('name', *LEGS, 'multiplier')
 
@@ -129,6 +130,25 @@ class Ledger:
             row = con.execute('SELECT value FROM preferences WHERE key=?', (key,)).fetchone()
             previous = json.loads(row[0]) if row else None
             if previous and basis_priority(previous) > basis_priority(sample):
+                return previous
+            if previous != sample:
+                con.execute('INSERT OR REPLACE INTO preferences VALUES (?, ?)', (key, encode(sample)))
+            return sample
+
+    def closing_discount(self, etf):
+        with self.connection() as con:
+            row = con.execute('SELECT value FROM preferences WHERE key=?', (CLOSING_DISCOUNT_PREFIX + etf,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def save_closing_discount(self, sample):
+        sample = wind_discount(sample)
+        if not sample or not sample['code'] or not closing_tick(sample['time'], quote_time(sample['time']).date().isoformat()):
+            return None
+        key = CLOSING_DISCOUNT_PREFIX + sample['code']
+        with self.connection(write=True, timeout=.05) as con:
+            row = con.execute('SELECT value FROM preferences WHERE key=?', (key,)).fetchone()
+            previous = json.loads(row[0]) if row else None
+            if previous and quote_time(previous['time']) > quote_time(sample['time']):
                 return previous
             if previous != sample:
                 con.execute('INSERT OR REPLACE INTO preferences VALUES (?, ?)', (key, encode(sample)))
