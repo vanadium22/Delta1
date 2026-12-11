@@ -2,6 +2,16 @@
 
 从公司 DolphinDB 读取 4 个现货指数、4 只 ETF 和当日挂牌的 16 个股指期货实际合约。配对为 510300–IF、510500–IC、512100–IM、510050–IH。
 
+## Windows App
+
+在公司电脑双击 `minute_etf_basis\start.cmd`。入口优先使用 `SWHY_DELTA1_PYTHON` 指定的 Python，其次使用公司已有的 `D:\conda\envs\swhy_delta1\python.exe`。该解释器需能导入 Tk、pandas 和 DolphinDB SDK。
+
+1. 打开「账号设置」，分别填写和保存 DDB 与 JC VPN 账号。首次设置可核对页面预填的公司 DDB 地址和已登记的 JC VPN 网关及证书指纹。凭据使用 Windows 当前用户 DPAPI 加密，独立保存在本模块的 `localsetting\`。修改设置时密码可留空以沿用已保存密码。
+2. 回到「下载与处理」，选择本机保存目录。默认写入仓库的 `local_artifacts\minute_etf_basis\`。日期留空取最近已收盘交易日。点击「下载并处理」，DDB 网络可达时直接登录数据库，不可达时使用已保存的 JC VPN 凭据连接。自动登录复用公司深信服客户端，需要 PowerShell 7。
+3. 下载结束后，「分钟覆盖」显示每只标的的有效分钟和缺项，「收盘基差」显示各合约的点数和年化。用「打开结果目录」查看完整文件。每次运行新建日期及批次子目录，已有批次可继续查看。
+
+## 命令行
+
 在公司仓库根目录、已有公司数据 VPN 路由的环境中，使用安装了 pandas 和 DolphinDB SDK 的 Python。
 
 ```powershell
@@ -19,7 +29,7 @@ python -B -X utf8 -m minute_etf_basis
 
 ## 验证文件
 
-每次运行的真实输出单独保存到 Git 忽略的 `local_artifacts/validation/<运行日期>/minute_etf_basis/<交易日期>_<运行时间>/`。
+Windows App 在所选目录下按交易日和运行批次单独保存。命令行输出保存在 Git 忽略的 `local_artifacts/validation/<运行日期>/minute_etf_basis/<交易日期>_<运行时间>/`。
 
 | 文件 | 内容 |
 | --- | --- |
