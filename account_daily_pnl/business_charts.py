@@ -286,13 +286,15 @@ def source_caption(sources):
     return f"场内 5524 截至 {sources['account'] or '待补'}   ·   场外互换截至 {sources['swap'] or '待补'}"
 
 
-def write_index_enhancement_chart(path, rows, *, start, scope, sources):
+def write_index_enhancement_chart(path, rows, *, start, scope, sources, exposure_rows=None):
     latest = latest_row(rows, "daily")
-    with image_canvas(path, 567) as canvas:
+    with image_canvas(path, 990 if exposure_rows is not None else 567) as canvas:
         chart_header(canvas, "指数增强收益", start, latest["day"] if latest else None, scope=scope)
         profit_plot(canvas, rows, latest["day"] if latest else None, start)
         profit_metrics(canvas, latest, start)
-        canvas.text(49, 531, source_caption(sources), size=17, color=MUTED)
+        if exposure_rows is not None:
+            draw_index_exposure(canvas, exposure_rows)
+        canvas.text(49, 960 if exposure_rows is not None else 531, source_caption(sources), size=17, color=MUTED)
 
 
 def write_swap_business_chart(path, rows, *, title, start, scope):
@@ -337,33 +339,30 @@ def percentage(value):
     return "—" if value is None else f"{signed(value * 100)}%"
 
 
-def write_exposure_chart(path, rows, *, start, sources):
+def draw_index_exposure(canvas, rows):
     latest = latest_row(rows, "net", "single_side")
-    with image_canvas(path, 602) as canvas:
-        chart_header(canvas, "5524 整体敞口占比", start, latest["day"] if latest else None)
-        canvas.panel(46, 125, 1000, 376)
-        canvas.text(76, 172, "每日净敞口占比", size=27, bold=True)
-        canvas.text(79, 212, "占比（%）", size=17, color=MUTED)
-        latest_ratio = latest_row(rows, "ratio")
-        xs = chart_axes(canvas, rows, 234, 449, latest["day"] if latest else None)
-        if latest_ratio is not None:
-            values = [float(row["ratio"] * 100) if row["ratio"] is not None else None for row in rows]
-            y_at, _ = y_axis(canvas, values, 234, 449, percent=True)
-            curve(canvas, xs, values, y_at, label=percentage(latest_ratio["ratio"]).removesuffix("%"), percent=True)
-        else:
-            canvas.text((LEFT + RIGHT) / 2, 352, "起算日后暂无可计算的占比", size=22, color=MUTED, align="center")
-        canvas.panel(PANEL_X, 125, PANEL_W, 376)
-        canvas.text(1097, 172, f"{latest['day']} 日终" if latest else "同日敞口待补", size=27, bold=True)
-        metrics = (("net", "当日净敞口", 260), ("single_side", "单边总头寸（客户空头）", 356), ("ratio", "敞口占比", 454))
-        for key, label, y in metrics:
-            value = latest[key] if latest else None
-            shown = percentage(value) if key == "ratio" else amount(value)
-            if key == "single_side" and value is not None:
-                shown = f"{value / WAN:,.2f}"
-            canvas.text(1106, y - 38, label, size=19, color=MUTED)
-            canvas.text(1106, y, shown, size=37, color=BLUE if key == "ratio" else INK, bold=True)
-            if key != "ratio":
-                canvas.text(1483, y, "万元", size=17, color=MUTED, align="right")
-                canvas.line(1097, y + 19, 1486, y + 19)
-        canvas.text(49, 540, "占比＝合并净日终市值 ÷ 场外「空头＋支付」日终市值绝对值。", size=17, color=MUTED)
-        canvas.text(49, 573, source_caption(sources), size=17, color=MUTED)
+    canvas.panel(46, 512, 1000, 376)
+    canvas.text(76, 559, "指数增强敞口 · 5524 整体敞口占比", size=27, bold=True)
+    canvas.text(79, 599, "占比（%）", size=17, color=MUTED)
+    latest_ratio = latest_row(rows, "ratio")
+    xs = chart_axes(canvas, rows, 621, 836, latest["day"] if latest else None)
+    if latest_ratio is not None:
+        values = [float(row["ratio"] * 100) if row["ratio"] is not None else None for row in rows]
+        y_at, _ = y_axis(canvas, values, 621, 836, percent=True)
+        curve(canvas, xs, values, y_at, label=percentage(latest_ratio["ratio"]).removesuffix("%"), percent=True)
+    else:
+        canvas.text((LEFT + RIGHT) / 2, 739, "起算日后暂无可计算的占比", size=22, color=MUTED, align="center")
+    canvas.panel(PANEL_X, 512, PANEL_W, 376)
+    canvas.text(1097, 559, f"{latest['day']} 日终" if latest else "同日敞口待补", size=27, bold=True)
+    metrics = (("net", "当日净敞口", 647), ("single_side", "单边总头寸（客户空头）", 743), ("ratio", "敞口占比", 841))
+    for key, label, y in metrics:
+        value = latest[key] if latest else None
+        shown = percentage(value) if key == "ratio" else amount(value)
+        if key == "single_side" and value is not None:
+            shown = f"{value / WAN:,.2f}"
+        canvas.text(1106, y - 38, label, size=19, color=MUTED)
+        canvas.text(1106, y, shown, size=37, color=BLUE if key == "ratio" else INK, bold=True)
+        if key != "ratio":
+            canvas.text(1483, y, "万元", size=17, color=MUTED, align="right")
+            canvas.line(1097, y + 19, 1486, y + 19)
+    canvas.text(49, 927, "占比＝合并净日终市值 ÷ 场外「空头＋支付」日终市值绝对值。", size=17, color=MUTED)

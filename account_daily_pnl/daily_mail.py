@@ -14,12 +14,10 @@ from openpyxl import load_workbook
 
 from shared_data.io import atomic_json, file_lock, sha256
 from .desk_pnl import DESKS
-from .index_enhancement import CHART_NAME as INDEX_CHART, EXPOSURE_CHART_NAME
-from .index_enhancement import HISTORY_CHART_NAME as INDEX_HISTORY_CHART
+from .index_enhancement import CHART_NAME as INDEX_CHART
 from .index_enhancement import REPORT_NAME as INDEX_REPORT
 from .reporting import REPORTING_START
 from .strategy_reconciliation import BOOK_NAME, CHART_NAME
-from .strategy_reconciliation import HISTORY_CHART_NAME as STRATEGY_HISTORY_CHART
 from .supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK
 from .swap_business import CHARTS as SWAP_BUSINESS_CHARTS
 
@@ -65,31 +63,16 @@ def create_manifest(outputs):
     if (index_report.get("requested_date") or report_day) >= REPORTING_START and (outputs / SUPPLEMENTAL_BOOK).is_file():
         parts.append((outputs / SUPPLEMENTAL_BOOK, SUPPLEMENTAL_BOOK, None))
     expected = {outputs / INDEX_CHART: index_report.get("chart_sha256")}
-    exposure_day = None
-    if reporting:
-        exposure_day = reporting["exposure"]["latest"]
-        parts.extend(((outputs / EXPOSURE_CHART_NAME, EXPOSURE_CHART_NAME, "index-exposure@daily"),
-                      (outputs / STRATEGY_HISTORY_CHART, STRATEGY_HISTORY_CHART, "strategy-history@daily"),
-                      (outputs / INDEX_HISTORY_CHART, INDEX_HISTORY_CHART, "index-history@daily")))
-        expected.update({outputs / EXPOSURE_CHART_NAME: reporting["exposure"]["sha256"],
-                         outputs / INDEX_HISTORY_CHART: reporting["profit"]["history"]["sha256"]})
+    exposure_day = reporting["exposure"]["latest"] if reporting else None
     extra_charts = index_report.get("additional_charts", {})
-    image_ids = {name: f"{group}-{scope}@daily" for group, views in SWAP_BUSINESS_CHARTS.items()
-                 for scope, name in views.items()}
+    image_ids = {views["annual"]: f"{group}-annual@daily" for group, views in SWAP_BUSINESS_CHARTS.items()}
     image_ids.update({f"{desk}收益.png": f"desk-{idx}@daily" for idx, desk in enumerate(DESKS)})
-    if not isinstance(extra_charts, dict) or extra_charts.keys() - image_ids.keys():
+    history_charts = {views["history"] for views in SWAP_BUSINESS_CHARTS.values()}
+    if not isinstance(extra_charts, dict) or extra_charts.keys() - (image_ids.keys() | history_charts):
         raise ValueError("补充收益图清单包含未知文件。")
-    account_charts = index_report.get("account_charts", {})
-    if account_charts and (not isinstance(account_charts, dict) or len(account_charts) != 2
-                           or "历史至今_账户收益.png" not in account_charts
-                           or not any(re.fullmatch(r"[0-9]{4}年_账户收益\.png", n) for n in account_charts)):
-        raise ValueError("账户收益图清单无效。")
-    for name in account_charts:
-        image_ids[name] = "account-history@daily" if name.startswith("历史") else "account-annual@daily"
-    manifest_charts = extra_charts | account_charts
     for name, cid in image_ids.items():
-        if name in manifest_charts:
-            checksum = manifest_charts[name]
+        if name in extra_charts:
+            checksum = extra_charts[name]
             if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
                 raise ValueError("补充收益图清单缺少有效指纹。")
             parts.append((outputs / name, name, cid))
@@ -103,7 +86,7 @@ def create_manifest(outputs):
     if reporting:
         exposure_status = f"共同交易日 {exposure_day}" if exposure_day else "共同交易日待补"
         body += f"5524 敞口{exposure_status}。"
-        descriptions["index-exposure@daily"] = exposure_status
+        descriptions["index-enhancement@daily"] += f"。5524 敞口{exposure_status}"
     sections = []
     for _, name, cid in parts:
         if cid:

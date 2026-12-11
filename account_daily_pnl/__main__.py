@@ -345,6 +345,7 @@ def run(args, root, outputs, now):
     config = read_json(config_file, {})
     manual_review, review_days = flow_review_plan(args, config, days)
     review_pending = set()
+    chart_start = REPORTING_START
     if not (args.only_day or args.skip_strategy or args.prepare):
         chart_start = getattr(args, "chart_start", None) or date_text(config.get("chart_start", REPORTING_START))
     if getattr(args, "setup_daily", False):
@@ -354,12 +355,11 @@ def run(args, root, outputs, now):
         configure_daily(REPO, root, outputs, args)
         print("开始试跑报表。试跑文件可在输出目录查看。", flush=True)
     if not (args.only_day or args.prepare):
-        from .index_enhancement import HISTORY_START
         from .swap_report import check_swap
 
         try:
             swap = check_swap(REPO, target, local_only=args.no_download,
-                              eligible_days=[day for day in days if day >= HISTORY_START])
+                              eligible_days=[day for day in days if day >= chart_start])
         except (OSError, ValueError) as exc:
             swap = {"requested_date": target, "date": None, "path": None, "notes": [str(exc)]}
         atomic_json(root / "swap_report_status.json", swap)
@@ -424,9 +424,9 @@ def run(args, root, outputs, now):
     )
     if not (args.only_day or args.skip_strategy):
         from .contract_audit import ContractAudit
-        from .index_enhancement import HISTORY_START, REPORT_NAME, publish_index_enhancement
+        from .index_enhancement import REPORT_NAME, publish_index_enhancement
 
-        contract_audit = ContractAudit(report_calendar, max(chart_start, HISTORY_START))
+        contract_audit = ContractAudit(report_calendar, chart_start)
         index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
                                                  cache_root=root / "index_enhancement_cache",
                                                  local_only=args.no_download or not swap.get("source_date"),
@@ -434,7 +434,8 @@ def run(args, root, outputs, now):
                                                  contract_audit=contract_audit)
         tables = []
         charts = {}
-        if contract_audit.days:
+        publish_swap_tables = contract_audit.days and (contract_audit.day is not None or target >= REPORTING_START)
+        if publish_swap_tables:
             from .swap_business import publish_swap_business
 
             other = publish_swap_business(outputs, report_calendar, chart_start, index_report["history_sources"],
@@ -449,8 +450,8 @@ def run(args, root, outputs, now):
             state_path = root / "reports.json"
             report_state = read_json(state_path, {})
             contract_tables = (contract_audit.tables(index_report["history_sources"], root / "swap_contract_audit_cache")
-                               if contract_audit.days else [])
-            if contract_audit.days:
+                               if publish_swap_tables else [])
+            if publish_swap_tables:
                 tables.extend([
                     index_profit_table(report_calendar, chart_start, index_report["business_daily"]),
                     exposure_table(report_calendar, chart_start, index_report["exposure_components"],

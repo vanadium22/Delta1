@@ -26,10 +26,8 @@ from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, SETTLEMENT_CURRENC
 
 CHART_NAME = "指数增强收益.png"
 HISTORY_CHART_NAME = "指数增强历史收益.png"
-EXPOSURE_CHART_NAME = "5524敞口占比.png"
 REPORT_NAME = "index_enhancement_pnl.json"
 ACCOUNT_ID = "5524"
-HISTORY_START = "2026-03-04"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
@@ -479,7 +477,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None, include_
 
 def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_root=None, local_only=False,
                               chart_start=REPORTING_START, account_positions=None, contract_audit=None):
-    from .business_charts import write_exposure_chart, write_index_enhancement_chart
+    from .business_charts import write_index_enhancement_chart
     from .position_reconciliation import exposure_ratio_5524
 
     path = outputs / SERIES_FILENAME
@@ -493,14 +491,19 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     notes = list(swap["notes"])
     cutoff = min(through, swap["date"]) if swap["date"] else through
     year = cutoff[:4]
-    history_days = {day for day in calendar_days if HISTORY_START <= day <= (swap["date"] or through)}
-    days = sorted(day for day in history_days if day[:4] == year and day <= cutoff)
-    later_swap_days = sorted(day for day in history_days if day > cutoff)
+    last_valuation_day = swap["date"] or through
+    valuation_days = [day for day in chart_days(calendar_days, chart_start) if day <= last_valuation_day]
+    opening_day = max((day for day in calendar_days if day < chart_start), default=None) if valuation_days else None
+    history_days = set(valuation_days)
+    if opening_day:
+        history_days.add(opening_day)
+    days = [day for day in valuation_days if day[:4] == year and day <= cutoff]
+    later_swap_days = [day for day in valuation_days if day > cutoff]
     first_trading_day = min((day for day in calendar_days if day[:4] == year and day <= cutoff), default=None)
     year_anchor = max((day for day in calendar_days if day[:4] < year), default=None)
-    needed = [day for day in (year_anchor, *days[:1], *reversed(days[1:] + later_swap_days)) if day in history_days]
-    earlier_days = sorted(history_days - set(needed))
-    needed.extend(reversed(earlier_days))
+    prior_days = sorted(history_days - set(days) - set(later_swap_days))
+    priority_days = (year_anchor, opening_day, *days[:1], *reversed(days[1:] + later_swap_days), *reversed(prior_days))
+    needed = list(dict.fromkeys(day for day in priority_days if day in history_days))
     try:
         last_report = json.loads((outputs / REPORT_NAME).read_text(encoding="utf-8"))
         retry_days = last_report.get("coverage", {}).get("unreadable_reports", [])
@@ -516,7 +519,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     unreadable = set()
 
     def read_day(day):
-        if not day or day in unreadable:
+        if day not in history_days or day in unreadable:
             return None, {}
         latest_day = day == swap["date"]
         path = swap["path"] if latest_day else sources.get(day)
@@ -553,7 +556,6 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
 
     rules = {}
     previous_raw = None, {}
-    prior_days = earlier_days + ([year_anchor] if year_anchor in history_days else [])
     for day in prior_days + days + later_swap_days:
         raw = timeline_day(day)
         try:
@@ -576,7 +578,6 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     interval_account = {}
     daily_sum = ZERO
     previous_day = max((day for day in calendar_days if days and day < days[0]), default=None)
-    previous = end_of_year if previous_day == year_anchor else (None, {})
     comparison = common_otc = None
     timeline = []
     exposure_by_day = {}
@@ -615,8 +616,15 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     for day in prior_days:
         snapshot, positions = timeline_day(day)
         capture_day(day, snapshot, positions, plan.get(day, {}))
-    direction_revisions = [entry[1] for entry in plan.get(year_anchor, {}).values()]
-    for index, day in enumerate(days):
+    previous = previous_close
+    if (use_interval and previous_day == opening_day and previous[0]
+            and previous[0]["totals"]["otc_total"] is not None):
+        interval_baseline = previous[0]
+        interval_anchors = {group: (opening_day, previous[1], ZERO) for group in GROUPS}
+        if opening_day[:4] == year:
+            interval_account = rows.get(opening_day, {})
+    direction_revisions = [entry[1] for day in prior_days for entry in plan.get(day, {}).values()]
+    for day in days:
         snapshot, positions = timeline_day(day)
         revisions = plan.get(day, {}) if snapshot else {}
         positions = capture_day(day, snapshot, positions, revisions)
@@ -643,7 +651,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                 interval = {"pnl": period_pnl(cumulative, account_pnl), "notes": interval_notes,
                             "anchor_date": interval_baseline["date"], "otc_anchor_dates": starts,
                             "account_pnl_source": account_source}
-        daily_roll = first_of_year[1] if not index and first_of_year[0] else None
+        daily_roll = first_of_year[1] if day == first_trading_day and first_of_year[0] else None
         daily = period_comparison(snapshot, previous[0], positions, previous[1], rollover_positions=daily_roll,
                                   account_value=account.get("net_pnl"), verified_steps=verified_steps)
         if revisions:
@@ -653,7 +661,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                                    rollover_positions=first_of_year[1] if first_of_year[0] else None,
                                    account_value=account.get("ytd_net_pnl"))
         for label, section, anchor_day, anchor, rollover in (
-            ("当日", daily, previous_day, previous[0], first_of_year[0] if not index else None),
+            ("当日", daily, previous_day, previous[0], first_of_year[0] if daily_roll is not None else None),
             ("年内累计", annual, year_anchor, end_of_year[0], first_of_year[0]),
         ):
             section.update(anchor_date=anchor_day, anchor=anchor, rollover=rollover)
@@ -662,8 +670,8 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
             if section["pnl"]["on_exchange_hedge"] is None:
                 section["notes"].append(f"{day} 5524 的{label}净盈亏缺项。")
         if not first_of_year[0] and first_trading_day:
-            if first_trading_day < HISTORY_START:
-                annual["notes"].append(f"开年首个交易日 {first_trading_day} 早于历史补查起点 {HISTORY_START}。")
+            if first_trading_day not in history_days:
+                annual["notes"].append(f"开年首个交易日 {first_trading_day} 不在本次估值范围。")
             else:
                 annual["notes"].append(f"年内累计缺开年首个交易日估值日报 {first_trading_day}。")
         timeline.append({"date": day, "daily": daily["pnl"], "ytd": annual["pnl"],
@@ -690,7 +698,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                 "daily_total_days": sum(row["daily"]["business_total"] is not None for row in timeline),
                 "ytd_total_days": sum(row["ytd"]["business_total"] is not None for row in timeline),
                 "interval_total_days": sum(row["interval"] is not None and row["interval"]["business_total"] is not None
-                                           for row in timeline), "history_start": HISTORY_START}
+                                           for row in timeline), "history_start": chart_start, "opening_date": opening_day}
     report = {"schema_version": 6, "requested_date": swap.get("requested_date"),
               "valuation_date": swap["date"], "source_date": swap.get("source_date"), "currency": "CNY",
               "source": None if not swap["date"] else {"path": swap["path"], "sheet": VALUATION_SHEET,
@@ -712,18 +720,18 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                      for day in chart_days(calendar_days, chart_start)]
     sources_through = {"account": through,
                        "swap": max((day for day, values in exposure_by_day.items() if values is not None), default=None)}
+    annual_exposure = [row for row in exposure_rows if row["day"] >= views["annual"][0]]
     chart_info = {"start": chart_start, "sources_through": sources_through, "profit": {}}
     for scope, name in (("annual", CHART_NAME), ("history", HISTORY_CHART_NAME)):
         start, chart_rows = views[scope]
-        write_index_enhancement_chart(outputs / name, chart_rows, start=start, scope=scope, sources=sources_through)
+        write_index_enhancement_chart(outputs / name, chart_rows, start=start, scope=scope, sources=sources_through,
+                                      exposure_rows=annual_exposure if scope == "annual" else None)
         latest_profit = latest_row(chart_rows, "daily")
         chart_info["profit"][scope] = {"start": start, "latest": latest_profit["day"] if latest_profit else None,
                                       "rows": stored_rows(chart_rows), "sha256": sha256(outputs / name)}
-    exposure_path = outputs / EXPOSURE_CHART_NAME
-    write_exposure_chart(exposure_path, exposure_rows, start=chart_start, sources=sources_through)
-    latest_exposure = latest_row(exposure_rows, "net", "single_side")
+    latest_exposure = latest_row(annual_exposure, "net", "single_side")
     chart_info["exposure"] = {"latest": latest_exposure["day"] if latest_exposure else None,
-                              "rows": stored_rows(exposure_rows), "sha256": sha256(exposure_path)}
+                              "rows": stored_rows(exposure_rows)}
     report["reporting"] = chart_info
     report["chart_sha256"] = chart_info["profit"]["annual"]["sha256"]
     atomic_json(outputs / REPORT_NAME, report)
@@ -735,5 +743,5 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
           f"总收益可画当日 {coverage['daily_total_days']} 日、年内累计 {coverage['ytd_total_days']} 日、"
           f"区间累计 {coverage['interval_total_days']} 日。", flush=True)
     print(f"指数增强收益图：{outputs / CHART_NAME}、{outputs / HISTORY_CHART_NAME}。", flush=True)
-    print(f"5524 敞口占比图：{exposure_path}，共同交易日 {chart_info['exposure']['latest'] or '待补'}。", flush=True)
+    print(f"指数增强敞口共同交易日 {chart_info['exposure']['latest'] or '待补'}。", flush=True)
     return report

@@ -94,7 +94,7 @@ class DailyReportTests(unittest.TestCase):
 
     def test_full_run_generates_strategy_workbook_and_chart_after_account_series(self):
         from account_daily_pnl.business_charts import write_strategy_chart
-        from account_daily_pnl.index_enhancement import EXPOSURE_CHART_NAME, HISTORY_CHART_NAME as INDEX_HISTORY
+        from account_daily_pnl.index_enhancement import HISTORY_CHART_NAME as INDEX_HISTORY
         from account_daily_pnl.strategy_pnl import DESK, ETF, FUTURES, INDEX_ETF, STOCK
         from account_daily_pnl.strategy_reconciliation import BOOK_NAME, CHART_NAME, HISTORY_CHART_NAME
         from account_daily_pnl.test_strategy_pnl import make_report
@@ -144,7 +144,7 @@ class DailyReportTests(unittest.TestCase):
         manifest = app.read_json(result)
         mail = manifest["mail"]
         self.assertEqual(mail["subject"], "业务收益分拆 汇总-2025-12-30")
-        self.assertEqual(len(mail["attachments"]), 8)
+        self.assertEqual(len(mail["attachments"]), 3)
         image = manifest["mail"]["attachments"][1]
         self.assertEqual(image["content_id"], "strategy-pnl@daily")
         self.assertTrue(image["also_attach"])
@@ -152,10 +152,9 @@ class DailyReportTests(unittest.TestCase):
         index_image = mail["attachments"][2]
         self.assertEqual(index_image["content_id"], "index-enhancement@daily")
         self.assertEqual(index_image["sha256"], sha256(self.outputs / INDEX_CHART))
-        exposure = mail["attachments"][3]
-        self.assertEqual(exposure["content_id"], "index-exposure@daily")
-        self.assertEqual(exposure["sha256"], sha256(self.outputs / EXPOSURE_CHART_NAME))
-        self.assertEqual([Path(item["path"]).name for item in mail["attachments"][4:6]], [HISTORY_CHART_NAME, INDEX_HISTORY])
+        for name in (HISTORY_CHART_NAME, INDEX_HISTORY):
+            self.assertTrue((self.outputs / name).is_file())
+        self.assertIn("5524 敞口", mail["html_body"])
         self.assertLess(mail["html_body"].index("cid:strategy-pnl"), mail["html_body"].index("cid:index-enhancement"))
         self.assertIn("账户收益截至 2025-12-31，策略台对账截至 2025-12-30", log.getvalue())
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], "2025-12-31")
@@ -242,10 +241,14 @@ class DailyReportTests(unittest.TestCase):
         atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-01",
                                                   "additional_charts": {name: sha256(self.outputs / name) for name in names}})
         report = create_manifest(self.outputs)
-        self.assertEqual(len(report["mail"]["attachments"]), 10)
-        self.assertCountEqual([Path(x["path"]).name for x in report["mail"]["attachments"][4:]], names)
+        self.assertEqual(len(report["mail"]["attachments"]), 8)
+        history_names = {views["history"] for views in CHARTS.values()}
+        self.assertCountEqual([Path(x["path"]).name for x in report["mail"]["attachments"][4:]],
+                              set(names) - history_names)
         self.assertEqual(create_manifest(self.outputs), report)
-        (self.outputs / names[0]).write_bytes(b"modified")
+        (self.outputs / next(iter(history_names))).write_bytes(b"modified local-only image")
+        self.assertEqual(create_manifest(self.outputs), report)
+        (self.outputs / next(name for name in names if name not in history_names)).write_bytes(b"modified")
         with self.assertRaisesRegex(ValueError, "报表发生变化"):
             create_manifest(self.outputs)
 
@@ -286,7 +289,7 @@ class DailyReportTests(unittest.TestCase):
             book.active.title = "累积盈亏统计"
             book.active["B3"] = date.fromisoformat(stamp)
             book.active.append(())
-            book.active.append(("交易台", "当日收入", "利息成本", "净利润"))
+            book.active.append(("交易台", "当日收入", "利息总成本", "净利润"))
             for desk in DESKS:
                 book.active.append((desk, value, 2, value - 2))
             book.save(folder / f"盈亏统计_{stamp}_linear_real.xlsx")
@@ -357,13 +360,17 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(set(info["additional_charts"]), expected)
         manifest = app.read_json(result)["mail"]
         images = [a for a in manifest["attachments"] if a["path"].endswith(".png")]
-        self.assertEqual(len(images), 13)
-        self.assertEqual(len({a["content_id"] for a in images}), 13)
+        self.assertEqual(len(images), 6)
+        self.assertEqual(len({a["content_id"] for a in images}), 6)
         for a in images:
             self.assertEqual(manifest["html_body"].count(f'cid:{a["content_id"]}"'), 1)
             self.assertTrue(a["also_attach"])
-        self.assertTrue(expected.issubset({Path(a["path"]).name for a in manifest["attachments"]}))
-        for name in expected:
+        sent = {Path(a["path"]).name for a in images}
+        self.assertTrue({views["annual"] for views in CHARTS.values()} <= sent)
+        self.assertTrue({f"{desk}收益.png" for desk in DESKS} <= sent)
+        local_only = {views["history"] for views in CHARTS.values()} | info["account_charts"].keys()
+        self.assertFalse(sent & local_only)
+        for name in expected | local_only:
             self.assertEqual((self.outputs / name).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
     def test_workbench_output_is_published_only_after_successful_full_run(self):

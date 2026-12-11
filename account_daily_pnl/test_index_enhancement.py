@@ -10,7 +10,7 @@ from shared_data.io import atomic_json, sha256
 
 from .baseline import BASE_DAY
 from .index_enhancement import (
-    CHART_NAME, EXPOSURE_CHART_NAME, HISTORY_CHART_NAME, REVISION_COLUMNS,
+    CHART_NAME, HISTORY_CHART_NAME, REVISION_COLUMNS,
     period_comparison, publish_index_enhancement, read_archived_snapshot, read_snapshot,
 )
 from .index_positions import MARKET, POSITION_FIELDS, daily_index_exposure, snapshot_positions
@@ -165,6 +165,8 @@ class IndexEnhancementTests(unittest.TestCase):
             reports.append(self.report(day, [short, long], columns=columns))
         latest = reports[-1]
         paths = {report["date"]: Path(report["path"]) for report in reports}
+        older = self.report("2026-11-27", [])
+        paths[older["date"]] = Path(older["path"])
         through = days[-2]
         atomic_json(self.root / SERIES_FILENAME, {
             "schema_version": 1, "baseline_date": BASE_DAY, "currency": "CNY", "through": through,
@@ -173,9 +175,14 @@ class IndexEnhancementTests(unittest.TestCase):
         })
         exchange = {"IC2612.CFE": AccountPosition(1, 0, 75000, 0, 200, 6, 0)}
         positions = {day: {"5524": exchange} for day in days[:-1]}
-        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
-            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days,
+        with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])) as check:
+            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=[older["date"], *days],
                                                account_positions=positions)
+        self.assertEqual(set(check.call_args.args[1]), set(days[:5]))
+        self.assertNotIn(older["date"], report["history_sources"])
+        self.assertEqual(report["coverage"]["opening_date"], days[0])
+        self.assertEqual(report["timeline"][0]["daily"]["business_total"], "20.00")
+        self.assertEqual(report["timeline"][0]["interval"]["business_total"], "20.00")
         reporting = report["reporting"]
         self.assertEqual(reporting["sources_through"], {"account": through, "swap": latest["date"]})
         self.assertEqual(reporting["start"], "2026-12-01")
@@ -192,8 +199,12 @@ class IndexEnhancementTests(unittest.TestCase):
                                                  "ratio": str(Decimal(-25000) / Decimal(600000))})
         self.assertTrue(all(row["ratio"] is None for row in ratio_chart["rows"][-2:]))
         self.assertEqual(exposure_ratio_5524({}, exchange), {"net": Decimal(75000), "single_side": Decimal(0), "ratio": None})
-        for name in (CHART_NAME, HISTORY_CHART_NAME, EXPOSURE_CHART_NAME):
-            self.assertEqual((self.root / name).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        annual_image = (self.root / CHART_NAME).read_bytes()
+        history_image = (self.root / HISTORY_CHART_NAME).read_bytes()
+        for image in (annual_image, history_image):
+            self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertGreater(int.from_bytes(annual_image[20:24], "big"), int.from_bytes(history_image[20:24], "big"))
+        self.assertFalse((self.root / "5524敞口占比.png").exists())
 
     def test_annual_profit_restarts_at_year_boundary_and_history_keeps_unfilled_gap(self):
         days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-31", "2027-01-04"]
@@ -207,7 +218,7 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual([(row["daily"], row["cumulative"], row["cumulative_difference"]) for row in history],
                          [(10, 10, 4), (None, None, 4), (-12, None, 3), (3, None, 1)])
 
-    def test_history_starts_march_four_and_interval_keeps_missing_dates_blank(self):
+    def test_custom_history_keeps_missing_opening_and_daily_dates_blank(self):
         days = ["2025-12-31", "2026-01-05", "2026-03-03", "2026-03-04", "2026-03-05", "2026-03-06",
                 "2026-03-09", "2026-03-10"]
 
@@ -215,7 +226,7 @@ class IndexEnhancementTests(unittest.TestCase):
             return self.report(day, [row("A", "000852.SH", values=(0, 0, customer, 0)),
                                      row("H", "000852.SH", "多头", "收取", desk="量化交易台1", values=(hedge, 0, 0, 0))])
 
-        older = workbook(days[2], -1000, 0)
+        older = workbook(days[1], -1000, 0)
         base = workbook(days[3], 100, -20)
         first_gain = workbook(days[4], 130, -25)
         after_gap = workbook(days[6], 170, -35)
@@ -229,11 +240,11 @@ class IndexEnhancementTests(unittest.TestCase):
         atomic_json(self.root / SERIES_FILENAME, {"schema_version": 1, "baseline_date": BASE_DAY,
                                                  "currency": "CNY", "through": latest["date"], "rows": rows})
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])) as checked:
-            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days)
-        self.assertEqual(set(checked.call_args.args[1]), set(days[3:]))
+            report = publish_index_enhancement(self.root, self.root, latest, calendar_days=days, chart_start=days[3])
+        self.assertEqual(set(checked.call_args.args[1]), set(days[2:]))
         self.assertEqual(report["interval_baseline"]["sha256"], base["sha256"])
         self.assertNotIn(older["date"], report["history_sources"])
-        self.assertEqual(report["coverage"]["missing_reports"], [days[5]])
+        self.assertEqual(report["coverage"]["missing_reports"], [days[2], days[5]])
         timeline = report["timeline"]
         self.assertEqual([entry["date"] for entry in timeline], days[3:])
         self.assertIsNone(timeline[0]["daily"]["business_total"])
@@ -282,7 +293,7 @@ class IndexEnhancementTests(unittest.TestCase):
         atomic_json(self.root / SERIES_FILENAME, {"schema_version": 1, "baseline_date": BASE_DAY,
                                                  "currency": "CNY", "through": dates[-1], "rows": rows})
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
-            report = publish_index_enhancement(self.root, self.root, unresolved, calendar_days=dates)
+            report = publish_index_enhancement(self.root, self.root, unresolved, calendar_days=dates, chart_start=dates[0])
 
         after = report["timeline"][2]
         self.assertEqual(after["interval_otc_anchor_dates"]["otc_hedge"], dates[1])
@@ -331,15 +342,15 @@ class IndexEnhancementTests(unittest.TestCase):
         audit = ContractAudit(days[:3], days[2])
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
             report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache,
-                                               chart_start=days[2], contract_audit=audit)
+                                               chart_start=days[1], contract_audit=audit)
             with patch("account_daily_pnl.index_enhancement.read_revision_rows") as read:
                 rerun = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache,
-                                                  chart_start=days[2])
+                                                  chart_start=days[1])
             read.assert_not_called()
         self.assertEqual([entry["daily"]["customer"] for entry in report["timeline"]],
-                         [None, "-11.00", "-19.00", "10.00", "0.00"])
+                         ["-11.00", "-19.00", "10.00", "0.00"])
         self.assertEqual([entry["interval"]["business_total"] for entry in report["timeline"]],
-                         ["0.00", "-6.00", "-20.00", "-5.00", "0.00"])
+                         ["-6.00", "-20.00", "-5.00", "0.00"])
         self.assertEqual(rerun["direction_revisions"], report["direction_revisions"])
         self.assertEqual(rerun["exposure_by_day"], report["exposure_by_day"])
         short = report["exposure_by_day"][days[1]]["000852.SH"]["空头"]
@@ -436,7 +447,7 @@ class IndexEnhancementTests(unittest.TestCase):
                  EARNINGS_COLUMNS[2]: -20, EARNINGS_COLUMNS[3]: 40}
         days, sources, paths = self.direction_history(changes={"2026-11-26": final})
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
-            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days)
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, chart_start=days[0])
         self.assertEqual([entry["daily"]["customer"] for entry in report["timeline"]],
                          [None, "0.00", "0.00", "0.00", "0.00"])
         self.assertEqual([(item["date"], item["correction_date"], item["to_group"])
@@ -448,7 +459,7 @@ class IndexEnhancementTests(unittest.TestCase):
         days, sources, paths = self.direction_history(changes=changes)
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
             report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, chart_start=days[1])
-        self.assertEqual([row["daily"]["otc_hedge"] for row in report["timeline"][1:]], ["0.00"] * 4)
+        self.assertEqual([row["daily"]["otc_hedge"] for row in report["timeline"]], ["0.00"] * 4)
         self.assertEqual([item["to_group"] for item in report["direction_revisions"]], [None, None])
         futures = report["exposure_components"][days[2]]["otc_futures"]["000852.SH"]
         self.assertEqual(futures["多头"][0], "0")
@@ -457,7 +468,7 @@ class IndexEnhancementTests(unittest.TestCase):
     def test_newer_swap_can_restate_history_when_account_has_lagged(self):
         days, sources, paths = self.direction_history(account_through="2026-11-24")
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
-            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days)
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, chart_start=days[0])
         self.assertEqual(report["comparison"]["date"], days[2])
         self.assertEqual(report["comparison"]["daily"]["pnl"]["customer"], "-19.00")
         self.assertEqual(report["timeline"][-1]["date"], days[2])
@@ -466,7 +477,7 @@ class IndexEnhancementTests(unittest.TestCase):
     def test_direction_correction_stays_pending_when_economic_terms_changed_in_history(self):
         days, sources, paths = self.direction_history(changes={"2026-11-23": {"当日平仓/结算数量": 1}})
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
-            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days)
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, chart_start=days[0])
         self.assertEqual(report["direction_revisions"], [])
         self.assertIsNone(report["timeline"][3]["daily"]["customer"])
         self.assertIsNone(report["comparison"]["interval"]["pnl"]["customer"])

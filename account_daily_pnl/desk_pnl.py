@@ -25,8 +25,7 @@ COLUMNS = ("报表日", "日收益（元）", "日利息成本（元）", "累�
 FIELDS = {
     "income_daily": ("当日收入", "每日收入", "当日收益", "日收益", "当日交易收入", "当日交易收益"),
     "income_total": ("累计收入", "累积收入", "累计收益", "累积收益", "总收入", "收入", "交易收入"),
-    "interest_daily": ("当日利息成本", "每日利息成本", "当日资金成本", "日利息成本", "当日利息费用", "当日利息支出"),
-    "interest_total": ("累计利息成本", "累积利息成本", "利息成本", "累计资金成本", "资金成本", "利息费用", "利息支出"),
+    "interest_total": ("利息总成本",),
     "net_daily": ("当日净利润", "每日净利润", "日净利润"),
     "net_total": ("净利润", "累计净利润", "累积净利润"),
 }
@@ -77,7 +76,7 @@ def cached_summary(path, day, cache_root):
     target = cache_root / f"{day}.json"
     try:
         cached = json.loads(target.read_text(encoding="utf-8"), object_hook=decode)
-        if cached["version"] == 1 and cached["identity"] == identity:
+        if cached["version"] == 2 and cached["identity"] == identity:
             return cached["desks"]
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         pass
@@ -85,7 +84,7 @@ def cached_summary(path, day, cache_root):
     after = path.stat()
     if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ReportError("读取期间盈亏统计日报发生变化。")
-    atomic_json(target, encode({"version": 1, "identity": identity, "desks": desks}))
+    atomic_json(target, encode({"version": 2, "identity": identity, "desks": desks}))
     return desks
 
 

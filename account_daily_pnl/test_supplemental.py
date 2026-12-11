@@ -107,9 +107,9 @@ class SupplementalTests(unittest.TestCase):
             sheet.title = "累积盈亏统计"
             sheet["B3"] = date.fromisoformat(day)
             sheet.append(())
-            sheet.append(("交易台", "当日收入", "利息成本", "净利润"))
+            sheet.append(("交易台", "当日收入", "利息总成本", "净利润", "当日利息成本", "利息成本"))
             for desk in DESKS:
-                sheet.append((desk, *values))
+                sheet.append((desk, *values, 1000, 2000))
             book.save(folder / f"盈亏统计_{day}_linear_real.xlsx")
             book.close()
         calendar = [anchor, first, missing, last]
