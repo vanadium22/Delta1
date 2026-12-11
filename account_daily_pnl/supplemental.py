@@ -100,13 +100,15 @@ def strategy_account_table(root, facts, calendar, start, config, no_wind):
     return "2602每日收益", ACCOUNT_COLUMNS, rows
 
 
-def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state, *, allocation_tables=()):
+def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state, *,
+                         allocation_tables=(), contract_tables=()):
     from .business_charts import write_desk_profit_chart
+    from .contract_audit import typed_cell
     from .desk_pnl import desk_tables
 
     desks = desk_tables(repo, calendar, REPORTING_START, cache_root=root / "desk_pnl_cache")
     tables = [strategy_account_table(root, facts, calendar, REPORTING_START, config, no_wind),
-              *desks, *allocation_tables]
+              *desks, *allocation_tables, *contract_tables]
     formats = {field: "#,##0.00" for _, columns, _ in tables for field in columns if "（元）" in field}
     for _, columns, _ in allocation_tables:
         for field in columns:
@@ -115,10 +117,11 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
             elif any(word in field for word in ("数量", "敞口", "价格", "昨收", "收盘", "成交价", "尚需对冲")):
                 formats[field] = "#,##0.####"
     path = outputs / BOOK_NAME
-    fingerprint = digest([(name, columns, [(day.isoformat(), *row) for day, *row in rows])
+    fingerprint = digest([(name, columns, [tuple(typed_cell(value) for value in row) for row in rows])
                           for name, columns, rows in tables])
     if report_state.get("_supplemental") != fingerprint or not path.is_file():
-        write_book(path, tables, number_formats=formats, filter_sheets={title for title, _, _ in tables})
+        write_book(path, tables, number_formats=formats, filter_sheets={title for title, _, _ in tables},
+                   column_widths={"源文件": 41, "业务核查": 58})
         report_state["_supplemental"] = fingerprint
     print(f"补充业务收益：{path}", flush=True)
     charts = {}

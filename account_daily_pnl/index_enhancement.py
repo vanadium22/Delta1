@@ -456,7 +456,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
 
 
 def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_root=None, local_only=False,
-                              chart_start=REPORTING_START, account_positions=None):
+                              chart_start=REPORTING_START, account_positions=None, contract_audit=None):
     from .business_charts import write_exposure_chart, write_index_enhancement_chart
     from .position_reconciliation import exposure_ratio_5524
 
@@ -539,6 +539,9 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
             notes.append(f"{day} 方向更正证据读取待核：{exc}")
         previous_raw = raw
     plan = revision_plan(verified, rules, notes, cache_root)
+    if contract_audit is not None:
+        contract_audit.revisions = {day: {key: entry[1] for key, entry in revisions.items()}
+                                    for day, revisions in plan.items()}
     if year_anchor in plan:
         snapshot, positions = end_of_year
         end_of_year = snapshot, positions | {key: entry[0] for key, entry in plan[year_anchor].items()}
@@ -568,6 +571,11 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
             daily = period_comparison(snapshot, previous_close[0], positions, previous_close[1],
                                       rollover_positions=positions, account_value=rows.get(day, {}).get("net_pnl"))
             chart_daily[day] = decimal_value(daily["pnl"]["business_total"])
+            if contract_audit is not None and snapshot:
+                contract_audit.capture(day, GROUPS, positions, previous_close[1] if previous_close[0] else None,
+                                       rollover=True)
+                contract_audit.index_hedge[day] = (
+                    decimal_value(daily["pnl"]["on_exchange_hedge"]), rows.get(day, {}).get("pnl_source"))
         previous_close = snapshot, positions
         return positions
 

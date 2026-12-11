@@ -1,4 +1,5 @@
 from decimal import Decimal
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -291,12 +292,17 @@ class IndexEnhancementTests(unittest.TestCase):
         return days, sources, paths
 
     def test_direction_correction_restates_each_historical_day_and_reuses_cached_evidence(self):
+        from .contract_audit import ContractAudit
+
         days, sources, paths = self.direction_history()
         cache = self.root / "cache"
+        audit = ContractAudit(days, days[2])
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
-            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache)
+            report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache,
+                                               chart_start=days[2], contract_audit=audit)
             with patch("account_daily_pnl.index_enhancement.read_revision_rows") as read:
-                rerun = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache)
+                rerun = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache,
+                                                  chart_start=days[2])
             read.assert_not_called()
         self.assertEqual([entry["daily"]["customer"] for entry in report["timeline"]],
                          [None, "-11.00", "-19.00", "10.00", "0.00"])
@@ -310,6 +316,15 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual([(item["date"], item["correction_date"], item["row"], item["correction_row"])
                           for item in report["direction_revisions"]], [(day, days[3], 4, 4) for day in days[1:3]])
         self.assertEqual(report["history_sources"][days[1]]["sha256"], sha256(paths[days[1]]))
+        tables = {name: (columns, rows) for name, columns, rows in audit.tables(report["history_sources"], cache / "audit")}
+        cols, raw = tables["指增合约原表"]
+        source = next(r for r in raw if r[0].isoformat() == days[2] and r[cols.index("合约编号")] == "RESTATED")
+        self.assertEqual(source[cols.index("我方资产方向")], "多头")
+        self.assertTrue(any(r[0].isoformat() == days[1] and r[cols.index("合约编号")] == "RESTATED" for r in raw))
+        _, calculated = tables["指增合约计算"]
+        revised = next(r for r in calculated if r[0].isoformat() == days[2] and r[3] == "RESTATED")
+        self.assertEqual((revised[6:10], revised[10:14], revised[18]),
+                         (("空头", "支付", 10, -19), (0, 0, -9, -10), date.fromisoformat(days[3])))
 
     def test_all_indexes_require_matching_asset_and_rate_directions(self):
         columns = (*VALUATION_COLUMNS, *POSITION_FIELDS)

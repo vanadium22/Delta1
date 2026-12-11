@@ -1,6 +1,6 @@
 {
   "module": "account_daily_pnl",
-  "release_date": "2026-12-10",
+  "release_date": "2026-12-11",
   "release_stage": "company-acceptance",
   "performance_outputs": ["逐交易日统计.xlsx", "历史至今_账户收益.png", "目标年_账户收益.png"],
   "baseline": "2025-12-29",
@@ -34,6 +34,7 @@
   "daily_checkpoint": {"file": "daily_cache.json", "schema_version": 3},
   "flow_account_policy": {"listed_stocks_and_etfs": "2602", "futures": "BCT tradeAccount"},
   "supplemental_pnl": {"workbook": "补充业务收益.xlsx", "start": "2026-12-01", "sheets": ["2602每日收益", "境内指数互换台", "境内期权对冲台", "业务归属日汇总", "业务敞口明细", "2602逐笔归属"], "etf_overrides": "index_etf_classification"},
+  "daily_contract_audit": {"source_sheet": "存续合约估值", "sheets": ["指增合约原表", "指增合约计算", "融券合约原表", "融券合约计算", "客户建仓合约原表", "客户建仓合约计算"], "start": "uses business_chart_start", "cache": "swap_contract_audit_cache"},
   "swap_hedge_attribution": {"account": "2602", "basis": "eligible actual fills and signed underlying exposure", "cache": "swap_business_cache/attribution", "inline_report_images": 13},
   "supplemental_charts": ["境内指数互换台收益.png", "境内期权对冲台收益.png"],
   "swap_business_pnl": {"source_sheet": "存续合约估值", "outputs": ["融券收益_年内.png", "融券收益_历史.png", "客户建仓收益_年内.png", "客户建仓收益_历史.png"], "chart_start": "uses business_chart_start", "report_key": "index_enhancement_pnl.json/swap_business", "cache": "swap_business_cache"},

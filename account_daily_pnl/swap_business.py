@@ -139,7 +139,7 @@ def cached_snapshot(source, target):
     return records, issues, counts, exposure
 
 
-def daily_changes(calendar, start, sources, cache_root):
+def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None):
     days = chart_days(calendar, start)
     amounts = {group: {} for group in METRICS}
     trace = {}
@@ -164,6 +164,9 @@ def daily_changes(calendar, start, sources, cache_root):
         if exposure is not None:
             detail["exposure"] = exposure
         detail["notes"] = dict.fromkeys(METRICS, "缺相邻前一交易日报。") | issues
+        reported = current
+        baseline = None
+        rollover = False
         if previous is not None:
             old_day, opening, old_issues = previous
             rollover = old_day[:4] != day[:4]
@@ -171,6 +174,7 @@ def daily_changes(calendar, start, sources, cache_root):
                 current = current | {key: row for key, row in opening.items() if key not in current
                                      and row[0] and row[0] not in old_issues and row[1]}
             if old_day == prev_session:
+                baseline = opening
                 changes, _, notes = otc_changes(current, opening, rollover_positions=current if rollover else None,
                                                metrics=METRICS)
                 for group in METRICS:
@@ -196,17 +200,22 @@ def daily_changes(calendar, start, sources, cache_root):
                     detail["asset_pnl"][code] = {g: str(v) if v is not None and changes[g] is not None else None
                                                  for g, v in asset_changes.items()}
                 detail["notes"] = notes | old_issues | issues
+        if contract_audit is not None and day >= start:
+            contract_audit.capture(day, METRICS, current, baseline, rollover=rollover,
+                                   notes=detail["notes"], reported=reported)
         previous = day, current, issues
     return amounts, trace
 
 
-def publish_swap_business(outputs, calendar, start, sources, cache_root, *, accounts, tables):
+def publish_swap_business(outputs, calendar, start, sources, cache_root, *, accounts, tables, contract_audit=None):
     from .business_charts import write_swap_business_chart
     from .hedge_attribution import attribute
 
-    otc, trace = daily_changes(calendar, start, sources, cache_root)
+    otc, trace = daily_changes(calendar, start, sources, cache_root, contract_audit=contract_audit)
     amounts, audit = attribute(calendar, start, trace, otc, accounts, cache_root / "attribution")
     tables.extend(audit)
+    if contract_audit is not None:
+        contract_audit.add_cash_hedges(audit)
     groups, charts = {}, {}
     for group, title in METRICS.items():
         groups[group] = {}

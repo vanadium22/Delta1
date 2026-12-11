@@ -423,19 +423,23 @@ def run(args, root, outputs, now):
         chart_start=chart_start if not (args.only_day or args.skip_strategy) else REPORTING_START,
     )
     if not (args.only_day or args.skip_strategy):
+        from .contract_audit import ContractAudit
         from .index_enhancement import HISTORY_START, REPORT_NAME, publish_index_enhancement
 
+        contract_audit = ContractAudit(report_calendar, max(chart_start, HISTORY_START))
         index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
                                                  cache_root=root / "index_enhancement_cache",
                                                  local_only=args.no_download or not swap.get("source_date"),
-                                                 chart_start=chart_start, account_positions=positions)
+                                                 chart_start=chart_start, account_positions=positions,
+                                                 contract_audit=contract_audit)
         tables = []
         charts = {}
-        if any(day >= max(chart_start, HISTORY_START) for day in report_calendar):
+        if contract_audit.days:
             from .swap_business import publish_swap_business
 
             other = publish_swap_business(outputs, report_calendar, chart_start, index_report["history_sources"],
-                                          root / "swap_business_cache", accounts=business["cash_days"], tables=tables)
+                                          root / "swap_business_cache", accounts=business["cash_days"], tables=tables,
+                                          contract_audit=contract_audit)
             index_report["swap_business"] = other
             charts.update(other["charts"])
         if tables or any(day >= REPORTING_START for day in report_calendar):
@@ -443,8 +447,11 @@ def run(args, root, outputs, now):
 
             state_path = root / "reports.json"
             report_state = read_json(state_path, {})
+            contract_tables = (contract_audit.tables(index_report["history_sources"], root / "swap_contract_audit_cache")
+                               if contract_audit.days else [])
             charts.update(publish_supplemental(REPO, root, outputs, report_calendar, business["facts"], config,
-                                              args.no_wind, report_state, allocation_tables=tables))
+                                              args.no_wind, report_state, allocation_tables=tables,
+                                              contract_tables=contract_tables))
             atomic_json(state_path, report_state)
         index_report["account_charts"] = business["account_charts"]
         index_report["additional_charts"] = charts

@@ -257,6 +257,7 @@ class DailyReportTests(unittest.TestCase):
         from account_daily_pnl.test_index_enhancement import row
         from account_daily_pnl.test_strategy_pnl import make_report
         from account_daily_pnl.test_swap_report import make_swap
+        from account_daily_pnl.swap_report import VALUATION_COLUMNS
 
         prior, day, target = "2026-11-30", "2026-12-01", "2026-12-02"
         strategy = self.root / "strategy-source"
@@ -272,9 +273,12 @@ class DailyReportTests(unittest.TestCase):
                 {"tradingDate": stamp, "instrumentId": "600001.SH", "currencyCode": "CNY",
                  "instrumentQuote": 98, "netPosition": -3 if stamp == day else 0},
             ])
-            swaps[stamp] = make_swap(self.root / "swap-source", stamp, rows=[
-                row("A", "510300.SH", "多头", "收取", name="指数ETF", values=(value, 2, -1, 5)),
-                row("B", "600001.SH", "多头", "支付", values=(0, 0, value, -2))])
+            swaps[stamp] = make_swap(self.root / "swap-source", stamp, columns=(*VALUATION_COLUMNS, "源合同备注", "源日期"), rows=[
+                {**row("A", "510300.SH", "多头", "收取", name="指数ETF", values=(value, 2, -1, 5)),
+                 "源合同备注": "源明细001", "源日期": datetime(2026, 12, 10, 9, 30)},
+                row("B", "600001.SH", "多头", "支付", values=(0, 0, value, -2)),
+                row("C", "000852.SH", "空头", "支付", values=(value, 1, 2, 3)),
+                row("D", "000905.SH", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value / 2, 0))])
             folder = pnl_archive / stamp
             folder.mkdir(parents=True)
             book = Workbook()
@@ -298,6 +302,10 @@ class DailyReportTests(unittest.TestCase):
               patch("account_daily_pnl.desk_pnl.Settings"),
               patch("account_daily_pnl.desk_pnl.archive_path", return_value=pnl_archive)):
             self.assertEqual(app.main(args), 0)
+            first_checksum = sha256(self.outputs / "补充业务收益.xlsx")
+            with patch("account_daily_pnl.contract_audit.load_workbook", side_effect=AssertionError("应复用原表缓存")):
+                self.assertEqual(app.main(args), 0)
+            self.assertEqual(first_checksum, sha256(self.outputs / "补充业务收益.xlsx"))
         info = app.read_json(self.outputs / INDEX_REPORT)
         series = info["swap_business"]["groups"]["lending"]["history"]
         self.assertEqual(series["latest"], day)
@@ -312,6 +320,24 @@ class DailyReportTests(unittest.TestCase):
                 self.assertEqual((check[1], check[2], check[3], check[4], check[-1]), ("客户建仓收益", 18, 5, 23, 23))
                 self.assertEqual(list(book["2602逐笔归属"].values)[1][2:9],
                                  ("hedge", "10:00:00", "TRADE", "客户建仓收益", -3, 100, 299))
+                for business, expected in (("指增", 27), ("融券", 18), ("客户建仓", 23)):
+                    raw = book[f"{business}合约原表"]
+                    calc = book[f"{business}合约计算"]
+                    head, *rows = list(calc.values)
+                    self.assertEqual(len(head), 21)
+                    self.assertEqual(sum(r[9] for r in rows if r[0].date().isoformat() == day and r[9] is not None), expected)
+                    self.assertTrue(all(r[9] is None for r in rows if r[0].date().isoformat() == target))
+                    self.assertEqual(head[3:10], ("合约编号", "标的代码", "标的名称", "我方资产方向", "我方利率方向",
+                                                 "标的名义数量", "当日收益（元）"))
+                    raw_header, anchor, *_ = list(raw.values)
+                    self.assertEqual(raw_header[7:], (*VALUATION_COLUMNS, "源合同备注", "源日期"))
+                    self.assertEqual((anchor[0].date().isoformat(), anchor[6]), (prior, "起算前日基准"))
+                row_a = list(book["融券合约原表"].values)[2]
+                self.assertEqual(row_a[5], 3)
+                self.assertEqual(row_a[-2:], ("源明细001", datetime(2026, 12, 10, 9, 30)))
+                _, index_client, index_hedge, *_ = list(book["指增合约计算"].values)
+                self.assertEqual((index_client[3], index_client[9], index_client[16:18]), ("C", 18, (5, 5)))
+                self.assertEqual((index_hedge[3], index_hedge[9]), ("D", 9))
             finally:
                 book.close()
         expected = {name for views in CHARTS.values() for name in views.values()} | {f"{desk}收益.png" for desk in DESKS}
