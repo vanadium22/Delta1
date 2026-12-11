@@ -16,11 +16,12 @@
   "browser_shutdown": "stop after the last app tab closes, with a grace period for reloads",
   "import_revisions": "supersedes prior batch and retains its audit record",
   "snapshot_rebalance": "hold positions without updates; residual changes priced at the close; late trades recompute returns",
-  "missing_close": {"security_carry_weight_limit": 0.01, "benchmark_carry": false},
+  "missing_close": {"security_carry_weight_limit": 0.03, "below_limit": true, "weight_base": "securities_market_value", "benchmark_carry": false},
   "ddb_diagnostic_entry": "python -m index_tracking_error ddb-check",
   "ddb_vpn_trigger": "manual DDB sync with an unreachable DDB endpoint",
   "ddb_shared_cache": "runtime/ddb_quotes.sqlite3",
   "ddb_sync_progress": "reused, downloaded, remaining, and missing security and trading dates",
+  "ddb_idle_timeout_seconds_after_connect": 90,
   "connection_settings": {"entry": "连接设置", "storage": "runtime/connections/", "protection": "Windows current-user DPAPI"},
   "ddb_stock_daily_source": {
     "from": "2026-11-10",

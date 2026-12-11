@@ -17,6 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 CHINA = timezone(timedelta(hours=8))
 CODE = re.compile(r"\d{6}\.(SH|SZ|CSI)")
 DDB_SESSION_BATCH = 30
+DDB_NO_PROGRESS_SECONDS = 90
+
+
+class DDBSyncPaused(ValueError):
+    pass
 
 
 def china_now():
@@ -50,34 +55,44 @@ def connection_defaults():
     return (connection if connection.is_file() else company, str(sdk) if sdk.is_file() else console_python())
 
 
-def stream_worker(process, arguments, on_batch, timeout):
+def stream_worker(process, arguments, on_batch, timeout, *, query_idle=DDB_NO_PROGRESS_SECONDS):
     messages = SimpleQueue()
 
     def read_output():
         try:
             for line in process.stdout:
-                if line.startswith(("TRACK_BATCH ", "TRACK_RESULT ")):
+                if line.startswith(("TRACK_QUERY ", "TRACK_BATCH ", "TRACK_RESULT ")):
                     messages.put(line)
         finally:
             messages.put(None)
 
     deadline = monotonic() + timeout
+    query_deadline = None
     reader = Thread(target=read_output, daemon=True)
     reader.start()
     try:
         process.stdin.write(json.dumps({**arguments, "stream_batches": True}))
         process.stdin.close()
         while True:
-            line = messages.get(timeout=max(0, deadline - monotonic()))
+            next_deadline = min(deadline, query_deadline) if query_deadline is not None else deadline
+            wait = next_deadline - monotonic()
+            if wait <= 0:
+                raise Empty
+            line = messages.get(timeout=wait)
             if line is None:
                 raise StopIteration
             marker, data = line.split(" ", 1)
+            if marker == "TRACK_QUERY":
+                query_deadline = monotonic() + query_idle
+                continue
             payload = json.loads(data)
             if marker == "TRACK_RESULT":
-                process.wait(timeout=max(0, deadline - monotonic()))
                 return payload
-            on_batch(payload)
+            if on_batch(payload):
+                query_deadline = monotonic() + query_idle
     except Empty:
+        if query_deadline is not None and query_deadline <= deadline:
+            raise DDBSyncPaused(f"连续 {query_idle:g} 秒未收到新的有效日线，已保留本次下载。可手动用 Wind 补齐或下次继续同步。") from None
         raise subprocess.TimeoutExpired(process.args, timeout) from None
     finally:
         if process.poll() is None:
@@ -114,6 +129,8 @@ def run_worker(python, mode, arguments, *, timeout=150, owner=None, on_batch=Non
                         raise
                     line = next(line for line in reversed(output.splitlines()) if line.startswith("TRACK_RESULT "))
                     payload = json.loads(line.removeprefix("TRACK_RESULT "))
+    except DDBSyncPaused:
+        raise
     except subprocess.TimeoutExpired:
         raise ValueError("行情请求超时，已保留既有行情") from None
     except (OSError, ValueError, StopIteration):
@@ -232,7 +249,8 @@ def ddb_requests(benchmark, stocks, days, requests):
             raise ValueError("DDB 分批证券超出同步范围")
 
 
-def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None, requests=None, on_batch=None):
+def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None, requests=None,
+             on_batch=None, on_connected=None):
     import numpy as np
     from dashboard.marketdata.ddb_connection import app_endpoint
     from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError
@@ -248,6 +266,8 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
     output = []
     try:
         client = connect_ddb(profile, None if profile_endpoint else app_endpoint({}), vpn_profile)
+        if on_connected is not None:
+            on_connected()
         for asset, symbols, requested_days in ddb_requests(benchmark, stocks, days, requests):
             for source, sessions in grouped_dates(asset, symbols[0], requested_days):
                 client.bind(source, symbols[0])
@@ -367,6 +387,7 @@ def main():
                 def send_batch(rows):
                     print("TRACK_BATCH " + json.dumps(rows, ensure_ascii=False, allow_nan=False), flush=True)
                 request["on_batch"] = send_batch
+                request["on_connected"] = lambda: print("TRACK_QUERY {}", flush=True)
             rows = ddb_rows(local_path(request.pop("profile")), **request)
         else:
             rows = wind_rows(mode, **request)

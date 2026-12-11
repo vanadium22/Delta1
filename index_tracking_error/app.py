@@ -104,7 +104,7 @@ def sync_ddb(config, index, stocks, days, *, force, allow_vpn, job):
     plan = download.requests()
     if plan:
         def save(rows):
-            download.save_batch(rows, partial(store.store_quotes, shared))
+            return download.save_batch(rows, partial(store.store_quotes, shared))
 
         arguments = ddb_arguments(config, index, stocks, days, allow_vpn)
         arguments["requests"] = plan

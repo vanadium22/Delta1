@@ -305,7 +305,7 @@ class SharedDDBTest(TestCase):
                         ["600519.SH", "000333.SZ"], self.day)))
         self.assertEqual(len(store.state(old, self.benchmark, self.day)["quotes"]), 2)
 
-    def test_async_batch_progress_failure_and_retry_keep_committed_quotes(self):
+    def test_async_pause_and_retry_keep_committed_quotes(self):
         first_batch = Event()
         finish = Event()
 
@@ -315,7 +315,7 @@ class SharedDDBTest(TestCase):
             first_batch.set()
             if not finish.wait(3):
                 raise AssertionError("test did not release worker")
-            raise ValueError("测试断线")
+            raise market.DDBSyncPaused("测试期间没有收到新的有效日线")
 
         basket = self.basket("进度篮子", ["600519.SH"])
         self.app.config["MARKET_RUNNER"] = interrupted
@@ -335,13 +335,14 @@ class SharedDDBTest(TestCase):
         deadline = monotonic() + 3
         while self.client.get(path).json["stage"] == "downloading" and monotonic() < deadline:
             sleep(.01)
-        failed = self.client.get(path).json
-        self.assertEqual((failed["stage"], failed["downloaded"], failed["error"]), ("failed", 1, "测试断线"))
+        paused = self.client.get(path).json
+        self.assertEqual((paused["stage"], paused["downloaded"], paused["error"]),
+                         ("paused", 1, "测试期间没有收到新的有效日线"))
         self.app.config["MARKET_RUNNER"] = self.runner
         retried = self.sync(basket).json
-        self.assertEqual((retried["reused"], retried["downloaded"], retried["remaining"]), (1, failed["remaining"], 0))
+        self.assertEqual((retried["reused"], retried["downloaded"], retried["remaining"]), (1, paused["remaining"], 0))
         index_request = next(item for item in self.calls[-1]["requests"] if item["asset"] == "index")
-        self.assertEqual(index_request["days"], failed["index_missing"])
+        self.assertEqual(index_request["days"], paused["index_missing"])
 
 
 class TrackingMathTest(TestCase):
@@ -402,6 +403,45 @@ class MarketRoutingTest(TestCase):
             payload = market.stream_worker(process, {}, batches.append, timeout=5)
         self.assertEqual(payload, {"error": "source"})
         self.assertEqual(batches, [[{"close": 10}]])
+
+    def test_ddb_empty_batches_do_not_keep_a_stalled_worker_alive(self):
+        script = """
+import json, sys, time
+json.load(sys.stdin)
+time.sleep(.25)
+print('TRACK_QUERY {}', flush=True)
+print('TRACK_BATCH [{"close":10}]', flush=True)
+for _ in range(60):
+    print('TRACK_BATCH []', flush=True)
+    time.sleep(.03)
+"""
+        saved = []
+
+        def save(rows):
+            saved.extend(rows)
+            return len(rows)
+
+        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, encoding="utf8") as process:
+            with self.assertRaisesRegex(market.DDBSyncPaused, "未收到新的有效日线"):
+                market.stream_worker(process, {}, save, timeout=5, query_idle=.2)
+        self.assertEqual(saved, [{"close": 10}])
+        self.assertIsNotNone(process.returncode)
+
+    def test_a_new_valid_batch_extends_the_ddb_query_deadline(self):
+        script = """
+import json, sys, time
+json.load(sys.stdin)
+print('TRACK_QUERY {}', flush=True)
+time.sleep(.36)
+print('TRACK_BATCH [{}]', flush=True)
+time.sleep(.36)
+print('TRACK_RESULT {"rows":[]}', flush=True)
+"""
+        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, encoding="utf8") as process:
+            payload = market.stream_worker(process, {}, len, timeout=5, query_idle=.65)
+        self.assertEqual(payload, {"rows": []})
 
     def test_stock_uses_pkey_for_recent_dates_and_keeps_the_legacy_history(self):
         groups = list(market.grouped_dates("stock", "600519.SH", ["2026-11-09", "2026-11-10", "2026-12-08"]))
@@ -643,6 +683,56 @@ class ReplayAndCloseRebalanceTest(TestCase):
         self.assertIsNone(summary["te"])
         self.assertIsNone(summary["excess"])
         self.assertIsNotNone(summary["portfolio_return"])
+
+    def test_strict_three_percent_combines_missing_securities_without_diluting_by_cash(self):
+        days = ["2026-12-04", "2026-12-07", "2026-12-08"]
+        main, first, second, index = "600519.SH", "512000.SH", "000333.SZ", "000300.SH"
+        for missing_total in (29, 30, 31):
+            with self.subTest(missing_total=missing_total):
+                data = {"snapshots": [{"day": days[0], "cash": 50000, "rows": [
+                    {"symbol": main, "quantity": 1000 - missing_total},
+                    {"symbol": first, "quantity": 15}, {"symbol": second, "quantity": missing_total - 15},
+                ]}], "trades": [], "quotes": [
+                    *[quote("stock", main, day, 1) for day in days],
+                    *[quote("stock", code, day, 1) for code in (first, second) for day in (days[0], days[2])],
+                    *[quote("index", index, day, price) for day, price in zip(days, [4000, 4010, 4011], strict=True)],
+                ]}
+                actual = analytics.simulation(data, index, days, "")
+                replay = analytics.history_replay(data, index, days, days[1], days[-1])
+                if missing_total < 30:
+                    self.assertEqual(actual[1]["portfolio"], 0)
+                    self.assertIn("2.90%", actual[1]["issues"][0])
+                    self.assertIsNotNone(analytics.actual_window(actual, days[1], days[-1])["te"])
+                    self.assertIsNotNone(replay["te"])
+                    self.assertEqual(replay["carry_days"], 1)
+                else:
+                    self.assertIsNone(actual[1]["portfolio"])
+                    self.assertIsNone(replay["daily"][0]["portfolio"])
+                    self.assertIn("达到 3% 上限", actual[1]["issues"][0])
+                    self.assertIn("达到 3% 上限", replay["daily"][0]["issues"][0])
+        data["quotes"] = [row for row in data["quotes"] if row["symbol"] != first or row["day"] != days[0]]
+        replay = analytics.history_replay(data, index, days, days[1], days[-1])
+        self.assertIsNone(replay["daily"][0]["portfolio"])
+        self.assertFalse(replay["daily"][0]["carried"])
+
+    def test_missing_weight_uses_remaining_shares_after_a_priced_sale(self):
+        days = ["2026-12-07", "2026-12-08"]
+        main, small, index = "600519.SH", "512000.SH", "000300.SH"
+        data = {"snapshots": [{"day": days[0], "cash": 0, "rows": [
+            {"symbol": main, "quantity": 950}, {"symbol": small, "quantity": 50},
+        ]}], "trades": [{"date": days[1], "symbol": small, "side": "sell", "quantity": 30, "price": 1, "fee": 0}],
+            "quotes": [quote("stock", small, days[0], 1), *[quote("stock", main, day, 1) for day in days],
+                       *[quote("index", index, day, 4000) for day in days]]}
+        result = analytics.simulation(data, index, days, "")[1]
+        self.assertEqual(result["carried"], [small])
+        self.assertAlmostEqual(result["portfolio"], 0)
+        data["trades"] = []
+        data["snapshots"].append({"day": days[1], "cash": None, "rows": [
+            {"symbol": main, "quantity": 950}, {"symbol": small, "quantity": 20},
+        ]})
+        result = analytics.simulation(data, index, days, "")[1]
+        self.assertFalse(result["carried"])
+        self.assertIsNone(result["portfolio"])
 
     def test_late_actual_trades_reprice_a_previously_estimated_rebalance(self):
         days = ["2026-12-04", "2026-12-07"]

@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from threading import Lock, Thread
 from uuid import uuid4
 
+from .market import DDBSyncPaused
+
 
 def quote_key(row):
     return row["asset"], row["symbol"], row["day"]
@@ -55,12 +57,13 @@ class DDBDownload:
         with self.lock:
             eligible = [row for row in rows if row["day"] in self.pending.get((row["asset"], row["symbol"]), ())]
         if not eligible:
-            return
+            return 0
         store_rows(eligible)
         with self.lock:
             matched = self._record(eligible)
             self.downloaded += len(matched)
             self.index_rows += sum(asset == "index" for asset, _, _ in matched)
+            return len(matched)
 
     def requests(self):
         groups = defaultdict(list)
@@ -108,9 +111,9 @@ class DDBJob:
             self.download = download
             self.stage = "downloading"
 
-    def finish(self, error=""):
+    def finish(self, stage, error):
         with self.lock:
-            self.stage = "failed" if error else "finished"
+            self.stage = stage
             self.error = error
 
     def snapshot(self):
@@ -158,16 +161,20 @@ class DDBJobs:
         return job
 
     def _run(self, job, run):
+        stage = "finished"
         failure = ""
         try:
             run(job=job)
+        except DDBSyncPaused as error:
+            stage, failure = "paused", str(error)
         except ValueError as error:
-            failure = str(error)
+            stage, failure = "failed", str(error)
         except Exception as error:
+            stage = "failed"
             failure = f"DDB 同步遇到异常（{type(error).__name__}），已保留已下载的行情"
         finally:
             self.gate.release()
-            job.finish(failure)
+            job.finish(stage, failure)
 
     def find(self, identifier):
         with self.lock:

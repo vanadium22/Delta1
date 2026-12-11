@@ -1,7 +1,7 @@
 """Portfolio accounting, aligned daily tracking and order-size estimates."""
 
 from collections import defaultdict
-from math import floor, fsum, prod, sqrt
+from math import floor, fsum, isclose, prod, sqrt
 from statistics import stdev
 
 
@@ -29,7 +29,22 @@ def current_positions(data):
     return {key: value for key, value in positions.items() if value}
 
 
-MISSING_WEIGHT_LIMIT = 0.01
+MISSING_WEIGHT_LIMIT = 0.03
+
+
+def can_carry(weight):
+    return weight is not None and weight < MISSING_WEIGHT_LIMIT and not isclose(
+        weight, MISSING_WEIGHT_LIMIT, rel_tol=1e-12
+    )
+
+
+def carry_note(count, weight):
+    return f"{count} 只证券合计占证券市值 {weight:.2%}，沿用最近收盘价"
+
+
+def missing_note(count, weight):
+    suffix = f"，相关市值占比 {weight:.2%}，达到 {MISSING_WEIGHT_LIMIT:.0%} 上限" if weight is not None else ""
+    return f"{count} 只证券缺有效收盘价{suffix}"
 
 
 def stock_observations(quotes, before):
@@ -43,17 +58,21 @@ def stock_observations(quotes, before):
     return daily, latest
 
 
-def valuation_marks(observed, latest, quantities):
-    marks = {code: observed[code]["close"] for code in quantities if code in observed}
-    absent = sorted(set(quantities) - marks.keys())
+def valuation_marks(observed, latest, holdings, settlements=None):
+    needed = {code: abs(size) for code, size in holdings.items()}
+    for code, size in (settlements or {}).items():
+        needed[code] = max(needed.get(code, 0), size)
+    marks = {code: observed[code]["close"] for code in needed if code in observed}
+    absent = sorted(needed.keys() - marks.keys())
     if not absent or any(code not in latest for code in absent):
-        return marks, [], absent
-    carried_value = fsum(abs(quantities[code]) * latest[code] for code in absent)
-    observed_value = fsum(abs(quantities[code]) * price for code, price in marks.items())
-    if not observed_value or carried_value > (observed_value + carried_value) * MISSING_WEIGHT_LIMIT:
-        return marks, [], absent
+        return marks, [], absent, None
+    carried_value = fsum(needed[code] * latest[code] for code in absent)
+    securities_value = fsum(abs(size) * (marks.get(code) or latest[code]) for code, size in holdings.items())
+    weight = carried_value / securities_value if securities_value else None
+    if not can_carry(weight):
+        return marks, [], absent, weight
     marks.update((code, latest[code]) for code in absent)
-    return marks, absent, []
+    return marks, absent, [], weight
 
 
 def reference_adjustments(positions, observed, prior_observed):
@@ -92,13 +111,21 @@ def simulation(data, benchmark, days, coverage):
             continue
         actual = quantities(checkpoint["rows"]) if checkpoint else {}
         day_trades = trades[day] if started else []
-        exposure = {code: abs(quantity) for code, quantity in positions.items()}
+        traded = positions.copy()
+        settlements = {}
         for trade in day_trades:
             code = trade["symbol"]
-            exposure[code] = exposure.get(code, 0) + trade["quantity"]
-        for code, quantity in actual.items():
-            exposure[code] = max(exposure.get(code, 0), abs(quantity))
-        marks, carry, _ = valuation_marks(observed, latest, exposure)
+            shares = trade["quantity"] if trade["side"] == "buy" else -trade["quantity"]
+            traded[code] = traded.get(code, 0) + shares
+            if trade.get("price") is None:
+                settlements[code] = settlements.get(code, 0) + abs(shares)
+        traded = {code: size for code, size in traded.items() if size}
+        if checkpoint:
+            for code in traded.keys() | actual.keys():
+                difference = abs(actual.get(code, 0) - traded.get(code, 0))
+                if difference:
+                    settlements[code] = max(settlements.get(code, 0), difference)
+        marks, carry, _, carry_weight = valuation_marks(observed, latest, actual if checkpoint else traded, settlements)
         latest.update((code, row["close"]) for code, row in observed.items())
         issues = []
         inferred_flow = 0.0
@@ -129,9 +156,8 @@ def simulation(data, benchmark, days, coverage):
                     else:
                         price_basis = "最近收盘价" if code in carry else "收盘价"
                         issues.append(f"缺成交价，采用{price_basis}计算")
-                positions[code] = positions.get(code, 0) + shares
                 cash = cash - shares * cost - trade["fee"] if cash is not None and cost else None
-            positions = {code: size for code, size in positions.items() if size}
+            positions = traded
             recorded_cash = checkpoint["cash"] if checkpoint else None
             if adjustments and cash is not None and (recorded_cash is None or positions != actual):
                 cash += fsum(adjustments)
@@ -178,11 +204,11 @@ def simulation(data, benchmark, days, coverage):
         equity = None
         missing = sorted(code for code in positions if code not in marks)
         if carry:
-            issues.append(f"{len(carry)} 只小仓位证券沿用最近收盘价")
+            issues.append(carry_note(len(carry), carry_weight))
         if any(size < 0 for size in positions.values()):
             issues.append("卖出数量超出已知持仓，请补充相应日期之前的持仓或流水")
         elif missing:
-            issues.append(f"{len(missing)} 只持仓缺有效收盘价")
+            issues.append(missing_note(len(missing), carry_weight))
         elif cash is None:
             issues.append("缺可计算的现金余额")
         else:
@@ -272,13 +298,14 @@ def history_replay(data, benchmark, days, start, end):
         result["issue"] = "导入有效持仓并同步历史行情后进行回放"
         return result
     observations, anchor_prior = stock_observations(quote, end)
-    anchor, anchor_carry, missing = valuation_marks(observations[end], anchor_prior, positions)
+    anchor, anchor_carry, missing, anchor_weight = valuation_marks(observations[end], anchor_prior, positions)
     if missing or any(shares < 0 for shares in positions.values()):
-        result["issue"] = f"权重估值日有 {len(missing)} 只持仓缺价" if missing else "当前持仓出现负股数，请核对"
+        result["issue"] = "权重估值日有 " + missing_note(len(missing), anchor_weight) if missing else "当前持仓出现负股数，请核对"
         return result
     values = {code: shares * anchor[code] for code, shares in positions.items()}
     cash = latest["cash"] if not after_snapshot else None
-    basis = fsum(values.values()) + (cash or 0.0)
+    securities_value = fsum(values.values())
+    basis = securities_value + (cash or 0.0)
     if basis <= 0:
         result["issue"] = "当前持仓市值不足以计算权重"
         return result
@@ -307,13 +334,14 @@ def history_replay(data, benchmark, days, start, end):
                 missing.append(code)
         latest.update((code, record["close"]) for code, record in observations[day].items())
         issues = []
-        if carry and fsum(weights[code] for code in carry) > MISSING_WEIGHT_LIMIT:
+        carry_weight = fsum(values[code] for code in carry) / securities_value if carry and not missing else None
+        if carry and not can_carry(carry_weight):
             missing.extend(carry)
             carry = []
         if missing:
-            issues.append(f"{len(missing)} 只证券缺有效收盘价")
+            issues.append(missing_note(len(missing), carry_weight))
         if carry:
-            issues.append(f"{len(carry)} 只小仓位证券沿用最近收盘价")
+            issues.append(carry_note(len(carry), carry_weight))
         if not current_index or not previous_index:
             issues.append("指数缺相邻日行情")
         portfolio = None if missing else fsum(changes)

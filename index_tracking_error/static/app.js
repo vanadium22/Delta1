@@ -544,12 +544,13 @@ function renderDdbProgress(job) {
     meter.value = job.covered;
   } else meter.removeAttribute("value");
   const state = job.stage === "preparing" ? "正在核对共享缓存" : job.stage === "downloading" ? "同步中"
-    : job.stage === "failed" ? "同步中断" : job.remaining ? "同步结束，仍有缺项" : "同步完成";
+    : job.stage === "paused" ? "下载已暂停" : job.stage === "failed" ? "同步中断"
+      : job.remaining ? "同步结束，仍有缺项" : "同步完成";
   const counts = countsReady ? `共需 ${format(job.expected)} 条 · 已复用 ${format(job.reused)} 条 · 本次已下载 ${format(job.downloaded)} 条 · 还缺 ${format(job.remaining)} 条` : "";
   status("ddb-counts", counts ? `${state} · ${counts}` : state, job.stage === "failed");
   const breakdown = job.remaining ? `指数缺 ${format(job.index_missing.length)} 个交易日，${format(job.stocks_missing)} 只股票或 ETF 有缺项。` : "";
   status("ddb-gap-summary", [breakdown, job.error].filter(Boolean).join(" "), Boolean(
-    job.error || (job.stage === "finished" && job.index_missing?.length)
+    job.stage === "failed" || (["finished", "paused"].includes(job.stage) && job.index_missing?.length)
   ));
   const details = byId("ddb-gaps");
   details.hidden = !job.remaining;
