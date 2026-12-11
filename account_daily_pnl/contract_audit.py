@@ -128,24 +128,24 @@ class ContractAudit:
     def __init__(self, calendar, start):
         dates = sorted(set(calendar))
         self.days = {day: prior for prior, day in zip([None, *dates], dates) if day >= start}
+        self.day = None
         self.lines = {}
-        self.reported = {}
         self.revisions = {}
         self.notes = {}
         self.index_hedge = {}
         self.cash_hedges = defaultdict(list)
 
-    def capture(self, day, groups, current, opening, *, rollover, notes=None, reported=None):
-        if day not in self.days:
+    def select(self, sources):
+        self.day = max(self.days.keys() & sources.keys(), default=None)
+
+    def capture(self, day, groups, current, opening, *, rollover, notes=None, reported=None, prior_reported=None):
+        if day != self.day:
             return
         groups = tuple(groups)
-        prior = self.days[day]
         reported = current if reported is None else reported
         active = {key for key, record in reported.items() if record[0] in groups}
-        previous_active = self.reported.pop((prior, groups), None)
-        if previous_active is None:
-            previous_active = {key for key, record in (opening or {}).items() if record[0] in groups}
-        self.reported[day, groups] = active
+        prior_reported = (opening or {}) if prior_reported is None else prior_reported
+        previous_active = {key for key, record in prior_reported.items() if record[0] in groups}
         if notes is None and opening is not None:
             _, _, notes = otc_changes(current, opening, rollover_positions=current if rollover else None,
                                       metrics=dict.fromkeys(groups, "本业务"))
@@ -165,7 +165,7 @@ class ContractAudit:
                                                      "实际净现金流", "2602归属收益")]
         for row in rows:
             day, code, name, opening, closing, cash, pnl = (row[i] for i in indexes)
-            if name in groups and (opening or closing or cash or pnl):
+            if day.isoformat() == self.day and name in groups and (opening or closing or cash or pnl):
                 self.cash_hedges[day.isoformat(), groups[name]].append((code, closing, pnl))
 
     def tables(self, sources, cache_root):
@@ -175,7 +175,7 @@ class ContractAudit:
         failures = {}
         traced = {(day, line.key) for (day, _), lines in self.lines.items() for line in lines}
         traced.update((self.days[day], key) for day, key in tuple(traced))
-        needed = (set(self.days) | set(self.days.values())) & sources.keys()
+        needed = {self.day, self.days.get(self.day)} & sources.keys()
         for day in sorted(needed):
             source = sources[day]
             try:
@@ -185,9 +185,9 @@ class ContractAudit:
                 continue
             cols = valuation_columns(iter((header,)))
             keys = column_keys(header)
-            source_columns.update(dict.fromkeys(keys))
+            if day == self.day:
+                source_columns.update(dict.fromkeys(keys))
             filename = Path(source["path"]).name
-            purpose = "当日估值" if day in self.days else "起算前日基准"
             for n, cells in entries:
                 row = {field: cells[index] if index < len(cells) else None for field, index in cols.items()}
                 code = label(row["标的物代码"]).upper()
@@ -198,18 +198,21 @@ class ContractAudit:
                 revision = self.revisions.get(day, {}).get(key)
                 if (day, key) in traced:
                     meta.setdefault((day, key), (n, row))
-                for bucket in dict.fromkeys((group, revision["to_group"] if revision else None)):
-                    if bucket:
-                        raw[bucket].append((date.fromisoformat(day), filename, n, purpose, dict(zip(keys, cells))))
+                if day == self.day:
+                    for bucket in dict.fromkeys((group, revision["to_group"] if revision else None)):
+                        if bucket:
+                            raw[bucket].append((date.fromisoformat(day), filename, n, dict(zip(keys, cells))))
 
         tables = []
         for business, groups in BUSINESSES.items():
             source_table, computed = [], []
             for group, part in groups.items():
-                for day, filename, n, purpose, cells in raw[group]:
-                    source_table.append((day, business, part, filename, VALUATION_SHEET, n, purpose,
+                for day, filename, n, cells in raw[group]:
+                    source_table.append((day, business, part, filename, VALUATION_SHEET, n, "当日估值",
                                          *(cells.get(k) for k in source_columns)))
-            for day, prior in self.days.items():
+            if self.day:
+                day = self.day
+                prior = self.days[day]
                 date_cell = date.fromisoformat(day)
                 previous_day = date.fromisoformat(prior) if prior else None
                 for group, part in groups.items():

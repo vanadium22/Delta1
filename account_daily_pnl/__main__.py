@@ -443,12 +443,19 @@ def run(args, root, outputs, now):
             index_report["swap_business"] = other
             charts.update(other["charts"])
         if tables or any(day >= REPORTING_START for day in report_calendar):
+            from .index_exposure import exposure_table, index_profit_table
             from .supplemental import publish_supplemental
 
             state_path = root / "reports.json"
             report_state = read_json(state_path, {})
             contract_tables = (contract_audit.tables(index_report["history_sources"], root / "swap_contract_audit_cache")
                                if contract_audit.days else [])
+            if contract_audit.days:
+                tables.extend([
+                    index_profit_table(report_calendar, chart_start, index_report["business_daily"]),
+                    exposure_table(report_calendar, chart_start, index_report["exposure_components"],
+                                   positions, root, config, args.no_wind),
+                ])
             charts.update(publish_supplemental(REPO, root, outputs, report_calendar, business["facts"], config,
                                               args.no_wind, report_state, allocation_tables=tables,
                                               contract_tables=contract_tables))

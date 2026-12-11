@@ -116,6 +116,7 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
                 formats[field] = "#,##0.00"
             elif any(word in field for word in ("数量", "敞口", "价格", "昨收", "收盘", "成交价", "尚需对冲")):
                 formats[field] = "#,##0.####"
+    formats.update({"折算数量（指数单位）": "#,##0.######", "指数收盘点位": "#,##0.0000", "5524手数": "#,##0"})
     path = outputs / BOOK_NAME
     fingerprint = digest([(name, columns, [tuple(typed_cell(value) for value in row) for row in rows])
                           for name, columns, rows in tables])

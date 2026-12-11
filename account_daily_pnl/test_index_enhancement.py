@@ -296,7 +296,7 @@ class IndexEnhancementTests(unittest.TestCase):
 
         days, sources, paths = self.direction_history()
         cache = self.root / "cache"
-        audit = ContractAudit(days, days[2])
+        audit = ContractAudit(days[:3], days[2])
         with patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(paths, [])):
             report = publish_index_enhancement(self.root, self.root, sources[-1], calendar_days=days, cache_root=cache,
                                                chart_start=days[2], contract_audit=audit)
@@ -320,11 +320,12 @@ class IndexEnhancementTests(unittest.TestCase):
         cols, raw = tables["指增合约原表"]
         source = next(r for r in raw if r[0].isoformat() == days[2] and r[cols.index("合约编号")] == "RESTATED")
         self.assertEqual(source[cols.index("我方资产方向")], "多头")
-        self.assertTrue(any(r[0].isoformat() == days[1] and r[cols.index("合约编号")] == "RESTATED" for r in raw))
+        self.assertEqual({r[0].isoformat() for r in raw}, {days[2]})
         _, calculated = tables["指增合约计算"]
         revised = next(r for r in calculated if r[0].isoformat() == days[2] and r[3] == "RESTATED")
         self.assertEqual((revised[6:10], revised[10:14], revised[18]),
                          (("空头", "支付", 10, -19), (0, 0, -9, -10), date.fromisoformat(days[3])))
+        self.assertEqual(revised[16:18], (4, 4))
 
     def test_all_indexes_require_matching_asset_and_rate_directions(self):
         columns = (*VALUATION_COLUMNS, *POSITION_FIELDS)
@@ -350,6 +351,53 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(result["000852.SH"]["空头"], ["2000", "1000", "11000000", "3"])
         missing = daily_index_exposure(snapshot_positions(current, {}), None, after["date"])
         self.assertIsNone(missing["921446.CSI"]["多头"][3])
+
+    def test_index_sheet_separates_sources_and_both_exposure_measures(self):
+        from .index_exposure import exposure_table
+        from .index_positions import INDEX_QUOTE_FIELDS, split_index_exposure
+
+        prior, day, pending = "2026-12-08", "2026-12-09", "2026-12-10"
+        columns = (*VALUATION_COLUMNS, *POSITION_FIELDS, *INDEX_QUOTE_FIELDS)
+        code = "000852.SH"
+
+        def positions(stamp, offset):
+            fields = {"行情获取日期": stamp, "标的估值价格": 6000, "标的乘数": 1}
+            return [
+                {**row("L", code, "多头", "收取", name="中证1000", quantity=70000, values=(0, 0, 10 + offset, 0)),
+                 **fields, MARKET: 420000000},
+                {**row("S", code, name="中证1000", quantity=120000, values=(0, 0, 20 + offset * 2, 0)),
+                 **fields, MARKET: 720000000},
+                {**row("F", "IM2612.CFE", "多头", "收取", quantity=3, values=(0, 0, 5 + offset * 3, 0)),
+                 "标的乘数": 200, MARKET: 3612000},
+                {**row("ETF", "000510.SH", name="某指数ETF"), **fields, MARKET: 99},
+            ]
+
+        old, new = [read_snapshot(self.report(stamp, positions(stamp, offset), columns=columns))[0]
+                    for stamp, offset in ((prior, 0), (day, 1))]
+        self.assertEqual(new["index_closes"], {code: "6000"})
+        split = split_index_exposure(snapshot_positions(new, {}), snapshot_positions(old, {}), day)
+        components = {day: {**split, "index_closes": new["index_closes"], "has_prior": True}}
+        exchange = {"IM2612.CFE": AccountPosition(244, 0, Decimal(296704000), 0, 200, 12, 0)}
+        accounts = {day: {"5524": exchange}, pending: {"5524": exchange}}
+        with patch("account_daily_pnl.index_exposure.resolve", return_value=({}, [])) as lookup:
+            _, _, rows = exposure_table([prior, day, pending], day, components, accounts, self.root, {}, True)
+        lookup.assert_called_once()
+        self.assertEqual(lookup.call_args.args[0], {(pending, code)})
+        by_source = {(r[0].isoformat(), r[3], r[4]): r for r in rows}
+        self.assertEqual(set(r[1] for r in rows), {code})
+        self.assertEqual(by_source[day, "指数本身", "多头"][6:12],
+                         (70000, 6000, "互换日报同日指数估值价", 420000000, 420000000, 1))
+        self.assertEqual(by_source[day, "指数本身", "空头"][6:12],
+                         (-120000, 6000, "互换日报同日指数估值价", -720000000, -720000000, 2))
+        self.assertEqual(by_source[day, "场外股指期货", "多头"][6:12],
+                         (600, 6000, "互换日报同日指数估值价", 3600000, 3612000, 3))
+        self.assertEqual(by_source[day, "场内5524", "多头"][5:12],
+                         (244, 48800, 6000, "互换日报同日指数估值价", 292800000, 296704000, 12))
+        self.assertEqual(by_source[day, "合计", "净额"][6:12],
+                         (-600, 6000, "互换日报同日指数估值价", -3600000, 316000, 18))
+        self.assertIsNone(by_source[pending, "场内5524", "多头"][9])
+        self.assertEqual(by_source[pending, "场内5524", "多头"][10], 296704000)
+        self.assertIsNone(by_source[pending, "合计", "净额"][10])
 
     def test_multiple_direction_corrections_use_the_latest_confirmed_direction(self):
         final = {"我方资产方向": "多头", "我方利率方向": "收取", "当日利率收益": 10,

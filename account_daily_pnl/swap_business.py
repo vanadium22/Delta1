@@ -166,15 +166,17 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None):
         detail["notes"] = dict.fromkeys(METRICS, "缺相邻前一交易日报。") | issues
         reported = current
         baseline = None
+        prior_reported = None
         rollover = False
         if previous is not None:
-            old_day, opening, old_issues = previous
+            old_day, opening, old_issues, old_reported = previous
             rollover = old_day[:4] != day[:4]
             if not rollover:
                 current = current | {key: row for key, row in opening.items() if key not in current
                                      and row[0] and row[0] not in old_issues and row[1]}
             if old_day == prev_session:
                 baseline = opening
+                prior_reported = old_reported
                 changes, _, notes = otc_changes(current, opening, rollover_positions=current if rollover else None,
                                                metrics=METRICS)
                 for group in METRICS:
@@ -202,8 +204,8 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None):
                 detail["notes"] = notes | old_issues | issues
         if contract_audit is not None and day >= start:
             contract_audit.capture(day, METRICS, current, baseline, rollover=rollover,
-                                   notes=detail["notes"], reported=reported)
-        previous = day, current, issues
+                                   notes=detail["notes"], reported=reported, prior_reported=prior_reported)
+        previous = day, current, issues, reported
     return amounts, trace
 
 
@@ -212,7 +214,9 @@ def publish_swap_business(outputs, calendar, start, sources, cache_root, *, acco
     from .hedge_attribution import attribute
 
     otc, trace = daily_changes(calendar, start, sources, cache_root, contract_audit=contract_audit)
-    amounts, audit = attribute(calendar, start, trace, otc, accounts, cache_root / "attribution")
+    detail_days = {contract_audit.day} if contract_audit is not None else None
+    amounts, audit = attribute(calendar, start, trace, otc, accounts, cache_root / "attribution",
+                               detail_days=detail_days)
     tables.extend(audit)
     if contract_audit is not None:
         contract_audit.add_cash_hedges(audit)

@@ -202,7 +202,7 @@ def attribution_day(day, before, after, account, state, rebase):
             "exposure_pnl": overnight, "control": control}
 
 
-def attribute(calendar, start, trace, otc, accounts, cache_root):
+def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=None):
     combined = {g: {} for g in METRICS}
     daily, symbols, fills = [], [], []
     state = None
@@ -234,11 +234,12 @@ def attribute(calendar, start, trace, otc, accounts, cache_root):
                     result = attribution_day(day, old, current, cash, state or {}, fresh)
                     atomic_json(path, encode({"inputs": fingerprint, "result": result}))
                 state = result["state"]
-                for row in result["symbols"]:
-                    g = next(g for g, name in NAMES.items() if name == row[2])
-                    asset = decimal_value(trace[day]["asset_pnl"].get(row[1], {}).get(g, ZERO))
-                    symbols.append((*row, asset, total([asset, row[12]])))
-                fills.extend(result["fills"])
+                if detail_days is None or day in detail_days:
+                    for row in result["symbols"]:
+                        g = next(g for g, name in NAMES.items() if name == row[2])
+                        asset = decimal_value(trace[day]["asset_pnl"].get(row[1], {}).get(g, ZERO))
+                        symbols.append((*row, asset, total([asset, row[12]])))
+                    fills.extend(result["fills"])
                 status = "期初按前收敞口估算" if fresh and any(row[5] for row in result["symbols"]) else ""
                 if any(row[2] == NAMES[PENDING] for row in result["symbols"]):
                     status += " 待归属见标的明细"

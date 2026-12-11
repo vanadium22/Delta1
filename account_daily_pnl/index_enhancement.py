@@ -13,7 +13,8 @@ from script_making.downloads import report_day
 from shared_data.io import atomic_json, sha256
 
 from .index_positions import (
-    LONG, SHORT, SWAP_SIDES, POSITION_FIELDS, daily_index_exposure, index_code, index_position, snapshot_positions,
+    INDEX_QUOTE_FIELDS, LONG, SHORT, SWAP_SIDES, POSITION_FIELDS, daily_index_exposure, index_code, index_position,
+    is_direct_index, snapshot_positions, split_index_exposure,
 )
 from .ledger import ZERO, rounded, total
 from .reporting import REPORTING_START, chart_days, latest_row, profit_views, stored_rows
@@ -84,6 +85,7 @@ def read_snapshot(report):
         raise ReportError("估值文件在校验后发生变化，请重新运行。")
     records = {}
     index_positions = {}
+    index_quotes = {}
     issues = []
     duplicates = 0
     internal_shorts = 0
@@ -96,7 +98,8 @@ def read_snapshot(report):
         header = next(rows, ())
         columns = valuation_columns(iter((header,)))
         normalized = tuple(label(value) for value in header)
-        columns.update({field: normalized.index(field) for field in POSITION_FIELDS if normalized.count(field) == 1})
+        columns.update({field: normalized.index(field) for field in (*POSITION_FIELDS, *INDEX_QUOTE_FIELDS)
+                        if normalized.count(field) == 1})
         has_rows = False
         for number, cells in enumerate(rows, 3):
             if not any(cell is not None for cell in cells):
@@ -104,6 +107,11 @@ def read_snapshot(report):
             has_rows = True
             row = {name: cells[index] if index < len(cells) else None for name, index in columns.items()}
             code = label(row["标的物代码"]).upper()
+            if is_direct_index(code, row["标的物名称"]) and label(row["交易货币"]).upper() in {"CNY", "人民币", "RMB"}:
+                quote_day = report_day(row.get("行情获取日期"))
+                quote = decimal_value(row.get("标的估值价格"))
+                if quote_day and quote_day.isoformat() == report["date"] and quote is not None and quote > ZERO:
+                    index_quotes.setdefault(code, set()).add(quote)
             counterparty = label(row["交易对手名称"])
             quant_desk = bool(QUANT_DESK.fullmatch(counterparty))
             group = row_group(row, code, quant_desk)
@@ -167,7 +175,8 @@ def read_snapshot(report):
                 "internal_customer_rows": internal_shorts, "hedge_outside_indexes": hedge_outside_indexes,
                 "amounts": {group: [amount_text(value) for value in values] for group, values in subtotals.items()},
                 "totals": {group: amount_text(total(list(values))) for group, values in subtotals.items()}, "issues": issues,
-                "index_positions": [[*key, *fields] for key, fields in index_positions.items()]}
+                "index_positions": [[*key, *fields] for key, fields in index_positions.items()],
+                "index_closes": {code: str(next(iter(values))) for code, values in index_quotes.items() if len(values) == 1}}
     return snapshot, positions
 
 
@@ -424,7 +433,7 @@ def roll_interval(snapshot, positions, anchors):
     return cumulative, starts, notes, steps
 
 
-def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
+def read_archived_snapshot(path, day, cache_root, *, expected_sha=None, include_index_closes=False):
     path = Path(path).resolve()
     stat = path.stat()
     identity = [str(path), stat.st_size, stat.st_mtime_ns]
@@ -434,6 +443,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None):
             saved = json.loads(cached_file.read_text(encoding="utf-8"))
             snapshot = saved["snapshot"]
             if (saved["version"] == SNAPSHOT_CACHE_VERSION and saved["identity"] == identity and snapshot["date"] == day
+                    and (not include_index_closes or "index_closes" in snapshot)
                     and (expected_sha is None or expected_sha == snapshot["sha256"])):
                 positions = {tuple(key): (None, False, ()) for key in saved["other_keys"]}
                 positions.update({(contract, code): (group, settled, tuple(map(decimal_value, values)))
@@ -502,7 +512,8 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
             return None, {}
         expected = swap["sha256"] if latest_day else verified.get(day, {}).get("sha256")
         try:
-            snapshot, positions = read_archived_snapshot(path, day, cache_root, expected_sha=expected)
+            snapshot, positions = read_archived_snapshot(path, day, cache_root, expected_sha=expected,
+                                                          include_index_closes=day >= chart_start)
         except WORKBOOK_ERRORS as exc:
             unreadable.add(day)
             verified.pop(day, None)
@@ -540,6 +551,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         previous_raw = raw
     plan = revision_plan(verified, rules, notes, cache_root)
     if contract_audit is not None:
+        contract_audit.select(verified)
         contract_audit.revisions = {day: {key: entry[1] for key, entry in revisions.items()}
                                     for day, revisions in plan.items()}
     if year_anchor in plan:
@@ -556,14 +568,22 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
     comparison = common_otc = None
     timeline = []
     exposure_by_day = {}
+    exposure_components = {}
     prior_index_positions = None
     chart_daily = {}
+    daily_business_pnl = {}
     previous_close = None, {}
 
     def capture_day(day, snapshot, positions, revisions):
         nonlocal prior_index_positions, previous_close
         index_positions = snapshot_positions(snapshot, revisions)
         exposure_by_day[day] = daily_index_exposure(index_positions, prior_index_positions, day)
+        if day >= chart_start:
+            exposure_components[day] = {
+                **split_index_exposure(index_positions, prior_index_positions, day),
+                "index_closes": snapshot.get("index_closes", {}) if snapshot else {},
+                "has_prior": prior_index_positions is not None,
+            }
         prior_index_positions = index_positions
         if revisions:
             positions = positions | {key: entry[0] for key, entry in revisions.items()}
@@ -571,7 +591,8 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
             daily = period_comparison(snapshot, previous_close[0], positions, previous_close[1],
                                       rollover_positions=positions, account_value=rows.get(day, {}).get("net_pnl"))
             chart_daily[day] = decimal_value(daily["pnl"]["business_total"])
-            if contract_audit is not None and snapshot:
+            daily_business_pnl[day] = daily
+            if contract_audit is not None and snapshot and day == contract_audit.day:
                 contract_audit.capture(day, GROUPS, positions, previous_close[1] if previous_close[0] else None,
                                        rollover=True)
                 contract_audit.index_hedge[day] = (
@@ -666,6 +687,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
               "customer_indexes": CUSTOMER_INDEXES, "otc": latest, "common_otc": common_otc,
               "comparison": comparison, "interval_baseline": interval_baseline,
               "timeline": timeline, "exposure_by_day": exposure_by_day,
+              "exposure_components": exposure_components, "business_daily": daily_business_pnl,
               "history_sources": verified, "direction_revisions": direction_revisions,
               "coverage": coverage,
               "account": {"id": ACCOUNT_ID, "file": str(path.resolve()), "sha256": fingerprint, "through": through,

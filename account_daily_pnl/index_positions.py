@@ -19,6 +19,7 @@ FACTOR = "标的乘数"
 QUANTITY = "标的名义数量"
 PRINCIPAL = "标的名义本金额"
 POSITION_FIELDS = ("起始日", FACTOR, MARKET)
+INDEX_QUOTE_FIELDS = ("行情获取日期", "标的估值价格")
 
 
 def index_code(code):
@@ -27,6 +28,10 @@ def index_code(code):
     if re.fullmatch(r"(?:000\d{3}\.SH|399\d{3}\.SZ|[A-Z0-9]+\.(?:CSI|WI|CNI))", code):
         return code
     return None
+
+
+def is_direct_index(code, name):
+    return index_code(code) == code and "ETF" not in str(name or "").upper()
 
 
 def decimal_value(value):
@@ -112,3 +117,15 @@ def daily_index_exposure(current, previous, day):
                    for side in SIDES}}
         for index, by_side in values.items()
     }
+
+
+def split_index_exposure(current, previous, day):
+    """Separate the index itself from swaps on listed index futures."""
+    def only(positions, direct):
+        if positions is None:
+            return None
+        return {key: value for key, value in positions.items() if (
+            is_direct_index(key[1], value[0]) if direct else key[1].endswith(".CFE"))}
+
+    return {key: daily_index_exposure(only(current, direct), only(previous, direct), day)
+            for key, direct in (("index", True), ("otc_futures", False))}
