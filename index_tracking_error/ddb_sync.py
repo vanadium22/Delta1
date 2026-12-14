@@ -2,7 +2,8 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
+from time import monotonic
 from uuid import uuid4
 
 from .market import DDBSyncPaused
@@ -97,8 +98,15 @@ class DDBDownload:
 
 
 class DDBJob:
-    def __init__(self, basket, benchmark):
+    def __init__(self, basket, benchmark, source="DDB"):
         self.id = uuid4().hex
+        self.source = source
+        self.cancel = Event()
+        self.started = monotonic()
+        self.ended = None
+        self.current = ""
+        self.completed = self.total = 0
+        self.failures = []
         self.basket = basket
         self.benchmark = benchmark
         self.lock = Lock()
@@ -111,8 +119,18 @@ class DDBJob:
             self.download = download
             self.stage = "downloading"
 
+    def progress(self, *, current="", completed=False, error="", total=None):
+        with self.lock:
+            if total is not None:
+                self.total = total
+            self.current = current
+            self.completed += int(completed)
+            if error:
+                self.failures.append(error)
+
     def finish(self, stage, error):
         with self.lock:
+            self.ended = monotonic()
             self.stage = stage
             self.error = error
 
@@ -120,7 +138,9 @@ class DDBJob:
         with self.lock:
             counts = self.download.snapshot() if self.download else {}
             return {**counts, "id": self.id, "basket": self.basket, "benchmark": self.benchmark,
-                    "stage": self.stage, "error": self.error}
+                    "source": self.source, "elapsed": int((self.ended or monotonic()) - self.started),
+                    "current": self.current, "completed": self.completed, "total": self.total,
+                    "failures": self.failures.copy(), "stage": self.stage, "error": self.error}
 
     def missing(self, offset, limit):
         with self.lock:
@@ -136,7 +156,7 @@ class DDBJobs:
 
     def acquire(self):
         if not self.gate.acquire(blocking=False):
-            raise ValueError("已有 DDB 同步正在运行，请等本次同步结束")
+            raise ValueError("已有行情同步正在运行，请等本次同步结束")
 
     @contextmanager
     def exclusive(self):
@@ -146,10 +166,10 @@ class DDBJobs:
         finally:
             self.gate.release()
 
-    def start(self, basket, benchmark, run):
+    def start(self, basket, benchmark, run, *, source="DDB"):
         self.acquire()
         try:
-            job = DDBJob(basket, benchmark)
+            job = DDBJob(basket, benchmark, source)
             with self.lock:
                 if len(self.jobs) >= 8:
                     del self.jobs[next(iter(self.jobs))]
@@ -171,9 +191,11 @@ class DDBJobs:
             stage, failure = "failed", str(error)
         except Exception as error:
             stage = "failed"
-            failure = f"DDB 同步遇到异常（{type(error).__name__}），已保留已下载的行情"
+            failure = f"{job.source} 同步遇到异常（{type(error).__name__}），已保留已下载的行情"
         finally:
             self.gate.release()
+            if job.cancel.is_set() and job.source == "Wind":
+                stage, failure = "paused", "已停止 Wind 补数，保留已保存的日线。"
             job.finish(stage, failure)
 
     def find(self, identifier):

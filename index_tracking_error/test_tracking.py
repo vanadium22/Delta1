@@ -254,7 +254,7 @@ class ExcelImportTest(TestCase):
 
     def test_legacy_holdings_filter_only_simulations_and_invalidate_caches(self):
         from .app import calendar_days
-        from . import drawdown
+        from .app import cached_closes
         a, b = "000001.SZ", "600519.SH"
         days = calendar_days("2026-10-12", "2026-11-20")
         url = "/api/dashboard?day=2026-11-20&lookback=35"
@@ -270,7 +270,7 @@ class ExcelImportTest(TestCase):
         self.assertIsNone(self.client.get(url).json["opening"])
         held = self.preview("holdings", excel(("仓", [["证券代码", "股数"], [a, 100], [b, 200]])))
         self.commit("holdings", held)
-        self.assertEqual(study()["positions"], 2)
+        self.assertNotIn("positions", study())
         self.assertEqual(len(self.client.get(url).json["history"]["weights"]), 2)
         self.commit("blacklist", self.preview("blacklist", excel(("限买", [["证券代码"], [a]]))))
         report = self.client.get(url).json
@@ -279,13 +279,13 @@ class ExcelImportTest(TestCase):
         self.assertEqual(report["holdings"]["count"], 2)
         self.assertGreater(report["actual"]["portfolio_return"], 0)
         self.assertEqual(report["history"]["te"], 0)
-        with patch.object(drawdown, "paths", wraps=drawdown.paths) as paths:
-            self.assertEqual(study()["windows"][0]["samples"][0]["basket"]["return"], 0)
+        with patch("index_tracking_error.app.cached_closes", wraps=cached_closes) as paths:
+            self.assertEqual(study()["windows"][0]["samples"][0]["index"]["return"], 0)
             payload["threshold"] = 110
-            self.assertEqual(study()["positions"], 1)
+            self.assertNotIn("positions", study())
             self.assertEqual(paths.call_count, 1)
-            store.store_quotes(self.app.config["DDB_CACHE"], [quote("stock", b, days[0], 10)])
-            self.assertEqual(study()["windows"][0]["samples"][0]["basket"]["return"], 1)
+            store.store_quotes(self.app.config["DDB_CACHE"], [quote("index", "000300.SH", days[0], 45)])
+            self.assertEqual(study()["windows"][0]["samples"][0]["index"]["return"], 1)
             self.assertEqual(paths.call_count, 2)
         trade = excel(("流水", [["证券代码", "股数", "成交日期", "成交编号", "方向", "成交价格"],
                              [a, 50, 20261118, "X", "买入", 20]]))
@@ -293,7 +293,7 @@ class ExcelImportTest(TestCase):
         changed = self.client.get(url).json
         self.assertEqual(changed["trades_count"], 1)
         self.assertEqual(next(row["held"] for row in changed["basket"]["rows"] if row["symbol"] == a), 150)
-        self.assertEqual(study()["positions"], 1)
+        self.assertNotIn("basket", study()["windows"][0])
 
     def test_plan_original_survives_blacklist_correction_and_later_list(self):
         a, b = "000001.SZ", "600519.SH"
@@ -332,18 +332,18 @@ class ExcelImportTest(TestCase):
 
     def test_scenario_errors_and_missing_path_dates(self):
         from .app import calendar_days
-        from . import drawdown
         days = calendar_days("2026-10-12", "2026-11-20")
         payload = {"day": days[-1], "start": days[0], "end": days[-1], "threshold": 100, "months": [1]}
         self.assertEqual(self.client.post("/api/drawdown", json=[], headers=AUTH).status_code, 400)
-        with patch.object(drawdown, "paths", side_effect=RuntimeError("private")), patch.object(self.app, "log_exception"):
+        with patch("index_tracking_error.app.cached_closes", side_effect=RuntimeError("private")), patch.object(self.app, "log_exception"):
             response = self.client.post("/api/drawdown", json=payload, headers=AUTH)
             self.assertEqual(response.status_code, 500)
             self.assertIn("RuntimeError", response.json["error"])
             self.assertNotIn("private", response.json["error"])
         store.store_quotes(self.app.config["DDB_CACHE"], [quote("index", "000300.SH", days[0], 99)])
         result = self.client.post("/api/drawdown", json=payload, headers=AUTH).json
-        self.assertIn(days[1], result["windows"][0]["samples"][0]["reason"])
+        self.assertIn(days[1], result["missing"])
+        self.assertEqual(result["windows"], [])
 
     def test_replay_counts_only_adjacent_returns_after_large_gap(self):
         days = window_days("2026-12-11", 365)[1]
@@ -357,6 +357,23 @@ class ExcelImportTest(TestCase):
         result = analytics.history_replay(data, index, days, days[1], days[-1])
         self.assertEqual(result["samples"], 110)
         self.assertIn("前一交易日", result["daily"][-111]["issues"][-1])
+
+    def test_two_small_positions_before_first_quote_preserve_all_pairs(self):
+        days = window_days("2026-12-11", 365)[1]
+        index, a, b, c = "000300.SH", "600519.SH", "000001.SZ", "000002.SZ"
+        data = {"snapshots": [{"day": days[-1], "cash": 0,
+                "rows": [{"symbol": k, "quantity": size} for k, size in [(a, 98), (b, 1), (c, 1)]]}],
+                "trades": [], "quotes": [quote("index", index, day, 100) for day in days] +
+                [quote("stock", a, day, 10 if i != 1 else 11) for i, day in enumerate(days)] +
+                [quote("stock", code, day, 10) for day in days[-111:] for code in (b, c)]}
+        result = analytics.history_replay(data, index, days, days[1], days[-1])
+        self.assertEqual((result["samples"], result["days"], result["zero_days"]), (242, 242, 132))
+        self.assertAlmostEqual(result["daily"][0]["portfolio"], .098)
+        self.assertEqual(set(result["daily"][0]["zero_return"]), {b, c})
+        self.assertEqual(result["daily"][132]["zero_return"], [])
+        data["snapshots"][0]["rows"][0]["quantity"] = 97
+        data["snapshots"][0]["rows"][1]["quantity"] = 2
+        self.assertEqual(analytics.history_replay(data, index, days, days[1], days[-1])["samples"], 110)
 
     def test_drawdown_without_index_closes_explains_what_to_sync(self):
         result = self.client.post("/api/drawdown", json={"day": "2026-11-20", "start": "2026-10-12",
@@ -387,7 +404,8 @@ class ExcelImportTest(TestCase):
         self.assertEqual(sample["exit"], "2026-11-12")
         self.assertAlmostEqual(sample["index"]["return"], 110 / 90 - 1)
         self.assertAlmostEqual(sample["index"]["drawdown"], .5)
-        self.assertAlmostEqual(sample["basket"]["drawdown"], .6)
+        self.assertNotIn("basket", sample)
+        self.assertEqual(sample["exit_close"], 110)
 
 
 class BrowserLifecycleTest(TestCase):
@@ -445,6 +463,69 @@ class SharedDDBTest(TestCase):
 
     def sync(self, basket):
         return self.client.post("/api/quotes/ddb", json={"basket": basket, "day": self.day, "lookback": 4}, headers=AUTH)
+
+    def wait_job(self, response):
+        self.assertEqual(response.status_code, 202, response.json)
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            job = self.client.get("/api/quotes/ddb/jobs/" + response.json["id"]).json
+            if job["stage"] not in ("preparing", "downloading"):
+                return job
+            sleep(.01)
+        self.fail("job did not finish")
+
+    def test_five_year_index_only_download_cache_and_study(self):
+        from .app import calendar_days
+        start, end = "2021-12-14", "2026-12-11"
+        self.assertEqual(len(calendar_days("2022-01-01", "2022-12-31")), 242)
+        self.assertEqual(len(calendar_days("2021-01-01", "2021-12-31")), 243)
+        days = calendar_days(start, end)
+        payload = {"day": end, "study_start": start, "index": "000300.SH"}
+        store.store_quotes(self.database, [quote("index", "000300.SH", start, 100, source="Wind 日终")])
+        with patch.object(store, "state", side_effect=AssertionError("no holdings")):
+            for _ in range(2):
+                job = self.wait_job(self.client.post("/api/quotes/ddb/jobs", json=payload, headers=AUTH))
+                self.assertEqual(job["stage"], "finished", job)
+                self.assertEqual(job["covered"], len(days))
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.calls[0]["stocks"], [])
+            self.assertEqual(self.calls[0]["requests"][0]["days"], days[1:])
+            result = self.client.post("/api/drawdown", json=dict(payload, start=start, end=end,
+                threshold=5000, months=[1, 3, 6, 12]), headers=AUTH).json
+            self.assertEqual(result["entries"], len(days))
+            self.assertEqual(result["missing"], [])
+            self.assertTrue(all(w["index"]["count"] + w["pending"] == len(days) for w in result["windows"]))
+
+    def test_wind_exact_gaps_commit_before_cancel_and_resume(self):
+        from .app import calendar_days
+        days = calendar_days("2026-11-16", "2026-11-20")
+        stock = "600519.SH"
+        basket = self.basket("补数", [stock])
+        store.store_quotes(self.app.config["DDB_CACHE"], [quote("index", "000300.SH", d, 100) for d in days] +
+                           [quote("stock", stock, days[2], 20)])
+        entered = Event()
+        def runner(python, mode, arguments, *, on_batch, cancel):
+            self.calls.append(arguments["requests"])
+            item = arguments["requests"][0]
+            on_batch({"current": stock, "last": item["last"], "rows": [
+                quote("stock", stock, d, 10, source="Wind 日终") for d in item["days"]]})
+            if not item["last"]:
+                entered.set()
+                cancel.wait(3)
+        self.app.config["MARKET_RUNNER"] = runner
+        payload = {"day": days[-1], "since": days[0], "basket": basket}
+        path = "/api/quotes/wind-history/jobs"
+        job = self.client.post(path, json=payload, headers=AUTH)
+        self.assertTrue(entered.wait(2))
+        stopped = self.client.post(path + "/" + job.json["id"] + "/stop", headers=AUTH)
+        self.assertEqual(stopped.json["downloaded"], 2)
+        self.assertEqual(self.wait_job(job)["stage"], "paused")
+        resumed = self.wait_job(self.client.post(path, json=payload, headers=AUTH))
+        self.assertEqual([item["days"] for item in self.calls[0]], [days[:2], days[3:]])
+        self.assertEqual(self.calls[1], self.calls[0][1:])
+        self.assertEqual((resumed["completed"], resumed["remaining"]), (1, 0))
+        self.wait_job(self.client.post(path, json=payload, headers=AUTH))
+        self.assertEqual(len(self.calls), 2)
 
     def test_overlapping_baskets_reuse_index_and_stock_and_only_query_the_new_stock(self):
         first = self.basket("第一篮子", ["600519.SH", "000333.SZ"])
@@ -606,6 +687,37 @@ for _ in range(60):
                 market.stream_worker(process, {}, save, timeout=5, query_idle=.2)
         self.assertEqual(saved, [{"close": 10}])
         self.assertIsNotNone(process.returncode)
+
+    def test_wind_stall_or_cancel_terminates_worker(self):
+        for stop in (False, True):
+            cancel = Event()
+            if stop:
+                cancel.set()
+            with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+                with self.assertRaisesRegex(market.DDBSyncPaused, "停止" if stop else "Wind 超时"):
+                    market.stream_worker(process, {}, len, timeout=3, query_idle=.2, cancel=cancel)
+                self.assertIsNotNone(process.poll())
+
+    def test_wind_stream_reports_invalid_close_and_provider_error(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        wind = Mock()
+        wind.start.return_value.ErrorCode = 0
+        days = ["2026-11-19", "2026-11-20"]
+        wind.wsd.side_effect = [SimpleNamespace(ErrorCode=0, Fields=["CLOSE"], Data=[[10, None]], Times=days),
+                                SimpleNamespace(ErrorCode=-42)]
+        messages = []
+        codes = ["600519.SH", "000001.SZ"]
+        requests = [{"asset": "stock", "symbol": code, "days": days, "last": True} for code in codes]
+        with patch.dict(sys.modules, {"WindPy": SimpleNamespace(w=wind)}):
+            market.wind_rows("history", "000300.SH", codes, days, requests, messages.append)
+        self.assertEqual(len(messages), 4)
+        self.assertIn(codes[0], messages[0]["current"])
+        self.assertEqual(messages[1]["rows"][0]["close"], 10)
+        self.assertIn("未返回 1 条", messages[1]["error"])
+        self.assertIn("-42", messages[3]["error"])
+        wind.stop.assert_called_once()
 
     def test_a_new_valid_batch_extends_the_ddb_query_deadline(self):
         script = """

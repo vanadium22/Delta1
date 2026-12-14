@@ -279,6 +279,7 @@ def window_statistics(period):
             "last_pair": pairs[-1]["day"] if pairs else None,
             "index_gaps": index_gaps, "fund_gaps": fund_gaps,
             "estimated_days": sum(row["quality"] in {"估算", "收盘调仓估算"} for row in period),
+            "zero_days": sum(bool(row.get("zero_return")) for row in period),
             "carry_days": sum(bool(row.get("carried")) for row in period)}
 
 
@@ -300,6 +301,7 @@ def history_replay(data, benchmark, days, start, end):
     latest = data["snapshots"][-1] if data["snapshots"] else None
     after_snapshot = [row for row in data["trades"] if latest and row["date"] > latest["day"]]
     result = {**window_statistics([]), "start": start, "end": end, "quote_day": end if days else None,
+              "prior_day": days[0] if days else None,
               "position_day": max([latest["day"], *(row["date"] for row in after_snapshot)]) if latest else None,
               "days": len(days[1:]), "samples": 0, "weights": [], "cash_weight": None,
               "te": None, "excess": None, "latest_active": None, "latest_day": None, "daily": []}
@@ -326,10 +328,10 @@ def history_replay(data, benchmark, days, start, end):
     for prior in sorted(day for day in observations if day < days[0]):
         latest.update((code, row["close"]) for code, row in observations[prior].items())
     latest.update((code, record["close"]) for code, record in observations[days[0]].items())
+    # A small position without an earlier close contributes zero until a price pair exists.
     def unavailable(day):
         absent = weights.keys() - observations[day].keys()
-        if absent and (not absent <= latest.keys() or
-                       not can_carry(fsum(values[k] for k in absent) / securities_value)):
+        if absent and not can_carry(fsum(values[k] for k in absent) / securities_value):
             return absent
         return set()
 
@@ -339,6 +341,7 @@ def history_replay(data, benchmark, days, start, end):
         previous_index = quote.get(("index", benchmark, prior))
         carry = []
         missing = []
+        unpriced = []
         changes = []
         for code, weight in weights.items():
             yesterday = latest.get(code)
@@ -350,17 +353,21 @@ def history_replay(data, benchmark, days, start, end):
             elif not current and yesterday:
                 carry.append(code)
             else:
-                missing.append(code)
+                unpriced.append(code)
         latest.update((code, record["close"]) for code, record in observations[day].items())
         issues = []
-        carry_weight = fsum(values[code] for code in carry) / securities_value if carry and not missing else None
-        if carry and not can_carry(carry_weight):
-            missing.extend(carry)
+        affected = carry + unpriced
+        carry_weight = fsum(values[code] for code in affected) / securities_value if affected else None
+        if affected and not can_carry(carry_weight):
+            missing = affected
             carry = []
+            unpriced = []
+        if unpriced:
+            issues.append(f"{len(unpriced)} 只无前收，保留权重并按零收益估算")
         if missing:
             issues.append(missing_note(len(missing), carry_weight))
         if carry:
-            issues.append(carry_note(len(carry), carry_weight))
+            issues.append(carry_note(len(carry), fsum(values[k] for k in carry) / securities_value))
         if not current_index or not previous_index:
             issues.append("指数缺相邻日行情")
         # A price change across a non-carryable gap is not a one-day return.
@@ -373,7 +380,7 @@ def history_replay(data, benchmark, days, start, end):
         result["daily"].append({"day": day, "portfolio": portfolio, "benchmark": index,
                                 "active": portfolio - index if portfolio is not None and index is not None else None,
                                 "equity": None, "quality": "缺口" if missing or index is None else "历史模拟",
-                                "issues": issues, "missing": missing[:10], "carried": carry})
+                                "issues": issues, "missing": missing[:10], "carried": carry, "zero_return": unpriced})
     result.update(window_statistics(result["daily"]))
     valid = [row for row in result["daily"] if row["active"] is not None]
     if valid:

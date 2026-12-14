@@ -55,7 +55,7 @@ def connection_defaults():
     return (connection if connection.is_file() else company, str(sdk) if sdk.is_file() else console_python())
 
 
-def stream_worker(process, arguments, on_batch, timeout, *, query_idle=DDB_NO_PROGRESS_SECONDS):
+def stream_worker(process, arguments, on_batch, timeout, *, query_idle=DDB_NO_PROGRESS_SECONDS, cancel=None):
     messages = SimpleQueue()
 
     def read_output():
@@ -67,7 +67,7 @@ def stream_worker(process, arguments, on_batch, timeout, *, query_idle=DDB_NO_PR
             messages.put(None)
 
     deadline = monotonic() + timeout
-    query_deadline = None
+    query_deadline = monotonic() + query_idle if cancel is not None else None
     reader = Thread(target=read_output, daemon=True)
     reader.start()
     try:
@@ -78,7 +78,14 @@ def stream_worker(process, arguments, on_batch, timeout, *, query_idle=DDB_NO_PR
             wait = next_deadline - monotonic()
             if wait <= 0:
                 raise Empty
-            line = messages.get(timeout=wait)
+            if cancel is not None and cancel.is_set():
+                raise DDBSyncPaused("已停止 Wind 补数")
+            try:
+                line = messages.get(timeout=min(wait, .25) if cancel is not None else wait)
+            except Empty:
+                if cancel is not None:
+                    continue
+                raise
             if line is None:
                 raise StopIteration
             marker, data = line.split(" ", 1)
@@ -91,16 +98,21 @@ def stream_worker(process, arguments, on_batch, timeout, *, query_idle=DDB_NO_PR
             if on_batch(payload):
                 query_deadline = monotonic() + query_idle
     except Empty:
+        if cancel is not None and monotonic() >= deadline:
+            raise DDBSyncPaused("Wind 补数达到总时限，已保留进度，请再次补齐剩余日期。") from None
+        if cancel is not None:
+            raise DDBSyncPaused(f"Wind 超时（单次等待上限 {query_idle:g} 秒），请检查终端登录、权限或网络。") from None
         if query_deadline is not None and query_deadline <= deadline:
             raise DDBSyncPaused(f"连续 {query_idle:g} 秒未收到新的有效日线，已保留本次下载。可手动用 Wind 补齐或下次继续同步。") from None
         raise subprocess.TimeoutExpired(process.args, timeout) from None
     finally:
         if process.poll() is None:
             process.kill()
+        process.wait(timeout=2)
         reader.join(timeout=2)
 
 
-def run_worker(python, mode, arguments, *, timeout=150, owner=None, on_batch=None):
+def run_worker(python, mode, arguments, *, timeout=150, owner=None, on_batch=None, cancel=None):
     interpreter = local_path(python)
     if mode == "ddb":
         ranges = arguments.get("requests", [{"symbols": [arguments["benchmark"], *arguments["stocks"]],
@@ -119,7 +131,10 @@ def run_worker(python, mode, arguments, *, timeout=150, owner=None, on_batch=Non
         ) as process:
             with owner.market_worker(process) if owner else nullcontext():
                 if on_batch is not None:
-                    payload = stream_worker(process, arguments, on_batch, timeout)
+                    if mode == "history":
+                        payload = stream_worker(process, arguments, on_batch, 1800, query_idle=45, cancel=cancel)
+                    else:
+                        payload = stream_worker(process, arguments, on_batch, timeout)
                 else:
                     try:
                         output, _ = process.communicate(json.dumps(arguments), timeout=timeout)
@@ -318,7 +333,7 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
     return output
 
 
-def wind_rows(mode, benchmark, stocks, days):
+def wind_rows(mode, benchmark, stocks, days, requests=None, on_batch=None):
     try:
         from WindPy import w
     except ImportError:
@@ -351,29 +366,46 @@ def wind_rows(mode, benchmark, stocks, days):
                         rows.append({"asset": assets[code], "symbol": code, "day": day,
                                      "source": "Wind 实时", "close": close})
             return rows
+        if requests is not None:
+            allowed = {(asset, code) for code, asset in instruments}
+            calendar = set(days)
+            for item in requests:
+                asset, code, dates = item["asset"], item["symbol"], item["days"]
+                if (asset, code) not in allowed or not dates or not set(dates) <= calendar:
+                    raise ValueError("Wind 补数范围无效")
+                current = f"{code} · {dates[0]} 至 {dates[-1]}"
+                on_batch({"current": current})
+                try:
+                    batch = wind_history_batch(w, asset, code, dates)
+                    error = "" if len(batch) == len(dates) else f"{current} 未返回 {len(dates)-len(batch)} 条有效收盘"
+                except ValueError as exc:
+                    batch, error = [], f"{current} {exc}"
+                on_batch({"current": current, "rows": batch, "error": error, "last": item["last"]})
+            return []
         for code, asset in instruments:
-            result = w.wsd(code, "close,pre_close", days[0], days[-1], "Period=D;Days=Trading;Fill=Blank;PriceAdj=U")
-            if result.ErrorCode != 0:
+            try:
+                rows.extend(wind_history_batch(w, asset, code, days))
+            except ValueError:
                 if asset == "index":
-                    raise ValueError("Wind 指数日线查询失败，请核对权限、指数代码及日期")
-                continue
-            fields = {field.casefold(): values for field, values in zip(result.Fields, result.Data)}
-            if not result.Times:
-                continue
-            if "close" not in fields:
-                if asset == "index":
-                    raise ValueError("Wind 指数日线缺收盘价字段")
-                continue
-            prior_closes = fields.get("pre_close", [None] * len(result.Times))
-            for when, closed, reference in zip(result.Times, fields["close"], prior_closes, strict=True):
-                day = str(when)[:10]
-                close = positive(closed)
-                if close and day in days:
-                    rows.append({"asset": asset, "symbol": code, "day": day, "source": "Wind 日终",
-                                 "close": close, "reference": positive(reference)})
+                    raise
         return rows
     finally:
         w.stop()
+
+
+def wind_history_batch(w, asset, code, days):
+    result = w.wsd(code, "close,pre_close", days[0], days[-1], "Period=D;Days=Trading;Fill=Blank;PriceAdj=U")
+    if result.ErrorCode != 0:
+        raise ValueError(f"Wind 查询失败，错误码 {result.ErrorCode}")
+    fields = {field.casefold(): values for field, values in zip(result.Fields, result.Data)}
+    if "close" not in fields:
+        raise ValueError("Wind 未返回收盘价字段")
+    wanted = set(days)
+    prior = fields.get("pre_close", [None] * len(result.Times))
+    return [{"asset": asset, "symbol": code, "day": day, "source": "Wind 日终",
+             "close": close, "reference": positive(reference)}
+            for when, value, reference in zip(result.Times, fields["close"], prior, strict=True)
+            if (day := str(when)[:10]) in wanted and (close := positive(value))]
 
 
 def main():
@@ -390,6 +422,8 @@ def main():
                 request["on_connected"] = lambda: print("TRACK_QUERY {}", flush=True)
             rows = ddb_rows(local_path(request.pop("profile")), **request)
         else:
+            if request.pop("stream_batches", False):
+                request["on_batch"] = lambda data: print("TRACK_BATCH " + json.dumps(data, allow_nan=False), flush=True)
             rows = wind_rows(mode, **request)
         payload = {"rows": rows}
     except ImportError:
