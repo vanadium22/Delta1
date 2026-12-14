@@ -112,7 +112,7 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
     formats = {field: "#,##0.00" for _, columns, _ in tables for field in columns if "（元）" in field}
     for _, columns, _ in allocation_tables:
         for field in columns:
-            if any(word in field for word in ("收益", "现金流")):
+            if any(word in field for word in ("收益", "现金流", "损益", "补回", "市值")):
                 formats[field] = "#,##0.00"
             elif any(word in field for word in ("数量", "敞口", "价格", "昨收", "收盘", "成交价", "尚需对冲")):
                 formats[field] = "#,##0.####"
@@ -122,7 +122,8 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
                           for name, columns, rows in tables])
     if report_state.get("_supplemental") != fingerprint or not path.is_file():
         write_book(path, tables, number_formats=formats, filter_sheets={title for title, _, _ in tables},
-                   column_widths={"源文件": 41, "业务核查": 58})
+                   column_widths={"源文件": 41, "业务核查": 58, "对冲核查": 42, "对冲后剩余敞口市值": 24,
+                                  "标的净收益前三（万元）": 68, "对冲补回前三（万元）": 68})
         report_state["_supplemental"] = fingerprint
     print(f"补充业务收益：{path}", flush=True)
     charts = {}

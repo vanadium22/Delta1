@@ -442,7 +442,8 @@ def run(args, root, outputs, now):
 
             other = publish_swap_business(outputs, report_calendar, chart_start, index_report["history_sources"],
                                           root / "swap_business_cache", accounts=business["cash_days"], tables=tables,
-                                          contract_audit=contract_audit)
+                                          contract_audit=contract_audit, data_root=root, config=config,
+                                          no_wind=args.no_wind)
             index_report["swap_business"] = other
             charts.update(other["charts"])
         if tables or any(day >= REPORTING_START for day in report_calendar):
