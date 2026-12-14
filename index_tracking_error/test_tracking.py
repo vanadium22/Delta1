@@ -210,6 +210,48 @@ class ExcelImportTest(TestCase):
         self.assertEqual(report["lookback"], 365)
         self.assertEqual(store.get_preference(initial, "lookback"), "90")
 
+    def test_opening_filters_current_blacklist_and_validates_formula_and_date(self):
+        black = self.preview("blacklist", excel(("黑名单", [["证券代码"], ["000001.SZ"]])))
+        self.assertEqual(self.commit("blacklist", black).status_code, 200)
+        sheet = [["证券代码", "1亿市值对应股数", "3亿市值对应股数"],
+                 ["000001.SZ", 100, "=B2*3"], ["600519.SH", 200, "=B3*3"]]
+        def opening(document):
+            return self.client.post("/api/import/preview", data={"kind": "holdings", "opening": "2026-11-17",
+                "file": (BytesIO(excel(("计划", document))), "plan.xlsx")}, headers=AUTH)
+        bad = [*sheet[:2], ["600519.SH", 200, "=B2*3"]]
+        self.assertTrue(opening(bad).json["errors"])
+        staged = opening(sheet).json
+        self.assertEqual(staged["excluded"], ["000001.SZ"])
+        self.assertEqual(staged["rows"][0]["quantity"], 600)
+        self.assertEqual(self.commit("holdings", staged, day="2026-11-18").status_code, 400)
+        self.assertEqual(self.commit("holdings", staged).status_code, 200)
+        self.assertEqual(opening(sheet).status_code, 400)
+
+    def test_drawdown_api_uses_independent_entries_and_peak_to_trough_loss(self):
+        doc = self.preview("holdings", excel(("持仓", [["证券代码", "持仓股数"], ["600519.SH", 100]])))
+        self.assertEqual(self.commit("holdings", doc).status_code, 200)
+        from .app import calendar_days
+        days = calendar_days("2026-10-12", "2026-11-20")
+        quotes = []
+        for i, day in enumerate(days):
+            index = [90, 100, 120, 60][i] if i < 4 else 110
+            price = [10, 12, 15, 6][i] if i < 4 else 11
+            quotes.extend([quote("index", "000300.SH", day, index), quote("stock", "600519.SH", day, price)])
+        store.store_quotes(self.app.config["DDB_CACHE"], quotes)
+        payload = {"day": "2026-11-20", "start": days[0], "end": days[-1], "threshold": 100, "months": [1, 3]}
+        response = self.client.post("/api/drawdown", json=payload, headers=AUTH)
+        self.assertEqual(response.status_code, 200, response.json)
+        result = response.json
+        month, quarter = result["windows"]
+        self.assertEqual(result["entries"], 2)
+        self.assertEqual(quarter["pending"], 2)
+        self.assertEqual([row["entry"] for row in month["samples"]], [days[0], days[3]])
+        sample = month["samples"][0]
+        self.assertEqual(sample["exit"], "2026-11-12")
+        self.assertAlmostEqual(sample["index"]["return"], 110 / 90 - 1)
+        self.assertAlmostEqual(sample["index"]["drawdown"], .5)
+        self.assertAlmostEqual(sample["basket"]["drawdown"], .6)
+
 
 class BrowserLifecycleTest(TestCase):
     def test_last_tab_shutdown_ignores_old_timers_and_ends_related_worker(self):

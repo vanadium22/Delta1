@@ -189,11 +189,18 @@ def column_map(row):
     return columns
 
 
-def inspect_sheet(rows, kind):
+def inspect_sheet(rows, kind, opening=False):
     required = set(KINDS[kind])
     recognized = set()
     for i, header in enumerate(rows, 1):
         columns = column_map(header)
+        if opening:
+            for column, (value, _, _) in enumerate(header):
+                label = normalize_header(value)
+                if label == "3亿市值对应股数":
+                    columns["quantity"] = column
+                elif label == "1亿市值对应股数":
+                    columns["plan_base"] = column
         found = set(columns)
         if "booking_date" in found:
             found.add("date")
@@ -237,13 +244,20 @@ def normalize_weights(rows, selected, percent_header):
     return total
 
 
-def row_values(kind, columns, row):
+def row_values(kind, columns, row, *, line=0):
     def get(key, default=None):
         i = columns.get(key)
         if i is None or i >= len(row):
             return default
         value, _, formula = row[i]
         if formula:
+            base = columns.get("plan_base")
+            if key == "quantity" and base is not None and base < len(row):
+                from openpyxl.utils import get_column_letter
+                reference = get_column_letter(base + 1)
+                base_value, _, base_formula = row[base]
+                if value == f"={reference}{line}*3" and not base_formula:
+                    return number(base_value, "1亿市值对应股数", integer=True) * 3
             raise ValueError(f"{LABELS[key]}为 Excel 公式，请粘贴为值后导入")
         return default if value is None or isinstance(value, str) and not value.strip() else value
 
@@ -335,7 +349,7 @@ def native_trade_facts(get, direction, shares):
     return {"price": gross / shares, "fee": fee} if gross else {"fee": fee}
 
 
-def preview(data, filename, kind, sheet="", unit="auto"):
+def preview(data, filename, kind, sheet="", unit="auto", *, opening=False):
     if kind not in KINDS:
         raise ValueError("请选择导入类型")
     with workbook(data, filename) as (names, read):
@@ -343,7 +357,7 @@ def preview(data, filename, kind, sheet="", unit="auto"):
         recognized, unreadable = set(), []
         for name in names[:60]:
             try:
-                result, detected = inspect_sheet(read(name), kind)
+                result, detected = inspect_sheet(read(name), kind, opening)
             except ValueError as error:
                 if name == sheet:
                     raise
@@ -372,7 +386,7 @@ def preview(data, filename, kind, sheet="", unit="auto"):
             if line <= header_line:
                 continue
             try:
-                item = row_values(kind, columns, row)
+                item = row_values(kind, columns, row, line=line)
                 if item is None:
                     continue
                 if "skip" in item:
@@ -433,7 +447,7 @@ def preview(data, filename, kind, sheet="", unit="auto"):
             if missing:
                 warnings.append(f"{missing} 笔缺成交价，将采用可用收盘价计算")
         return {"records": records, "sheet": name, "sheets": [item[0] for item in matches], "header_line": header_line,
-                "headers": {LABELS[k]: str(header[v][0]) for k, v in columns.items()},
+                "headers": {LABELS[k]: str(header[v][0]) for k, v in columns.items() if k != "plan_base"},
                 "errors": errors, "warnings": warnings, "failed": failed, "rows_read": rows_read,
                 "date": dates[0] if len(dates) == 1 else "", "index": indices[0] if len(indices) == 1 else "",
                 "weight_total": total}

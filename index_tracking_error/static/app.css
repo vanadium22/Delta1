@@ -58,6 +58,8 @@ button:disabled { opacity: .55; cursor: wait; }
 #ddb-gap-table th { position: sticky; top: 0; }
 #ddb-gap-table td:last-child { white-space: normal; min-width: 120px; overflow-wrap: anywhere; }
 .ddb-gap-controls { justify-content: flex-start; }
+.drawdown-controls { margin: 12px 0 8px; }
+#drawdown-bins meter { width: min(150px, 18vw); margin-right: 6px; }
 .error { color: #9a2e20; }
 .navigation { display: flex; gap: 16px; margin-bottom: 22px; border-bottom: 1px solid var(--line); }
 .navigation button { min-height: 43px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: transparent; padding: 9px 4px; color: var(--muted); }
@@ -113,6 +115,7 @@ dialog::backdrop { background: #142d4377; }
 .endpoint-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(86px, 25%); gap: 10px; }
 @media (max-width: 620px) {
   .shell { width: calc(100% - 24px); }
+  .navigation { flex-wrap: wrap; gap: 4px 10px; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metrics article { padding: 10px; }
   .metrics small { font-size: .78rem; }

@@ -90,6 +90,12 @@ function showPanel(panel) {
     else nav.removeAttribute("aria-current");
   }
   if (panel === "overview") drawChart();
+  if (panel === "drawdown" && settings.day && !byId("drawdown-end").value) {
+    const start = new Date(settings.day + "T00:00:00Z");
+    start.setUTCDate(start.getUTCDate() - 365);
+    byId("drawdown-start").value = start.toISOString().slice(0, 10);
+    byId("drawdown-end").value = settings.day;
+  }
   if (panel === "connections") loadConnections();
   else for (const kind of ["ddb", "vpn", "wind"]) byId(kind + "-connection").reset();
 }
@@ -405,7 +411,7 @@ async function loadReport() {
   }
 }
 
-function chooseImport(kind, revision = null) {
+function chooseImport(kind, revision = null, opening = false) {
   if (!settings.report) {
     status("market-status", "正在读取当前篮子，请稍后再导入。");
     return;
@@ -413,6 +419,10 @@ function chooseImport(kind, revision = null) {
   upload.kind = kind;
   upload.basket = settings.basket;
   upload.revision = revision;
+  upload.opening = opening;
+  byId("opening-date-field").hidden = !opening;
+  byId("opening-date").value = settings.day;
+  byId("opening-date").max = settings.report.today;
   upload.file = null;
   upload.token = null;
   upload.request += 1;
@@ -426,7 +436,7 @@ function chooseImport(kind, revision = null) {
   byId("preview-table").hidden = true;
   byId("review-warnings").hidden = true;
   byId("detected").hidden = true;
-  text("upload-title", (revision ? "修正" : "导入") + kinds[kind]);
+  text("upload-title", opening ? "导入首仓计划" : (revision ? "修正" : "导入") + kinds[kind]);
   const basket = settings.report?.baskets.find(item => item.id === settings.basket);
   text("upload-context", (basket?.name || "默认篮子") + (revision ? " · 替换 " + revision.filename : " · 检查预览后确认保存"));
   text("file-label", "选择或拖入 Excel 文件");
@@ -443,6 +453,14 @@ async function showPreview(file = upload.file, sheet = byId("sheet").value) {
   form.append("file", file);
   form.append("kind", upload.kind);
   form.append("basket", upload.basket);
+  if (upload.opening) {
+    const day = byId("opening-date").value;
+    if (!day) {
+      status("upload-status", "请先选择首仓日期", true);
+      return;
+    }
+    form.append("opening", day);
+  }
   if (upload.revision) form.append("replace_id", upload.revision.id);
   form.append("unit", byId("unit").value);
   if (sheet) form.append("sheet", sheet);
@@ -459,6 +477,7 @@ async function showPreview(file = upload.file, sheet = byId("sheet").value) {
     byId("sheet").replaceChildren(...data.sheets.map(name => new Option(name, name, false, name === data.sheet)));
     byId("sheet-field").hidden = !data.sheets.length;
     const issues = [...data.errors, ...data.warnings];
+    if (data.excluded?.length) issues.push("已剔除 " + data.excluded.join("、"));
     byId("review-warnings").replaceChildren(...issues.map(message => {
       const node = document.createElement("li");
       node.textContent = message;
@@ -569,7 +588,7 @@ async function watchDdb(job) {
 }
 
 function marketButtons() {
-  return [byId("ddb"), ...document.querySelectorAll("[data-source]")];
+  return [byId("ddb"), byId("drawdown-sync"), ...document.querySelectorAll("[data-source]")].filter(Boolean);
 }
 
 async function resumeDdb() {
@@ -586,7 +605,7 @@ async function resumeDdb() {
   }
 }
 
-async function sync(source, trigger) {
+async function sync(source, trigger, studyStart = "") {
   if (!settings.report) {
     status("market-status", "正在读取当前篮子，请稍后再同步。");
     return;
@@ -613,7 +632,7 @@ async function sync(source, trigger) {
       if (settings.basket !== basket) return;
       settings.lookback = lookback;
     }
-    const payload = { basket, index: settings.index, day: settings.day, lookback: settings.lookback, since };
+    const payload = { basket, index: settings.index, day: settings.day, lookback: settings.lookback, since, study_start: studyStart };
     if (source === "ddb" && settings.report.ddb_progress) {
       const job = await api("/api/quotes/ddb/jobs", payload);
       sessionStorage.setItem(ddbJobKey, job.id);
@@ -631,6 +650,70 @@ async function sync(source, trigger) {
     if (settings.basket === basket) status("market-status", error.message, true);
   } finally {
     for (const button of buttons) button.disabled = false;
+  }
+}
+
+let drawdownReport = null;
+let drawdownRequest = 0;
+
+function renderDrawdownSamples() {
+  const window = drawdownReport?.windows[Number(byId("drawdown-detail-window").value)];
+  if (!window) return;
+  const measure = byId("drawdown-detail-measure").value;
+  const values = ["index", "basket"].map(asset => window.samples.flatMap(row => row[asset] ? [row[asset][measure]] : []));
+  const common = values.flat();
+  const low = Math.min(...common);
+  const high = Math.max(...common);
+  const width = (high - low) / 8;
+  const bins = common.length ? Array.from({length: width ? 8 : 1}, (_, i) => [
+    width ? pct(low + width * i, 3) + " 至 " + pct(low + width * (i + 1), 3) : pct(low, 3),
+    ...values.map(group => group.filter(value => !width || Math.min(7, Math.floor((value - low) / width)) === i).length),
+  ]) : [];
+  tableRows("drawdown-bins", bins, "暂无有效样本", 3);
+  const max = Math.max(1, ...bins.flatMap(row => row.slice(1)));
+  for (const row of byId("drawdown-bins").rows) {
+    for (const cell of Array.from(row.cells).slice(1)) {
+      const meter = document.createElement("meter");
+      meter.max = max;
+      meter.value = Number(cell.textContent);
+      meter.setAttribute("aria-hidden", "true");
+      cell.prepend(meter);
+    }
+  }
+  tableRows("drawdown-samples", window.samples.map(row => [
+    row.entry, format(row.close, 2), row.exit, pct(row.index?.return), pct(row.index?.drawdown),
+    pct(row.basket?.return), pct(row.basket?.drawdown), row.carried ? "小仓位采用最近收盘价" : "",
+  ]), "暂无到期样本", 8);
+}
+
+async function runDrawdown(event) {
+  event.preventDefault();
+  const request = ++drawdownRequest;
+  const start = byId("drawdown-start").value;
+  const end = byId("drawdown-end").value;
+  const months = byId("drawdown-months").value.trim().split(/[,，\s]+/).map(Number);
+  byId("drawdown-output").hidden = true;
+  status("drawdown-status", "正在计算…");
+  try {
+    const result = await api("/api/drawdown", {basket: settings.basket, index: settings.index, day: settings.day,
+      start, end, months, threshold: byId("drawdown-threshold").value});
+    if (request !== drawdownRequest) return;
+    drawdownReport = result;
+    status("drawdown-status", `符合点位 ${result.entries} 日 · 缺指数点位 ${result.unknown} 日 · 行情截至 ${result.as_of}`
+      + (result.opening ? ` · 篮子采用 ${result.opening} 首仓 ${result.positions} 只` : " · 待导入首仓才能计算篮子"));
+    const measures = [["return", "收益"], ["drawdown", "最大回撤"]];
+    const points = ["min", "p05", "median", "p95", "max"];
+    tableRows("drawdown-summary", result.windows.flatMap(window => [["index", "指数"], ["basket", "篮子"]].flatMap(
+      ([key, asset]) => measures.map(([measure, label]) => [
+        window.months + " 月", asset, label, window[key].count, window[key].missing, window.pending,
+        ...points.map(point => pct(window[key][measure]?.[point])),
+      ])
+    )), "暂无数据", 11);
+    byId("drawdown-detail-window").replaceChildren(...result.windows.map((window, i) => new Option(window.months + " 个月", i)));
+    byId("drawdown-output").hidden = false;
+    renderDrawdownSamples();
+  } catch (error) {
+    if (request === drawdownRequest) status("drawdown-status", error.message, true);
   }
 }
 
@@ -665,6 +748,9 @@ byId("settings").addEventListener("submit", async (event) => {
   }
 });
 function switchBasket(basket) {
+  drawdownRequest += 1;
+  byId("drawdown-output").hidden = true;
+  status("drawdown-status", "");
   settings.basket = basket;
   settings.index = "";
   settings.lookback = null;
@@ -739,6 +825,16 @@ byId("round").addEventListener("click", () => {
 byId("basket-search").addEventListener("input", renderBasket);
 byId("basket-filter").addEventListener("change", renderBasket);
 byId("ddb").addEventListener("click", () => sync("ddb", byId("ddb")));
+byId("drawdown-form").addEventListener("submit", runDrawdown);
+byId("drawdown-detail-window").addEventListener("change", renderDrawdownSamples);
+byId("drawdown-detail-measure").addEventListener("change", renderDrawdownSamples);
+byId("drawdown-sync").addEventListener("click", event => {
+  if (byId("drawdown-start").reportValidity() && byId("drawdown-start").value) {
+    sync("ddb", event.currentTarget, byId("drawdown-start").value);
+  } else status("drawdown-status", "请先填写回看起日", true);
+});
+byId("import-opening").addEventListener("click", () => chooseImport("holdings", null, true));
+byId("opening-date").addEventListener("change", () => showPreview());
 byId("ddb-gaps")?.addEventListener("toggle", event => {
   if (event.currentTarget.open && ddbProgress.job?.remaining) loadDdbGaps(ddbProgress.offset);
 });

@@ -196,6 +196,24 @@ def replacement_row(db, identifier, kind):
 
 def stage(path, kind, filename, document, replace_id=None):
     with transaction(path, update=True) as db:
+        if opening := document.get("opening"):
+            if kind != "holdings" or replace_id is not None or db.execute(
+                "select 1 from imports where kind='holdings' and superseded_by is null"
+            ).fetchone():
+                raise ValueError("首仓计划只能导入没有持仓记录的篮子")
+            blacklist = db.execute("select rows from imports where kind='blacklist' and superseded_by is null "
+                                   "and day<=? order by day desc,id desc limit 1", (opening,)).fetchone()
+            if blacklist is None:
+                raise ValueError("请先在同一篮子导入首仓日期已生效的黑名单")
+            blocked = {row["symbol"] for row in json.loads(blacklist["rows"])}
+            wanted = [row for row in document["records"] if row["quantity"] > 0]
+            excluded = [row["symbol"] for row in wanted if row["symbol"] in blocked]
+            document["records"] = [row for row in wanted if row["symbol"] not in blocked]
+            if not document["records"]:
+                raise ValueError("剔除后没有可建仓的证券")
+            document["date"] = opening
+            document["warnings"].append(f"计划买入 {len(wanted)} 只，剔除 {len(excluded)} 只，余 {len(document['records'])} 只保留原股数")
+            document["excluded"] = excluded
         if replace_id is not None:
             replacement_row(db, replace_id, kind)
         expires = (datetime.now(UTC) - timedelta(hours=2)).isoformat(timespec="seconds")
@@ -228,6 +246,8 @@ def commit(path, token, day, benchmark, cash, expected_kind):
             raise ValueError("导入类型已变化，请重新预览")
         if draft["base_version"] != version(db):
             raise ValueError("有其他导入已生效，请刷新预览后再确认")
+        if document.get("opening") and day != document["opening"]:
+            raise ValueError("首仓日期已变化，请重新预览")
         replace_id = document.get("replace_id")
         replaced = replacement_row(db, replace_id, kind) if replace_id is not None else None
         rows = document["records"]

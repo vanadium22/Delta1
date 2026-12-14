@@ -15,7 +15,7 @@ from zipfile import BadZipFile
 from flask import Flask, Response, abort, jsonify, render_template, request, send_file
 from openpyxl.utils.exceptions import InvalidFileException
 
-from . import analytics, connection_settings, market, store, workbooks
+from . import analytics, connection_settings, drawdown, market, store, workbooks
 from .browser_lifecycle import BrowserLifecycle
 from .ddb_sync import DDBDownload, DDBJobs
 
@@ -115,7 +115,7 @@ def sync_ddb(config, index, stocks, days, *, force, allow_vpn, job):
 
 
 def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False, database=None, lookback=None,
-            allow_vpn=False, job=None):
+            allow_vpn=False, job=None, study_start=""):
     database = database or config["DATABASE"]
     today = market.china_now()
     today_text = today.date().isoformat()
@@ -150,6 +150,8 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
         start = (end - timedelta(days=8)).isoformat()
     else:
         start = max(snapshot["snapshots"][0]["day"], (end - timedelta(days=365)).isoformat())
+    if study_start and source == "ddb" and not smoke:
+        start = min(start, study_start)
     allowed = MAX_LOOKBACK + 21 if source == "ddb" else 366
     if (end - date.fromisoformat(start)).days > allowed or start > cutoff:
         raise ValueError("行情同步区间超出可用范围，请核对日期")
@@ -423,9 +425,16 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
             abort(413)
         if not raw:
             raise ValueError("文件为空")
+        opening = request.form.get("opening", "")
+        if opening:
+            if kind != "holdings":
+                raise ValueError("首仓计划须按持仓导入")
+            opening = request_day(opening)
+            if not calendar_days(opening, opening):
+                raise ValueError("首仓日期应为沪深交易日")
         try:
             document = workbooks.preview(raw, filename, kind, request.form.get("sheet", ""),
-                                         request.form.get("unit", "auto"))
+                                         request.form.get("unit", "auto"), opening=bool(opening))
         except (BadZipFile, InvalidFileException, KeyError, OSError, EOFError):
             raise ValueError("文件内容不是可读取的 Excel，请重新保存后导入") from None
         except Exception as error:
@@ -433,9 +442,13 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
                 raise ValueError("Excel 内容损坏或加密，请另存为可读取的工作簿") from None
             raise
         token = None
-        records = document["records"]
-        if not document["errors"] and (kind != "trades" or records or replace_id is not None):
+        if opening:
+            if document["date"] and document["date"] != opening:
+                raise ValueError("首仓日期与持仓表日期不一致")
+            document["opening"] = opening
+        if not document["errors"] and (kind != "trades" or document["records"] or replace_id is not None):
             token = store.stage(database, kind, filename, document, replace_id)
+        records = document["records"]
         return jsonify(**{key: value for key, value in document.items() if key != "records"},
                        rows=records[:12], count=len(records), token=token, filename=filename)
 
@@ -480,9 +493,44 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         index = workbooks.symbol(payload.get("index") or basket["benchmark"], benchmark=True)
         lookback = requested_lookback(payload.get("lookback") or saved_lookback(database))
         day = request_day(payload.get("day"))
-        run = partial(refresh, app.config, index, day, "ddb", database=database, lookback=lookback, allow_vpn=True)
+        study_start = workbooks.iso_day(payload["study_start"]) if payload.get("study_start") else ""
+        run = partial(refresh, app.config, index, day, "ddb", database=database, lookback=lookback, allow_vpn=True,
+                      study_start=study_start)
         job = app.config["DDB_JOBS"].start(basket["name"], index, run)
         return jsonify(job.snapshot()), 202
+
+    @app.post("/api/drawdown")
+    def drawdown_study():
+        payload = request.get_json()
+        basket, database = basket_scope(app.config, payload.get("basket"))
+        index = workbooks.symbol(payload.get("index") or basket["benchmark"], benchmark=True)
+        as_of = request_day(payload.get("day"))
+        start = workbooks.iso_day(payload.get("start"))
+        end = workbooks.iso_day(payload.get("end"))
+        threshold = workbooks.number(payload.get("threshold"), "建仓点位", positive=True)
+        months = payload.get("months")
+        if not isinstance(months, list) or not months or len(months) > 12:
+            raise ValueError("请设置 1 至 12 个未来窗口")
+        horizons = sorted({workbooks.number(value, "未来月数", integer=True, positive=True) for value in months})
+        if horizons[-1] > 36:
+            raise ValueError("未来窗口须在 1 至 36 个月内")
+        if start > end or end > as_of or (date.fromisoformat(as_of) - date.fromisoformat(start)).days > MAX_LOOKBACK:
+            raise ValueError("回看起止须处于估值日前 1095 个自然日内")
+        snapshots = store.state(database, index, as_of, include_quotes=False)["snapshots"]
+        opening = snapshots[0] if snapshots else None
+        positions = analytics.quantities(opening["rows"]) if opening else {}
+        stocks = list(positions)
+        quotes = store.market_quotes(database, index, stocks, as_of, ddb=False)
+        quotes.extend(store.market_quotes(app.config["DDB_CACHE"], index, stocks, as_of, ddb=True))
+        if as_of == market.china_now().date().isoformat() and not any(
+            row["day"] == as_of and row["asset"] == "index" and row["source"] != "Wind 实时" for row in quotes
+        ):
+            as_of = (date.fromisoformat(as_of) - timedelta(days=1)).isoformat()
+        days = calendar_days(start, as_of)
+        if not days:
+            raise ValueError("区间内没有可观察的交易日")
+        return jsonify(**drawdown.study(quotes, index, positions, days, end, as_of, threshold, horizons),
+                       opening=opening["day"] if opening else None, positions=len(positions), as_of=as_of)
 
     @app.get("/api/quotes/ddb/jobs/<identifier>")
     def ddb_progress(identifier):
