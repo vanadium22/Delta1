@@ -15,6 +15,7 @@ from index_strategy.history.protected_config import CredentialError
 
 from .app_download import error_message, run
 from .app_settings import DEFAULT_HOME, DEFAULT_OUTPUT, Settings, credential_fields, local_path, output_directory
+from .basis import PRODUCTS
 from .chart import BasisChart
 from .sample import REPO
 
@@ -87,7 +88,7 @@ class App:
 
     def build_work(self, frame):
         frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(3, weight=1)
+        frame.rowconfigure(4, weight=1)
         default = self.settings.data.get("output_directory") or str(DEFAULT_OUTPUT)
         self.directory = tk.StringVar(value=default)
         self.first_date = tk.StringVar()
@@ -115,18 +116,32 @@ class App:
         cards = ttk.Frame(frame, style="Panel.TFrame", padding=(0, 8, 0, 10))
         cards.grid(row=2, column=0, columnspan=4, sticky="ew")
         self.metrics = {}
-        for i, name in enumerate(("交易日数", "跳过完整日", "基差行数", "缺失分钟")):
+        for i, name in enumerate(("交易日数", "跳过完整日", "基差行数", "缺失分钟", "数据齐备率")):
             cards.columnconfigure(i, weight=1)
             cell = ttk.Frame(cards, style="Panel.TFrame")
             cell.grid(row=0, column=i, sticky="w", padx=(0, 14))
             ttk.Label(cell, text=name, style="Hint.TLabel").pack(anchor="w")
             self.metrics[name] = tk.StringVar(value="—")
             ttk.Label(cell, textvariable=self.metrics[name], style="Value.TLabel").pack(anchor="w")
+        controls = ttk.Frame(frame, style="Panel.TFrame")
+        controls.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        ttk.Label(controls, text="查看交易日", style="Panel.TLabel").pack(side="left")
+        self.review_day = ttk.Combobox(controls, width=19, state="readonly")
+        self.review_day.pack(side="left", padx=10)
+        self.review_day.bind("<<ComboboxSelected>>", self.review_session)
+        ttk.Label(controls, text="齐备率按双口径基差及两腿成交量均有效的行数计算", style="Hint.TLabel").pack(side="left")
         review = ttk.Notebook(frame)
-        review.grid(row=3, column=0, columnspan=4, sticky="nsew")
+        review.grid(row=4, column=0, columnspan=4, sticky="nsew")
         self.coverage = self.table(review, "分钟覆盖", (
             ("标的", 108), ("有效/应有", 95), ("缺失分钟", 92), ("无效收盘", 92),
-            ("重复", 65), ("剔除记录", 92),
+            ("缺成交量", 78), ("重复", 65), ("剔除记录", 92),
+        ))
+        self.gaps = self.table(review, "缺失明细", (
+            ("标的", 135), ("缺项", 160), ("分钟（上海时间）", 220),
+        ))
+        self.mapping = self.table(review, "合约映射", (
+            ("连续代码", 85), ("实际合约", 112), ("到期日", 105), ("剩余天数", 85),
+            ("指数", 108), ("ETF", 108),
         ))
         self.basis = self.table(review, "收盘基差", (
             ("实际合约", 110), ("剩余天数", 85), ("指数基差（点）", 108), ("ETF 基差（点）", 106),
@@ -325,24 +340,58 @@ class App:
         for name, key in (("交易日数", "trading_days"), ("跳过完整日", "reused_days"),
                           ("基差行数", "basis_rows"), ("缺失分钟", "missing_minute_rows")):
             self.metrics[name].set(str(summary[key]))
-        for table in (self.coverage, self.basis):
+        self.metrics["数据齐备率"].set(f"{summary['complete_pct']:.4f}%")
+        self.sessions = result.sessions
+        self.review_day.configure(values=[
+            str(item.day) + ("" if item.summary.get("complete") else "  · 有缺项") for item in self.sessions
+        ])
+        self.review_day.current(len(self.sessions) - 1)
+        self.show_session(result.coverage, result.latest_basis, self.sessions[-1])
+        self.last_output = result.directory
+        self.open_button.configure(state="normal")
+        self.chart.set_range(summary["first_session"], summary["last_session"])
+        label = "已保存，分钟及基差完整" if not summary["incomplete_sessions"] else "已保存，有缺项，详见缺失明细"
+        self.status.set(f"{label}  {result.directory}")
+
+    def review_session(self, _event):
+        item = self.sessions[self.review_day.current()]
+        try:
+            frame = item.basis()
+            self.show_session(item.quality().items(), frame.loc[frame.minute_end.eq(frame.minute_end.max())], item)
+        except (OSError, ValueError, KeyError):
+            self.clear_review()
+            self.status.set("该日批次无法读取，请重新处理所选日期。")
+
+    def clear_review(self):
+        for table in (self.coverage, self.basis, self.mapping, self.gaps):
             table.delete(*table.get_children())
-        for code, audit in result.coverage:
+
+    def show_session(self, coverage, latest, item):
+        self.clear_review()
+        for product in item.summary.get("missing_anchors", []):
+            self.gaps.insert("", "end", values=(product, "ETF 换算锚点", "全天"))
+        for code, audit in coverage:
+            need_volume = code.endswith(".CFE") or code in {pair[1] for pair in PRODUCTS.values()}
+            for field, title in (("missing_labels", "缺行情"), ("invalid_close_labels", "无效收盘"),
+                                 ("missing_volume_labels", "缺成交量")):
+                if field == "missing_volume_labels" and not need_volume:
+                    continue
+                for timestamp in audit[field]:
+                    self.gaps.insert("", "end", values=(code, title, timestamp[11:16]))
             self.coverage.insert("", "end", values=(
                 code, f"{audit['valid_closes']}/{audit['expected_rows']}",
                 len(audit["missing_labels"]), len(audit["invalid_close_labels"]),
+                len(audit["missing_volume_labels"]) if need_volume else "—",
                 audit["identical_duplicates_removed"], len(audit["excluded_labels"]),
             ))
-        for row in result.latest_basis.itertuples():
+        for row in latest.itertuples():
+            self.mapping.insert("", "end", values=(
+                row.series, row.contract, row.expiry, row.remaining_days, row.index, row.etf,
+            ))
             values = (row.index_basis_points, row.etf_basis_points, row.index_annualized_pct, row.etf_annualized_pct)
             self.basis.insert("", "end", values=(
                 row.contract, row.remaining_days, *("—" if pd.isna(v) else f"{v:.3f}" for v in values),
             ))
-        self.last_output = result.directory
-        self.open_button.configure(state="normal")
-        self.chart.set_range(summary["first_session"], summary["last_session"])
-        label = "已保存，分钟及基差完整" if not summary["incomplete_sessions"] else "已保存，有缺项，详见范围汇总"
-        self.status.set(f"{label}  {result.directory}")
 
 
 def main():

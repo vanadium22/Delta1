@@ -76,6 +76,7 @@ def calculate(day, aligned, contracts, anchors):
                 "anchor_date": anchor["anchor_date"], "index_anchor_close": anchor["index_anchor_close"],
                 "etf_unit_nav": anchor["etf_unit_nav"], "etf_scale": anchor["etf_scale"],
                 "etf_spot_points": etf_spot, "future_close": future,
+                "future_volume": aligned[contract].get("volume", np.nan),
                 "index_basis_points": index_basis, "etf_basis_points": etf_basis,
                 "index_annualized_pct": index_basis / index["close"] * factor,
                 "etf_annualized_pct": etf_basis / etf_spot * factor,

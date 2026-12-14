@@ -7,7 +7,7 @@ if not defined MINUTE_PYTHON if exist "%CD%\.venvs\numeric_excel\Scripts\python.
 if not defined MINUTE_PYTHON if exist "%CD%\.venv\Scripts\python.exe" set "MINUTE_PYTHON=%CD%\.venv\Scripts\python.exe"
 if not defined MINUTE_PYTHON for %%P in (python.exe) do set "MINUTE_PYTHON=%%~$PATH:P"
 if not defined MINUTE_PYTHON goto failed
-"%MINUTE_PYTHON%" -B -X utf8 -c "import tkinter, pandas, dolphindb; import minute_etf_basis.desktop"
+"%MINUTE_PYTHON%" -B -X utf8 -c "import tkinter, pandas, pyarrow, dolphindb; import minute_etf_basis.desktop"
 if errorlevel 1 goto failed
 if /i "%~1"=="--check" goto done
 for %%P in ("%MINUTE_PYTHON%") do set "MINUTE_PYTHONW=%%~dpPpythonw.exe"
@@ -24,7 +24,7 @@ popd
 exit /b 0
 
 :failed
-echo Set SWHY_DELTA1_PYTHON to a Python environment with Tk, pandas and DolphinDB SDK.
+echo Set SWHY_DELTA1_PYTHON to a Python environment with Tk, pandas, pyarrow and DolphinDB SDK.
 popd
 if /i not "%~1"=="--check" pause
 exit /b 1

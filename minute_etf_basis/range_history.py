@@ -10,7 +10,8 @@ from uuid import uuid4
 import pandas as pd
 
 from .app_settings import local_path
-from .basis import PRODUCTS, minute_labels
+from .basis import PRODUCTS, TIMEZONE, minute_labels
+from .research import read_minutes, save_month, validate_day
 from .sample import contract_map, merge_quotes, source_timestamps
 
 
@@ -18,7 +19,7 @@ BASIS_FIELDS = ("index_basis_points", "etf_basis_points", "index_annualized_pct"
 BASIS_COLUMNS = (
     "minute_end", "trade_date", "product", "slot", "series", "contract", "expiry", "remaining_days",
     "index", "etf", "index_close", "etf_close", "etf_volume_shares", "anchor_date", "index_anchor_close",
-    "etf_unit_nav", "etf_scale", "etf_spot_points", "future_close", *BASIS_FIELDS,
+    "etf_unit_nav", "etf_scale", "etf_spot_points", "future_close", "future_volume", *BASIS_FIELDS,
 )
 DAILY_FILES = ("ddb_minutes.csv", "anchors.csv", "coverage.csv", "quality.json")
 
@@ -37,6 +38,15 @@ class Daily:
             raise ValueError("保存的分钟基差与交易日不符")
         frame["slot"] = frame.slot.str.zfill(2)
         frame["series"] = frame["product"] + frame.slot
+        if "future_volume" not in frame:
+            raw = pd.read_csv(local_path(self.path / "ddb_minutes.csv"))
+            futures = raw.loc[raw.symbol.isin(frame.contract)].copy()
+            futures["timestamp"] = source_timestamps(futures.timestamp)
+            keys = pd.MultiIndex.from_arrays([
+                frame.contract, pd.to_datetime(frame.minute_end, utc=True).dt.tz_convert(TIMEZONE).dt.tz_localize(None)
+            ])
+            volume = futures.set_index(["symbol", "timestamp"]).get("volume", pd.Series(dtype=float))
+            frame["future_volume"] = volume.reindex(keys).to_numpy()
         return frame.loc[:, list(BASIS_COLUMNS)]
 
     def contracts(self):
@@ -84,7 +94,9 @@ class Daily:
             return (
                 set(frame.series) == expected and len(frame) == len(grid) * len(expected)
                 and times.isin(grid).all() and not frame.assign(minute_end=times).duplicated(["series", "minute_end"]).any()
-                and frame[[*BASIS_FIELDS[:2], "etf_volume_shares"]].notna().all().all()
+                and frame[list(BASIS_FIELDS[:2])].notna().all().all()
+                and frame[["future_volume", "etf_volume_shares"]].apply(
+                    lambda v: v.ge(0) & v.lt(float("inf"))).all().all()
                 and annual.notna().all().all()
                 and set(self.contracts()) == set(PRODUCTS)
             )
@@ -193,6 +205,8 @@ def export_range(root, days, requested, reused, now, report):
     name = f"{days[0].day}_to_{days[-1].day}_{now.strftime('%H%M%S')}_{uuid4().hex[:8]}"
     destination = parent / name
     basis_rows = 0
+    month_parts = []
+    usable = 0
     with TemporaryDirectory(prefix=".pending-", dir=parent) as directory:
         staged = Path(directory) / "range"
         staged.mkdir()
@@ -203,6 +217,15 @@ def export_range(root, days, requested, reused, now, report):
             for position, daily in enumerate(days):
                 report(f"正在汇总连续档位 {position + 1}/{len(days)}")
                 frame = daily.basis().sort_values(["minute_end", "series"], kind="stable")
+                frame["minute_end"] = pd.to_datetime(frame.minute_end, utc=True).dt.tz_convert(TIMEZONE)
+                validate_day(frame, daily.day, daily.contracts())
+                usable += int(frame[["index_basis_points", "etf_basis_points", "etf_volume_shares",
+                                     "future_volume"]].notna().all(axis=1).sum())
+                month_parts.append(frame)
+                if position + 1 == len(days) or days[position + 1].day.replace(day=1) != daily.day.replace(day=1):
+                    report(f"正在保存 {daily.day:%Y-%m} 的 Parquet 分区")
+                    save_month(root, month_parts)
+                    month_parts.clear()
                 frame.to_csv(data, index=False, header=position == 0)
                 contract_map(frame).to_csv(mapping, index=False, header=position == 0)
                 basis_rows += len(frame)
@@ -211,6 +234,7 @@ def export_range(root, days, requested, reused, now, report):
             "requested_to": str(requested[1] or days[-1].day),
             "first_session": str(days[0].day), "last_session": str(days[-1].day),
             "trading_days": len(days), "reused_days": reused, "processed_days": len(days) - reused,
+            "usable_rows": usable, "complete_pct": round(100 * usable / basis_rows, 4),
             "basis_rows": basis_rows, "missing_minute_rows": sum(d.summary["missing_minute_rows"] for d in days),
             "incomplete_sessions": [str(d.day) for d in days if not d.summary.get("complete")],
             "daily_batches": [d.path.name for d in days],
@@ -222,9 +246,17 @@ def export_range(root, days, requested, reused, now, report):
 
 
 def select_series(root, first, last, series, field):
-    parts = []
+    parts, covered = [], set()
+    columns = ["minute_end", "contract", field]
+    try:
+        cached = read_minutes(root, series[:2], first, last, series[2:])
+    except FileNotFoundError:
+        pass
+    else:
+        covered.update(cached.trade_date)
+        parts.append(cached[columns])
     for day, records in sorted(catalog(root).items()):
-        if not first <= day <= last:
+        if not first <= day <= last or day.isoformat() in covered:
             continue
         candidates = sorted(records, key=lambda record: bool(record.summary.get("complete")), reverse=True)
         for record in candidates:
@@ -236,6 +268,9 @@ def select_series(root, first, last, series, field):
             except (OSError, KeyError, AttributeError, TypeError, ValueError):
                 continue
             if not selected.empty:
+                selected = selected.assign(minute_end=pd.to_datetime(selected.minute_end, utc=True).dt.tz_convert(TIMEZONE))
                 parts.append(selected)
                 break
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["minute_end", "contract", field])
+    if not parts:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(parts, ignore_index=True).sort_values("minute_end", ignore_index=True)
