@@ -401,6 +401,7 @@ async function loadReport() {
     byId("benchmark").value = data.benchmark;
     byId("active-basket").replaceChildren(...data.baskets.map(basket =>
       new Option(basket.name, basket.id, false, basket.id === data.basket_id)));
+    if (byId("basket-registry-count")) text("basket-registry-count", `当前账簿和篮子（${data.baskets.length} 个）`);
     if (byId("delete-basket")) byId("delete-basket").disabled = !data.can_archive_baskets;
     text("source-status", (data.ddb_configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
     renderOverview();
@@ -749,8 +750,10 @@ byId("settings").addEventListener("submit", async (event) => {
 });
 function switchBasket(basket) {
   drawdownRequest += 1;
-  byId("drawdown-output").hidden = true;
-  status("drawdown-status", "");
+  if (byId("drawdown-output")) {
+    byId("drawdown-output").hidden = true;
+    status("drawdown-status", "");
+  }
   settings.basket = basket;
   settings.index = "";
   settings.lookback = null;
@@ -825,16 +828,17 @@ byId("round").addEventListener("click", () => {
 byId("basket-search").addEventListener("input", renderBasket);
 byId("basket-filter").addEventListener("change", renderBasket);
 byId("ddb").addEventListener("click", () => sync("ddb", byId("ddb")));
-byId("drawdown-form").addEventListener("submit", runDrawdown);
-byId("drawdown-detail-window").addEventListener("change", renderDrawdownSamples);
-byId("drawdown-detail-measure").addEventListener("change", renderDrawdownSamples);
-byId("drawdown-sync").addEventListener("click", event => {
+byId("drawdown-form")?.addEventListener("submit", runDrawdown);
+byId("drawdown-detail-window")?.addEventListener("change", renderDrawdownSamples);
+byId("drawdown-detail-measure")?.addEventListener("change", renderDrawdownSamples);
+byId("drawdown-sync")?.addEventListener("click", event => {
   if (byId("drawdown-start").reportValidity() && byId("drawdown-start").value) {
     sync("ddb", event.currentTarget, byId("drawdown-start").value);
   } else status("drawdown-status", "请先填写回看起日", true);
 });
-byId("import-opening").addEventListener("click", () => chooseImport("holdings", null, true));
-byId("opening-date").addEventListener("change", () => showPreview());
+byId("import-opening")?.addEventListener("click", () => chooseImport("holdings", null, true));
+byId("import-opening-in-panel")?.addEventListener("click", () => chooseImport("holdings", null, true));
+byId("opening-date")?.addEventListener("change", () => showPreview());
 byId("ddb-gaps")?.addEventListener("toggle", event => {
   if (event.currentTarget.open && ddbProgress.job?.remaining) loadDdbGaps(ddbProgress.offset);
 });

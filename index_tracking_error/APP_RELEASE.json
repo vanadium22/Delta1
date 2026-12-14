@@ -10,6 +10,7 @@
   "tracking_window": {"calendar_days_default": 365, "configurable_per_basket": true},
   "tracking_metrics": ["annualized_tracking_error", "cumulative_excess_return", "benchmark_return", "portfolio_return"],
   "opening_plan": "filter the effective blacklist and keep approved share counts",
+  "basket_registry_display": "load saved baskets when rendering the page and display the active ledger path",
   "extreme_drawdown": {"entry": "index close strictly below the user threshold", "default_months": [1, 3, 6, 12]},
   "daily_valuation_display": "completion status or data gap with the calculation basis",
   "history_replay": {"calendar_days_default": 365, "weights": "current holdings valued at latest complete close"},

@@ -13,6 +13,7 @@
       <div class="title-block"><span class="brand-mark" aria-hidden="true">Δ</span><h1>指数跟踪误差</h1></div>
       <div class="actions">
         <span id="source-status" class="source-status">Wind 手动</span>
+        <button type="button" id="import-opening" class="quiet">导入首仓计划并剔除黑名单</button>
         <button type="button" id="ddb" class="quiet">同步 DDB</button>
         <details id="wind">
           <summary>使用 Wind</summary>
@@ -29,7 +30,9 @@
   <main class="shell">
     <div class="workspace-filter">
       <form id="settings" class="toolbar">
-        <label>篮子<select id="active-basket"><option value="default">默认篮子</option></select></label>
+        <label>篮子<select id="active-basket">
+          {% for basket in baskets %}<option value="{{ basket.id }}">{{ basket.name }}</option>{% endfor %}
+        </select></label>
         <button type="button" class="outline" id="new-basket">新建篮子</button>
         <button type="button" class="outline" id="delete-basket" disabled>删除篮子</button>
         <label>基准指数<input id="benchmark" value="000300.SH" spellcheck="false" required></label>
@@ -38,6 +41,10 @@
         <button type="submit" class="outline">查询</button>
       </form>
       <p class="muted" id="market-status" role="status"></p>
+      <details class="notice">
+        <summary id="basket-registry-count">当前账簿和篮子（{{ baskets|length }} 个）</summary>
+        <p class="muted">账簿位置 <code>{{ database }}</code></p>
+      </details>
       <section class="ddb-progress" id="ddb-progress" aria-labelledby="ddb-progress-title" hidden>
         <div class="ddb-progress-heading">
           <strong id="ddb-progress-title">DDB 行情同步</strong>
@@ -186,7 +193,7 @@
           <h3>实盘持仓</h3><p class="muted" id="holdings-status">未导入持仓</p>
           <p>可导入「组合证券」或自定义持仓表。首日可同时录入日终现金。</p>
           <div class="card-actions"><button type="button" class="primary" data-import="holdings">导入持仓</button><a href="/api/template/holdings">模板</a></div>
-          <div class="card-actions"><button type="button" class="outline" id="import-opening">导入首仓计划并剔除黑名单</button></div>
+          <div class="card-actions"><button type="button" class="outline" id="import-opening-in-panel">导入首仓计划并剔除黑名单</button></div>
         </article>
         <article class="surface import-card">
           <h3>黑名单</h3><p class="muted" id="blacklist-status">未导入黑名单</p>

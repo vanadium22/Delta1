@@ -317,7 +317,9 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
     @app.get("/")
     def page():
-        return render_template("index.html", manage_browser=bool(app.config.get("BROWSER_LIFECYCLE")))
+        database = app.config["DATABASE"]
+        return render_template("index.html", manage_browser=bool(app.config.get("BROWSER_LIFECYCLE")),
+                               baskets=store.list_baskets(database), database=database)
 
     @app.get("/api/browser-tab")
     def browser_tab():

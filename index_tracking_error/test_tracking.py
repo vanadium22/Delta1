@@ -227,6 +227,19 @@ class ExcelImportTest(TestCase):
         self.assertEqual(self.commit("holdings", staged).status_code, 200)
         self.assertEqual(opening(sheet).status_code, 400)
 
+    def test_page_shows_existing_baskets_and_opening_entry_independently_of_report(self):
+        database = self.app.config["DATABASE"]
+        saved = store.create_basket(database, "历史测试篮子", "000300.SH")
+        with patch("index_tracking_error.app.report", side_effect=ValueError("模拟估值不可用")):
+            self.assertEqual(self.client.get("/api/dashboard").status_code, 400)
+            page = self.client.get("/")
+        html = page.get_data(as_text=True)
+        self.assertIn(saved["id"], html)
+        self.assertIn("历史测试篮子", html)
+        self.assertIn("当前账簿和篮子（2 个）", html)
+        self.assertIn(str(database), html)
+        self.assertIn("导入首仓计划并剔除黑名单", html)
+
     def test_drawdown_api_uses_independent_entries_and_peak_to_trough_loss(self):
         doc = self.preview("holdings", excel(("持仓", [["证券代码", "持仓股数"], ["600519.SH", 100]])))
         self.assertEqual(self.commit("holdings", doc).status_code, 200)
