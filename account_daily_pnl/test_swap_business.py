@@ -112,8 +112,8 @@ class SwapBusinessTests(unittest.TestCase):
                    side_effect=lambda path, *a, **k: path.write_bytes(b"PNG")):
             result = publish_swap_business(self.root, days, day, sources, self.cache,
                                            accounts={day: {}}, tables=tables, contract_audit=audit)
-        self.assertEqual(tables[0][2][0][11:], (-20, -4, 0))
-        self.assertEqual(tables[0][2][1][11:], (20, 4, 4))
+        self.assertEqual(tables[0][2][0][11:14], (-20, -4, 0))
+        self.assertEqual(tables[0][2][1][11:14], (20, 4, 4))
         calc = {name: rows for name, _, rows in audit.tables(sources, self.cache / "audit")}
         for i, (key, title, expected) in enumerate([("lending", "融券", 0), ("client_position", "多头业务", 4)]):
             self.assertEqual(Decimal(result["groups"][key]["annual"]["rows"][0]["daily"]), expected)
@@ -138,14 +138,29 @@ class SwapBusinessTests(unittest.TestCase):
     def test_review_cutoff_missing_quotes_and_late_day(self):
         from datetime import date
         day = date(2026, 12, 10)
-        cols = ("交易日", "业务", "标的", "期末场外净数量", "2602期末数量", "期末净敞口", "收盘")
-        rows = [(day, "融券收益", code, q + 2, -2, q, price)
+        cols = ("交易日", "业务", "标的", "期末原始净敞口", "业务间对冲数量", "剩余敞口划转数量",
+                "对冲后剩余敞口数量", "收盘", "对冲后剩余敞口市值")
+        rows = [(day, "融券收益", code, q + 2, -2, 0, q, price, q * price if price else None)
                 for code, q, price in [("A", 50000, 10), ("B", -50001, 10), ("C", 49999, 10), ("D", 1, None)]]
         tables = [("业务敞口明细", cols, rows)]
         review = exposure_review(tables, "融券收益", day.isoformat())
         self.assertEqual([r[0] for r in review[2]], ["B", "A", "D"])
         self.assertEqual(review[2][0][-1], -500010)
         self.assertFalse(exposure_review(tables, "多头业务收益", "2026-12-11")[1])
+
+    def test_missing_marks_use_exact_dates_including_flat_exit(self):
+        from .swap_business import supplement_prices
+        prior, day = days = ["2026-12-09", "2026-12-10"]
+        code = "600001.SH"
+        trace = {prior: {"exposure": {code: {"units": {"lending": "5"}, "price": None}}},
+                 day: {"exposure": {}}}
+        with patch("account_daily_pnl.prices.resolve", return_value=(
+                {(day, code): (Decimal(7), "Wind:close")}, [])) as lookup:
+            supplement_prices(days, trace, {day: {}}, self.root, {}, True)
+        self.assertEqual(lookup.call_args.args[0], {(prior, code), (day, code)})
+        self.assertTrue(lookup.call_args.kwargs["no_wind"])
+        self.assertIsNone(trace[prior]["exposure"][code]["price"])
+        self.assertEqual(trace[day]["exposure"][code]["price"], "7")
 
     def test_four_direction_pairs_and_exclusions_with_index_etf(self):
         prior, day = "2026-11-30", "2026-12-01"

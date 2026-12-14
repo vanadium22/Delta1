@@ -301,13 +301,13 @@ def draw_exposure_review(canvas, review):
     day, available, rows = review
     missing = sum(row[-1] is None for row in rows)
     canvas.panel(46, 553, 1468, 108 + 38 * max(1, len(rows)))
-    canvas.text(72, 593, "期末净敞口复核", size=25, bold=True, color=INK)
+    canvas.text(72, 593, "期末剩余敞口", size=25, bold=True, color=INK)
     canvas.text(302, 592, day or "估值日待补", size=20, color=MUTED)
     summary = f"绝对值 ≥ 50 万元    {len(rows) - missing} 个标的" if available else "待补数据"
     if missing:
         summary += f"    另有 {missing} 个缺价"
     canvas.text(1486, 592, summary, size=19, color=BLUE, align="right")
-    headers = ("标的代码", "场外净数量", "2602 归属数量", "净敞口数量", "收盘价（元）", "净敞口（万元）")
+    headers = ("标的代码", "原始净敞口数量", "抵消及划转数量", "剩余数量", "收盘价（元）", "剩余敞口（万元）")
     xs = (74, 500, 759, 1000, 1215, 1486)
     canvas.fill(60, 609, 1440, 38, HIGHLIGHT)
     for j, (x, name) in enumerate(zip(xs, headers)):
@@ -315,17 +315,17 @@ def draw_exposure_review(canvas, review):
     if not rows:
         message = "无达到阈值的标的" if available else "缺少有效的期末敞口明细，请核对业务归属日汇总"
         canvas.text(74, 675, message, size=18, color=MUTED)
-    for i, (code, otc, owned, net, close, value) in enumerate(rows):
+    for i, (code, original, adjustment, net, close, value) in enumerate(rows):
         y = 647 + i * 38
         if i % 2:
             canvas.fill(60, y, 1440, 38, BACKGROUND)
-        cells = (code, lots(otc), lots(owned), lots(net), lots(close), amount(value) if value is not None else "缺价待核")
+        cells = (code, lots(original), lots(adjustment), lots(net), lots(close), amount(value) if value is not None else "缺价待核")
         for j, (x, cell) in enumerate(zip(xs, cells)):
             canvas.text(x, y + 26, cell, size=19, align="right" if j else "left",
                         color=signed_color(value) if j == 5 else INK, bold=j == 5)
 
 
-def write_swap_business_chart(path, rows, *, title, start, scope, review=None):
+def write_swap_business_chart(path, rows, *, title, start, scope, review=None, incomplete=()):
     latest = latest_row(rows, "daily")
     day = latest["day"] if latest else None
     height = 683 + 38 * max(1, len(review[2])) if review else 551
@@ -334,6 +334,8 @@ def write_swap_business_chart(path, rows, *, title, start, scope, review=None):
         profit_plot(canvas, rows, day, start)
         profit_metrics(canvas, latest, start)
         canvas.text(49, 524, "场外四项收益变动 ＋ 2602 归属净收益 ＋ 业务间对冲补回 ＋ 剩余敞口损益划转", size=17, color=MUTED)
+        if incomplete:
+            canvas.text(1490, 524, f"{len(incomplete)} 日有缺价未调整标的，详见日汇总", size=17, color=RED, align="right")
         if review:
             draw_exposure_review(canvas, review)
 

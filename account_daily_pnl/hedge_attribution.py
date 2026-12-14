@@ -251,6 +251,44 @@ def price_transfers(rows):
     return adjustments
 
 
+CLOSING_COLUMNS = ("业务间对冲数量", "剩余敞口划转数量", "对冲后剩余敞口数量", "对冲后剩余敞口市值", "对冲核查")
+
+
+def closing_exposures(rows):
+    """Offset only opposite closing exposures. Neither the holdings nor the carry state changes."""
+    pairs = defaultdict(dict)
+    for row in rows:
+        pairs[row[1]][row[2]] = row[8]
+    result = {}
+    for code, pair in pairs.items():
+        loan = pair.get(NAMES["lending"], ZERO)
+        client = pair.get(NAMES["client_position"], ZERO)
+        if loan * client >= ZERO:
+            continue
+        offset = min(abs(loan), abs(client)) * (-1 if loan > 0 else 1)
+        shift = -loan - offset
+        result[code, NAMES["lending"]] = (offset, shift)
+        result[code, NAMES["client_position"]] = (-offset, -shift)
+    return result
+
+
+def closing_detail(row, offsets, pending):
+    offset, shift = offsets.get((row[1], row[2]), (ZERO, ZERO))
+    remaining = row[8] + offset + shift
+    value = position_value(remaining, row[10] if row[10] and row[10] > 0 else None, 1)
+    notes = []
+    if pending:
+        notes.append("隔夜对冲缺价，保留调整前损益")
+    if value is None:
+        notes.append("剩余敞口缺收盘价")
+    return offset, shift, remaining, value, " ".join(notes)
+
+
+def top_moves(items):
+    ranked = sorted(items, key=lambda item: (-abs(item[1]), item[0]))
+    return "、".join(f"{code} {value / 10000:+.2f}" for code, value in ranked[:3])
+
+
 def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=None):
     combined = {g: {} for g in METRICS}
     daily, symbols, fills = [], [], []
@@ -265,6 +303,8 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
         status = "缺相邻估值日报、场内流水或账户核算待补"
         cash = accounts.get(day)
         transfers = {}
+        contributions = defaultdict(list)
+        pending_prices = set()
         if interrupted and cash is not None and all(not item["open"] for item in cash.values()):
             state, interrupted = {}, False
         if interrupted:
@@ -285,12 +325,21 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                     atomic_json(path, encode({"inputs": fingerprint, "result": result}))
                 state = result["state"]
                 transfers = price_transfers(result["symbols"])
-                if detail_days is None or day in detail_days:
-                    for row in result["symbols"]:
-                        g = next(g for g, name in NAMES.items() if name == row[2])
-                        asset = decimal_value(trace[day]["asset_pnl"].get(row[1], {}).get(g, ZERO))
-                        adj = transfers.get((row[1], g), (ZERO,) * 3)
-                        symbols.append((*row, asset, total([asset, row[12], *adj[:2]]), *adj))
+                show = detail_days is None or day in detail_days
+                offsets = closing_exposures(result["symbols"]) if show else {}
+                for row in result["symbols"]:
+                    g = next(g for g, name in NAMES.items() if name == row[2])
+                    asset = decimal_value(trace[day].get("asset_pnl", {}).get(row[1], {}).get(g, ZERO))
+                    adj = transfers.get((row[1], g), (ZERO,) * 3)
+                    pending = adj[0] is None
+                    if pending:
+                        pending_prices.add(row[1])
+                    pnl = total([asset, row[12]] if pending else [asset, row[12], *adj[:2]])
+                    if pnl:
+                        contributions[g].append((row[1], pnl))
+                    if show:
+                        symbols.append((*row, asset, pnl, *adj, *closing_detail(row, offsets, pending)))
+                if show:
                     fills.extend(result["fills"])
                 status = "期初按前收敞口估算" if fresh and any(row[5] for row in result["symbols"]) else ""
                 if any(row[2] == NAMES[PENDING] for row in result["symbols"]):
@@ -308,10 +357,16 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
         for g in BUCKETS:
             otc_value = otc[g].get(day) if g in METRICS else ZERO
             cash_value = result["cash"][g] if result else None
-            changes = [amounts for (_, owner), amounts in transfers.items() if owner == g]
+            changes = [amounts for (_, owner), amounts in transfers.items()
+                       if owner == g and amounts[0] is not None]
             adj = [total([item[i] for item in changes]) for i in range(3)] if result else [None] * 3
             actual = total([otc_value, cash_value, *adj[:2]])
-            issue = "业务间对冲缺价待核" if result and adj[0] is None else ""
+            issue = ""
+            if pending_prices and g in METRICS:
+                issue = "缺价未调整 " + "、".join(sorted(pending_prices))
+            drivers = [(code, amounts[0]) for (code, owner), amounts in transfers.items()
+                       if owner == g and amounts[0]]
+            shown_adj = [None] * 3 if issue and not changes else adj
             if g in METRICS:
                 combined[g][day] = actual
             asset_day = trace.get(day, {}).get("asset_pnl")
@@ -321,14 +376,16 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
             daily.append((day, NAMES[g], otc_value, cash_value, actual,
                           result["exposure_pnl"][g] if result else None,
                           result["control"] if result and g == PENDING else None,
-                          " ".join(filter(None, (status.strip(), issue, trace[day]["notes"].get(g)))),
-                          asset, interest, total([asset, cash_value, *adj[:2]]), *adj))
+                          " ".join(filter(None, (issue, status.strip(), trace[day]["notes"].get(g)))),
+                          asset, interest, total([asset, cash_value, *adj[:2]]), *shown_adj,
+                          top_moves(contributions[g]), top_moves(drivers)))
     table_data = [
         ("业务归属日汇总", ("交易日", "业务", "场外四项收益", "2602归属收益", "合计实际收益",
-         "其中隔夜敞口价格收益", "2602账户对照总收益", "状态", "场外资产收益", "场外利率收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS), daily),
+         "其中隔夜敞口价格收益", "2602账户对照总收益", "状态", "场外资产收益", "场外利率收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS,
+         "标的净收益前三（万元）", "对冲补回前三（万元）"), daily),
         ("业务敞口明细", ("交易日", "标的", "业务", "期初场外净数量", "期末场外净数量", "2602期初数量", "2602期末数量",
-         "期初净敞口", "期末净敞口", "昨收", "收盘", "实际净现金流", "2602归属收益", "其中隔夜敞口价格收益", "剩余期初估算数量",
-         "场外资产收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS), symbols),
+         "期初净敞口", "期末原始净敞口", "昨收", "收盘", "实际净现金流", "2602归属收益", "其中隔夜敞口价格收益", "剩余期初估算数量",
+         "场外资产收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS, *CLOSING_COLUMNS), symbols),
         ("2602逐笔归属", ("交易日", "标的", "流水ID", "成交时间", "类型", "业务", "归属数量", "成交价", "含费净现金流",
          "场外收盘对应目标", "分配前归属数量", "分配后归属数量", "分配前尚需对冲", "原成交方向", "原开平", "原流水数量"), fills)]
     tables = [(name, columns, [(date.fromisoformat(day), *row) for day, *row in rows]) for name, columns, rows in table_data]

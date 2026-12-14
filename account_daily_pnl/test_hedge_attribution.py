@@ -72,9 +72,55 @@ class HedgeAttributionTests(unittest.TestCase):
             expected = (a + b) * 2 if a * b < 0 else 0
             self.assertEqual(combined[LEND][day], 3 if a * b < 0 else 3 + a * 2)
             self.assertEqual(combined[CLIENT][day], 5 + (expected if a * b < 0 else b * 2))
-            self.assertEqual(tables[0][2][1][-1], expected)
+            self.assertEqual(tables[0][2][1][13], expected)
             for index in (11, 12):
                 self.assertEqual(sum(r[index] for r in tables[0][2]), 0)
+
+    def test_end_of_day_offsets_use_close_not_open_or_pending(self):
+        from .hedge_attribution import closing_exposures, closing_detail
+        for loan, client, expected in [(12, -10, (0, 2)), (-10, 13, (0, 3)), (4, -4, (0, 0)),
+                                       (8, 3, (8, 3)), (-7, 0, (-7, 0))]:
+            result = attribution_day("2026-12-11", snap(1, 1, 5), snap(loan, client, 7), {}, {}, True)
+            rows = result["symbols"]
+            offsets = closing_exposures(rows)
+            details = [closing_detail(row, offsets, False) for row in rows]
+            self.assertEqual(tuple(d[2] for d in details), expected)
+            self.assertEqual(sum(d[3] for d in details), (loan + client) * 7)
+            self.assertEqual(sum(d[0] for d in details), 0)
+            self.assertEqual(sum(d[1] for d in details), 0)
+            self.assertEqual([r[8] for r in rows], [loan, client])
+
+    def test_missing_price_keeps_known_pnl_and_other_transfers(self):
+        prior, day = days = ["2026-12-09", "2026-12-10"]
+        missing = "600001.SH"
+        trace = {}
+        for stamp, price in zip(days, [10, 12]):
+            data = snap(5, -5, price)
+            data[missing] = snap(4, -6, price if stamp == prior else None)[CODE]
+            trace[stamp] = {"exposure": data, "notes": {}, "asset_pnl": {
+                CODE: {LEND: "10", CLIENT: "-10"}, missing: {LEND: "3", CLIENT: "-4"}}}
+        amounts = {LEND: {day: D(14)}, CLIENT: {day: D(-12)}}
+        with TemporaryDirectory() as temp:
+            combined, tables = attribute(days, day, trace, amounts, {day: {}}, Path(temp))
+        self.assertEqual((combined[LEND][day], combined[CLIENT][day]), (4, -2))
+        self.assertIn("缺价未调整 " + missing, tables[0][2][0][7])
+        self.assertIn(missing, tables[0][2][0][14])
+        detail = tables[1][2][-1]
+        self.assertEqual(detail[16], -4)
+        self.assertEqual(detail[17:20], (None, None, None))
+        self.assertIsNone(detail[-2])
+        self.assertIn("缺价", detail[-1])
+
+    def test_only_pair_missing_price_leaves_adjustment_blank_but_keeps_total(self):
+        prior, day = days = ["2026-12-09", "2026-12-10"]
+        trace = {stamp: {"exposure": snap(5, -5, price), "notes": {}, "asset_pnl": {}}
+                 for stamp, price in zip(days, (None, 12))}
+        amounts = {LEND: {day: D(2)}, CLIENT: {day: D(-1)}}
+        with TemporaryDirectory() as temp:
+            combined, tables = attribute(days, day, trace, amounts, {day: {}}, Path(temp))
+        self.assertEqual(combined, amounts)
+        self.assertEqual(tables[0][2][0][11:14], (None, None, None))
+        self.assertIn(CODE, tables[0][2][0][7])
 
     def test_short_hedge_partial_overfill_and_close_at_actual_fill_prices(self):
         old, current = snap(0, 0, 10), snap(600, 400, 12)

@@ -391,26 +391,63 @@ def exposure_review(tables, title, day):
     selected = []
     available = False
     for values in rows:
-        if values[0].isoformat() != day:
+        if values[0].isoformat()[:10] != day:
             continue
         available = True
         row = dict(zip(cols, values))
-        if row["业务"] != title or not row["期末净敞口"]:
+        if row["业务"] != title or not row["对冲后剩余敞口数量"]:
             continue
         close = row["收盘"]
-        value = row["期末净敞口"] * close if close and close > ZERO else None
+        value = row["对冲后剩余敞口市值"]
         if value is None or abs(value) >= 500000:
-            selected.append((row["标的"], row["期末场外净数量"], row["2602期末数量"],
-                             row["期末净敞口"], close, value))
+            selected.append((row["标的"], row["期末原始净敞口"], row["业务间对冲数量"] + row["剩余敞口划转数量"],
+                             row["对冲后剩余敞口数量"], close, value))
     selected.sort(key=lambda r: (-abs(r[-1] or ZERO), r[0]))
     return day, available, selected
 
 
-def publish_swap_business(outputs, calendar, start, sources, cache_root, *, accounts, tables, contract_audit=None):
+def supplement_prices(calendar, trace, accounts, root, config, no_wind):
+    """Batch only missing valuation dates, including exits with no current OTC position."""
+    from .prices import resolve
+
+    missing = set()
+    for prev, day in zip(calendar, calendar[1:]):
+        if day not in accounts:
+            continue
+        old = trace.get(prev, {}).get("exposure")
+        current = trace.get(day, {}).get("exposure")
+        if old is None or current is None:
+            continue
+        for code in old.keys() | current.keys():
+            if not CASH_SECURITY.fullmatch(code):
+                continue
+            cash = accounts[day].get(code, {})
+            before = old.get(code, {})
+            after = current.get(code, {})
+            carried = any(decimal_value(v) for v in before.get("units", {}).values()) or cash.get("open")
+            active = any(decimal_value(v) for v in after.get("units", {}).values()) or cash.get("close")
+            if carried and not (cash.get("prior") or decimal_value(before.get("price"))):
+                missing.add((prev, code))
+            if (carried or active) and not (cash.get("price") or decimal_value(after.get("price"))):
+                missing.add((day, code))
+    if not missing:
+        return
+    marks, errors = resolve(missing, root, config, no_wind=no_wind, session_days=calendar)
+    for (day, code), (price, source) in marks.items():
+        item = trace[day]["exposure"].setdefault(code, {"units": {}})
+        item.update(price=str(price), price_source=source)
+    for message in errors:
+        print(f"业务敞口补价 {message}", flush=True)
+
+
+def publish_swap_business(outputs, calendar, start, sources, cache_root, *, accounts, tables, contract_audit=None,
+                          data_root=None, config=None, no_wind=True):
     from .business_charts import write_swap_business_chart
     from .hedge_attribution import attribute
 
     otc, trace = daily_changes(calendar, start, sources, cache_root, contract_audit=contract_audit, accounts=accounts)
+    if data_root is not None:
+        supplement_prices(calendar, trace, accounts, data_root, config or {}, no_wind)
     detail_days = {contract_audit.day} if contract_audit is not None else None
     amounts, audit = attribute(calendar, start, trace, otc, accounts, cache_root / "attribution",
                                detail_days=detail_days)
@@ -425,7 +462,10 @@ def publish_swap_business(outputs, calendar, start, sources, cache_root, *, acco
         for scope, (first, rows) in profit_views(calendar, start, amounts[group]).items():
             name = CHARTS[group][scope]
             path = outputs / name
-            write_swap_business_chart(path, rows, title=title, start=first, scope=scope, review=review)
+            incomplete = [row[0].isoformat() for row in audit[0][2]
+                          if row[1] == title and row[0].isoformat() >= first and "缺价未调整" in row[7]]
+            write_swap_business_chart(path, rows, title=title, start=first, scope=scope, review=review,
+                                      incomplete=incomplete)
             latest = latest_row(rows, "daily")
             groups[group][scope] = {"start": first, "latest": latest["day"] if latest else None, "rows": stored_rows(rows)}
             charts[name] = sha256(path)
