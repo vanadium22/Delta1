@@ -23,6 +23,7 @@
 
 ## 最近发布
 
+- 2026-12-14 收益统计将客户建仓改称多头业务，补回完整匹配的财通合约。2602 按持仓方向平仓，业务间对冲与剩余敞口损益单列。[收益统计交接](account_daily_pnl/PROJECT_HANDOFF.md)
 - 2026-12-14 指数回撤默认五年，仅补指数日线。Wind 历史补数可查看进度和停止，跟踪回放标记小仓位无前收估算。[公司复验](index_tracking_error/PROJECT_HANDOFF.md)
 - 2026-12-14 指数跟踪复用历史计算，增加首仓剔除市值、同日样本缺口及回撤异常说明。退出旧后台后更新重开。[验收步骤](index_tracking_error/PROJECT_HANDOFF.md)
 - 2026-12-14 指数跟踪增加页顶首仓入口，篮子列表直接读取账簿，页面可查看账簿路径和篮子数量。[项目交接](index_tracking_error/PROJECT_HANDOFF.md)

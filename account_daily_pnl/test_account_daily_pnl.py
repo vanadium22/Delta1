@@ -327,11 +327,11 @@ class DailyReportTests(unittest.TestCase):
             book = load_workbook(stream, read_only=True, data_only=True)
             try:
                 check = next(r for r in book["业务归属日汇总"].values
-                             if r[1] == "客户建仓收益" and r[0].date().isoformat() == day)
-                self.assertEqual((check[1], check[2], check[3], check[4], check[-1]), ("客户建仓收益", 18, 5, 23, 23))
+                             if r[1] == "多头业务收益" and r[0].date().isoformat() == day)
+                self.assertEqual((check[1], check[2], check[3], check[4], check[10]), ("多头业务收益", 18, 5, 23, 23))
                 self.assertEqual(list(book["2602逐笔归属"].values)[1][2:9],
-                                 ("hedge", "10:00:00", "TRADE", "客户建仓收益", -3, 100, 299))
-                for business, expected in (("指增", 27), ("融券", 18), ("客户建仓", 23)):
+                                 ("hedge", "10:00:00", "TRADE", "多头业务收益", -3, 100, 299))
+                for business, expected in (("指增", 27), ("融券", 18), ("多头业务", 23)):
                     raw = book[f"{business}合约原表"]
                     calc = book[f"{business}合约计算"]
                     head, *rows = list(calc.values)

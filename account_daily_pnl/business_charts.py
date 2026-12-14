@@ -333,7 +333,7 @@ def write_swap_business_chart(path, rows, *, title, start, scope, review=None):
         chart_header(canvas, title, start, day, scope=scope)
         profit_plot(canvas, rows, day, start)
         profit_metrics(canvas, latest, start)
-        canvas.text(49, 524, "场外四项结算货币收益变动 ＋ 2602 逐笔归属净收益", size=17, color=MUTED)
+        canvas.text(49, 524, "场外四项收益变动 ＋ 2602 归属净收益 ＋ 业务间对冲补回 ＋ 剩余敞口损益划转", size=17, color=MUTED)
         if review:
             draw_exposure_review(canvas, review)
 

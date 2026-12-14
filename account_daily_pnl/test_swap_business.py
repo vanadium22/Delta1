@@ -9,7 +9,7 @@ from shared_data.io import sha256
 from .swap_business import CHARTS, EXCLUDED_COUNTERPARTIES, daily_changes, publish_swap_business
 from .swap_report import EARNINGS_COLUMNS, VALUATION_COLUMNS
 from .contract_audit import ContractAudit
-from .swap_business import exposure_review
+from .swap_business import FOF, exposure_review
 from .test_index_enhancement import row
 from .test_swap_report import make_swap
 
@@ -48,9 +48,9 @@ class SwapBusinessTests(unittest.TestCase):
         self.assertEqual(amounts["client_position"][day], 13)
         self.assertEqual(amounts["lending"][day], 0)
         tables = {name: rows for name, _, rows in audit.tables(sources, self.cache / "raw")}
-        self.assertEqual({r[7] for r in tables["客户建仓合约原表"]}, {"A", "B", "C", "CLB1"})
+        self.assertEqual({r[7] for r in tables["多头业务合约原表"]}, {"A", "B", "C", "CLB1"})
         self.assertFalse(tables["融券合约原表"])
-        line = next(r for r in tables["客户建仓合约计算"] if r[3] == "A")
+        line = next(r for r in tables["多头业务合约计算"] if r[3] == "A")
         self.assertEqual(line[9], 7)
         self.assertIn("零费率", line[-2])
         self.assertEqual(daily_changes(days, day, sources, self.cache), (amounts, trace))
@@ -65,6 +65,62 @@ class SwapBusinessTests(unittest.TestCase):
         self.assertEqual(trace[day]["rows"], {"lending": 0, "client_position": 2})
         self.assertEqual(amounts["client_position"][day], 4)
         self.assertEqual(amounts["lending"][day], 0)
+
+    def test_fof_same_date_and_cross_date_whole_block_uses_current_account(self):
+        prior, day = days = ["2026-12-09", "2026-12-10"]
+        rows = [{**row("short", "600001.SH", "空头", "收取"), "起始日": prior},
+                {**row("F1", "600001.SH", "多头", "支付", desk=FOF), "起始日": prior},
+                {**row("loan", "600002.SH", quantity=15), "起始日": prior},
+                {**row("F2", "600002.SH", "多头", "支付", quantity=3, desk=FOF), "起始日": "2026-11-01"},
+                {**row("F3", "600002.SH", "多头", "支付", quantity=7, desk=FOF), "起始日": "2026-11-02"}]
+        updated = [{**r, EARNINGS_COLUMNS[0]: 4} for r in rows]
+        sources = {prior: self.detailed(prior, rows), day: self.detailed(day, updated)}
+        audit = ContractAudit(days, day)
+        audit.select(sources)
+        accounts = {day: {"600002.SH": {"open": 4, "close": 5}}}
+        values, trace = daily_changes(days, day, sources, self.cache, accounts=accounts, contract_audit=audit)
+        self.assertEqual(values["lending"][day], 9)
+        self.assertEqual(values["client_position"][day], 6)
+        self.assertEqual(trace[day]["exposure"]["600002.SH"]["units"], {"lending": "-5"})
+        self.assertEqual(trace[prior]["fof_pending"], ["600002.SH"])
+        tables = {name: rows for name, _, rows in audit.tables(sources, self.cache / "audit")}
+        self.assertEqual({r[7] for r in tables["融券合约原表"]}, {"F2", "F3", "loan"})
+        self.assertIn("财通跨日", next(r for r in tables["融券合约计算"] if r[3] == "F2")[-2])
+        accounts[day]["600002.SH"]["close"] = 4
+        values, trace = daily_changes(days, day, sources, self.cache, accounts=accounts)
+        self.assertEqual(values["lending"][day], 3)
+        self.assertEqual(trace[day]["fof_pending"], ["600002.SH"])
+
+    def test_fof_does_not_guess_between_two_equal_opposite_candidates(self):
+        day = "2026-12-10"
+        rows = [{**r, "起始日": day} for r in [row("L", "600001.SH"),
+                row("C", "600001.SH", "空头", "收取"), row("F", "600001.SH", "多头", "支付", desk=FOF)]]
+        _, trace = daily_changes([day], day, {day: self.detailed(day, rows)}, self.cache, accounts={day: {}})
+        self.assertEqual(trace[day]["fof_pending"], ["600001.SH"])
+        self.assertEqual(trace[day]["rows"], {"lending": 1, "client_position": 1})
+
+    def test_cross_business_price_transfer_ties_to_chart_daily_and_contract_rows(self):
+        prior, day = days = ["2026-12-09", "2026-12-10"]
+        rows = [{**row("L", "600001.SH", "多头", "收取", quantity=12), "标的估值价格": 10},
+                {**row("C", "600001.SH", "空头", "收取", quantity=10), "标的估值价格": 10}]
+        updated = [{**r, "标的估值价格": 12, EARNINGS_COLUMNS[0]: v} for r, v in zip(rows, (25, -19))]
+        sources = {prior: self.detailed(prior, rows), day: self.detailed(day, updated)}
+        audit = ContractAudit(days, day)
+        audit.select(sources)
+        tables = []
+        with patch("account_daily_pnl.business_charts.write_swap_business_chart",
+                   side_effect=lambda path, *a, **k: path.write_bytes(b"PNG")):
+            result = publish_swap_business(self.root, days, day, sources, self.cache,
+                                           accounts={day: {}}, tables=tables, contract_audit=audit)
+        self.assertEqual(tables[0][2][0][11:], (-20, -4, 0))
+        self.assertEqual(tables[0][2][1][11:], (20, 4, 4))
+        calc = {name: rows for name, _, rows in audit.tables(sources, self.cache / "audit")}
+        for i, (key, title, expected) in enumerate([("lending", "融券", 0), ("client_position", "多头业务", 4)]):
+            self.assertEqual(Decimal(result["groups"][key]["annual"]["rows"][0]["daily"]), expected)
+            self.assertEqual(tables[0][2][i][4], expected)
+            self.assertEqual(tables[1][2][i][16], expected)
+            self.assertEqual(sum(r[9] for r in calc[title + "合约计算"]), expected)
+            self.assertTrue(all(len(r) == 21 for r in calc[title + "合约计算"]))
 
     def test_keep_normal_hedges_and_unconfirmed_zero_rates(self):
         day = "2026-12-10"
@@ -89,7 +145,7 @@ class SwapBusinessTests(unittest.TestCase):
         review = exposure_review(tables, "融券收益", day.isoformat())
         self.assertEqual([r[0] for r in review[2]], ["B", "A", "D"])
         self.assertEqual(review[2][0][-1], -500010)
-        self.assertFalse(exposure_review(tables, "客户建仓收益", "2026-12-11")[1])
+        self.assertFalse(exposure_review(tables, "多头业务收益", "2026-12-11")[1])
 
     def test_four_direction_pairs_and_exclusions_with_index_etf(self):
         prior, day = "2026-11-30", "2026-12-01"

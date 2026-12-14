@@ -92,7 +92,7 @@ def split(amount, weights):
     return result
 
 
-def distribute(qty, owned, target, prior_target=None, *, open_close=None):
+def distribute(qty, owned, target, prior_target=None, *, open_close=None, after_close=False):
     direction = 1 if qty > 0 else -1
     assigned = defaultdict(Decimal)
     needs = {g: (target.get(g, ZERO) - owned.get(g, ZERO)) * direction for g in BUCKETS}
@@ -101,12 +101,24 @@ def distribute(qty, owned, target, prior_target=None, *, open_close=None):
     closing = {g: min(n, max(ZERO, -owned.get(g, ZERO) * direction)) for g, n in needs.items()}
     remaining = abs(qty)
     opening = {g: n - closing[g] for g, n in needs.items()}
-    for weights in ((opening, closing) if open_close == "OPEN" else (closing, opening)):
+    if open_close == "CLOSE":
+        # A sell-close consumes long inventory even if the closing target still needs more longs.
+        available = {g: max(ZERO, -owned.get(g, ZERO) * direction) - closing.get(g, ZERO)
+                     for g in BUCKETS}
+        stages = (closing, available)
+    elif open_close == "OPEN" and after_close:
+        stages = (needs,)
+    else:
+        stages = (opening, closing) if open_close == "OPEN" else (closing, opening)
+    for weights in stages:
         take = min(remaining, sum(weights.values(), ZERO))
         if take:
             for g, q in split(take * direction, weights).items():
                 assigned[g] += q
             remaining -= take
+    if remaining and open_close == "CLOSE":
+        assigned[PENDING] += remaining * direction
+        return dict(assigned)
     if remaining:
         # Overfills follow the business that needed this side, including the final closing trade.
         weights = needs or {g: q for g, q in target.items() if q * direction > 0}
@@ -146,12 +158,17 @@ def attribution_day(day, before, after, account, state, rebase):
             raise ValueError(f"{code} 归属期初与 2602 实际数量不符")
         owned = defaultdict(Decimal, start)
         movements = defaultdict(Decimal)
+        closed_directions = set()
         for event in cash.get("events", ()):
             change, net_cash = event["quantity"], event["cash"]
             if event["kind"] == "TRADE":
                 if not change:
                     raise ValueError(f"{code} 成交净额对应的归属数量待核")
-                parts = distribute(change, owned, target, prior_target, open_close=event.get("open_close"))
+                flag = event.get("open_close")
+                parts = distribute(change, owned, target, prior_target, open_close=flag,
+                                   after_close=(1 if change > 0 else -1) in closed_directions)
+                if flag == "CLOSE":
+                    closed_directions.add(-1 if change > 0 else 1)
             else:
                 # Dividends and bonus shares belong to the owners of the eligible long lots.
                 weights = {g: q for g, q in owned.items() if q > ZERO}
@@ -179,6 +196,10 @@ def attribution_day(day, before, after, account, state, rebase):
         for g in BUCKETS:
             op, end = start.get(g, ZERO), owned[g]
             old_exposure, exposure = old_otc.get(g, ZERO) + op, otc.get(g, ZERO) + end
+            if abs(old_exposure) < Decimal("0.000001"):
+                old_exposure = ZERO
+            if abs(exposure) < Decimal("0.000001"):
+                exposure = ZERO
             if not (op or end or g in movements or g in old_otc or g in otc):
                 continue
             opening, closing = position_value(op, previous, 1), position_value(end, close, 1)
@@ -203,6 +224,33 @@ def attribution_day(day, before, after, account, state, rebase):
             "exposure_pnl": overnight, "control": control}
 
 
+PRICE_COLUMNS = ("业务间对冲补回", "剩余敞口损益划转", "其中剩余敞口损益（多头业务）")
+
+
+def price_transfers(rows):
+    """Allocate only the overnight price move. Cash, interest and inventory never move."""
+    groups = defaultdict(dict)
+    for row in rows:
+        groups[row[1]][row[2]] = row
+    adjustments = {}
+    for code, pair in groups.items():
+        loan = pair.get(NAMES["lending"])
+        client = pair.get(NAMES["client_position"])
+        if not loan or not client or loan[7] * client[7] >= ZERO:
+            continue
+        if loan[13] is None or client[13] is None:
+            for g in METRICS:
+                adjustments[code, g] = (None, None, None)
+            continue
+        matched = min(abs(loan[7]), abs(client[7]))
+        change = loan[10] - loan[9]
+        offset = matched * change * (-1 if loan[7] > 0 else 1)
+        transfer = -loan[13] - offset
+        adjustments[code, "lending"] = (offset, transfer, ZERO)
+        adjustments[code, "client_position"] = (-offset, -transfer, loan[13] + client[13])
+    return adjustments
+
+
 def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=None):
     combined = {g: {} for g in METRICS}
     daily, symbols, fills = [], [], []
@@ -216,13 +264,14 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
         result = None
         status = "缺相邻估值日报、场内流水或账户核算待补"
         cash = accounts.get(day)
+        transfers = {}
         if interrupted and cash is not None and all(not item["open"] for item in cash.values()):
             state, interrupted = {}, False
         if interrupted:
             status = "此前有未归属的流水，待补档后从原归属续算"
         elif old is not None and current is not None and cash is not None:
             fresh = state is None
-            fingerprint = digest([2, prev, day, old, current, cash, state])
+            fingerprint = digest([4, prev, day, old, current, cash, state])
             path = cache_root / f"{day}.json"
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"), object_hook=decode)
@@ -235,11 +284,13 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                     result = attribution_day(day, old, current, cash, state or {}, fresh)
                     atomic_json(path, encode({"inputs": fingerprint, "result": result}))
                 state = result["state"]
+                transfers = price_transfers(result["symbols"])
                 if detail_days is None or day in detail_days:
                     for row in result["symbols"]:
                         g = next(g for g, name in NAMES.items() if name == row[2])
                         asset = decimal_value(trace[day]["asset_pnl"].get(row[1], {}).get(g, ZERO))
-                        symbols.append((*row, asset, total([asset, row[12]])))
+                        adj = transfers.get((row[1], g), (ZERO,) * 3)
+                        symbols.append((*row, asset, total([asset, row[12], *adj[:2]]), *adj))
                     fills.extend(result["fills"])
                 status = "期初按前收敞口估算" if fresh and any(row[5] for row in result["symbols"]) else ""
                 if any(row[2] == NAMES[PENDING] for row in result["symbols"]):
@@ -251,10 +302,16 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                 state, interrupted = {}, False
             elif cash is None or any(item["events"] for item in cash.values()):
                 interrupted = True
+        pending_fof = trace[day].get("fof_pending", [])
+        if pending_fof:
+            status += " 财通未补回待核 " + "、".join(pending_fof)
         for g in BUCKETS:
             otc_value = otc[g].get(day) if g in METRICS else ZERO
             cash_value = result["cash"][g] if result else None
-            actual = total([otc_value, cash_value])
+            changes = [amounts for (_, owner), amounts in transfers.items() if owner == g]
+            adj = [total([item[i] for item in changes]) for i in range(3)] if result else [None] * 3
+            actual = total([otc_value, cash_value, *adj[:2]])
+            issue = "业务间对冲缺价待核" if result and adj[0] is None else ""
             if g in METRICS:
                 combined[g][day] = actual
             asset_day = trace.get(day, {}).get("asset_pnl")
@@ -264,14 +321,14 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
             daily.append((day, NAMES[g], otc_value, cash_value, actual,
                           result["exposure_pnl"][g] if result else None,
                           result["control"] if result and g == PENDING else None,
-                          " ".join(filter(None, (status.strip(), trace[day]["notes"].get(g)))),
-                          asset, interest, total([asset, cash_value])))
+                          " ".join(filter(None, (status.strip(), issue, trace[day]["notes"].get(g)))),
+                          asset, interest, total([asset, cash_value, *adj[:2]]), *adj))
     table_data = [
         ("业务归属日汇总", ("交易日", "业务", "场外四项收益", "2602归属收益", "合计实际收益",
-         "其中隔夜敞口价格收益", "2602账户对照总收益", "状态", "场外资产收益", "场外利率收益", "标的敞口净收益（含对冲执行）"), daily),
+         "其中隔夜敞口价格收益", "2602账户对照总收益", "状态", "场外资产收益", "场外利率收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS), daily),
         ("业务敞口明细", ("交易日", "标的", "业务", "期初场外净数量", "期末场外净数量", "2602期初数量", "2602期末数量",
          "期初净敞口", "期末净敞口", "昨收", "收盘", "实际净现金流", "2602归属收益", "其中隔夜敞口价格收益", "剩余期初估算数量",
-         "场外资产收益", "标的敞口净收益（含对冲执行）"), symbols),
+         "场外资产收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS), symbols),
         ("2602逐笔归属", ("交易日", "标的", "流水ID", "成交时间", "类型", "业务", "归属数量", "成交价", "含费净现金流",
          "场外收盘对应目标", "分配前归属数量", "分配后归属数量", "分配前尚需对冲", "原成交方向", "原开平", "原流水数量"), fills)]
     tables = [(name, columns, [(date.fromisoformat(day), *row) for day, *row in rows]) for name, columns, rows in table_data]

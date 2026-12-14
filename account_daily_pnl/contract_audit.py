@@ -20,7 +20,7 @@ from .swap_report import EARNINGS_COLUMNS, VALUATION_SHEET, WORKBOOK_ERRORS, Rep
 BUSINESSES = {
     "指增": {"customer": "客户指增", "otc_hedge": "场外对冲"},
     "融券": {"lending": "场外融券"},
-    "客户建仓": {"client_position": "场外建仓"},
+    "多头业务": {"client_position": "场外多头业务"},
 }
 RAW_COLUMNS = ("交易日", "业务", "分项", "源文件", "源工作表", "原表行号", "核查用途")
 CALC_COLUMNS = (
@@ -134,6 +134,8 @@ class ContractAudit:
         self.notes = {}
         self.index_hedge = {}
         self.business_groups = {}
+        self.fof_notes = {}
+        self.transfers = defaultdict(list)
         self.cash_hedges = defaultdict(list)
 
     def select(self, sources):
@@ -161,12 +163,17 @@ class ContractAudit:
             self.notes[day, group] = (notes or {}).get(group)
 
     def add_cash_hedges(self, tables):
-        groups = {"融券收益": "lending", "客户建仓收益": "client_position"}
+        groups = {"融券收益": "lending", "多头业务收益": "client_position"}
         _, columns, rows = next(table for table in tables if table[0] == "业务敞口明细")
         indexes = [columns.index(field) for field in ("交易日", "标的", "业务", "2602期初数量", "2602期末数量",
                                                      "实际净现金流", "2602归属收益")]
         for row in rows:
             day, code, name, opening, closing, cash, pnl = (row[i] for i in indexes)
+            if day.isoformat() == self.day and name in groups:
+                for field in ("业务间对冲补回", "剩余敞口损益划转"):
+                    amount = row[columns.index(field)]
+                    if amount != ZERO:
+                        self.transfers[groups[name]].append((code, field, amount))
             if day.isoformat() == self.day and name in groups and (opening or closing or cash or pnl):
                 self.cash_hedges[day.isoformat(), groups[name]].append((code, closing, pnl))
 
@@ -229,6 +236,9 @@ class ContractAudit:
                     for code, quantity, pnl in self.cash_hedges[day, group]:
                         computed.append((date_cell, business, "2602场内对冲", None, code, None, None, None, quantity,
                                          pnl, *(None,) * 9, "按标的归属，详见2602逐笔归属", None))
+                    for code, field, amount in self.transfers[group]:
+                        computed.append((date_cell, business, field, None, code, *(None,) * 4, amount,
+                                         *(None,) * 9, "缺价待核" if amount is None else "见业务敞口明细", None))
                 if business == "指增" and day in self.index_hedge:
                     pnl, status = self.index_hedge[day]
                     computed.append((date_cell, business, "5524场内对冲", *(None,) * 6, pnl,
@@ -251,7 +261,9 @@ class ContractAudit:
         if revision:
             status = " ".join(filter(None, (status, "方向已回修")))
         direction = revision["corrected_direction"] if revision else swap_direction(raw) if raw else (None, None)
-        if line.group == "client_position" and SIDES.get(tuple(direction)) == "lending":
+        if line.key in self.fof_notes:
+            status = " ".join(filter(None, (status, self.fof_notes[line.key])))
+        elif line.group == "client_position" and SIDES.get(tuple(direction)) == "lending":
             status = " ".join(filter(None, (status, "零费率同日反向配对")))
         quantity = row.get("标的名义数量")
         if not row and line.pnl is not None:

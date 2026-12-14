@@ -41,6 +41,41 @@ class HedgeAttributionTests(unittest.TestCase):
             self.assertEqual(result["symbols"][0][5], -100)
             self.assertEqual(sum(result["cash"].values()), result["control"])
 
+    def test_sell_close_then_buy_allocates_by_inventory_then_remaining_demand(self):
+        before, after = snap(70, -300, 10), snap(40, -340, 12)
+        state = {CODE: [{LEND: D(-70), CLIENT: D(300)}, {}]}
+        events = [dict(fill("sale", -150, 11), open_close="CLOSE"),
+                  dict(fill("buy", 110, 12), open_close="OPEN"),
+                  dict(fill("buy2", 110, 13), open_close="OPEN")]
+        result = attribution_day("2026-12-10", before, after, cash(230, 300, 10, 12, events), state, False)
+        self.assertEqual([(r[5], r[6]) for r in result["fills"]],
+                         [("多头业务收益", -150), ("融券收益", 15), ("多头业务收益", 95)] +
+                         [("融券收益", 15), ("多头业务收益", 95)])
+        self.assertEqual(result["state"][CODE][0], {LEND: -40, CLIENT: 340})
+        self.assertEqual(sum(result["cash"].values()), result["control"])
+
+    def test_buy_close_never_opens_a_new_long_for_an_owner(self):
+        from .hedge_attribution import distribute
+        parts = distribute(D(60), {LEND: D(100), CLIENT: D(-40)}, {LEND: D(160)}, open_close="CLOSE")
+        self.assertEqual(parts, {CLIENT: 40, PENDING: 20})
+
+    def test_price_adjustments_conserve_income_and_only_transfer_overnight_move(self):
+        days = ["2026-12-10", "2026-12-11"]
+        day = days[-1]
+        for a, b in [(12, -10), (10, -13), (-10, 9), (7, 8)]:
+            trace = {d: {"exposure": snap(a, b, price), "notes": {},
+                         "asset_pnl": {CODE: {LEND: str(a * 2), CLIENT: str(b * 2)}}}
+                     for d, price in zip(days, (10, 12))}
+            amounts = {LEND: {day: D(a * 2 + 3)}, CLIENT: {day: D(b * 2 + 5)}}
+            with TemporaryDirectory() as temp:
+                combined, tables = attribute(days, day, trace, amounts, {day: {}}, Path(temp))
+            expected = (a + b) * 2 if a * b < 0 else 0
+            self.assertEqual(combined[LEND][day], 3 if a * b < 0 else 3 + a * 2)
+            self.assertEqual(combined[CLIENT][day], 5 + (expected if a * b < 0 else b * 2))
+            self.assertEqual(tables[0][2][1][-1], expected)
+            for index in (11, 12):
+                self.assertEqual(sum(r[index] for r in tables[0][2]), 0)
+
     def test_short_hedge_partial_overfill_and_close_at_actual_fill_prices(self):
         old, current = snap(0, 0, 10), snap(600, 400, 12)
         a = attribution_day("2026-12-01", old, current,
