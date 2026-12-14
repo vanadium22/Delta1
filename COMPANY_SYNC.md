@@ -25,6 +25,7 @@
 
 - 2026-12-14 收益统计图下按抵消后的剩余敞口筛选 50 万元，隔夜对冲缺价保留可算收益，日汇总列明未调整标的及主要贡献。[收益统计交接](account_daily_pnl/PROJECT_HANDOFF.md)
 - 2026-12-14 收益统计将客户建仓改称多头业务，补回完整匹配的财通合约。2602 按持仓方向平仓，业务间对冲与剩余敞口损益单列。[收益统计交接](account_daily_pnl/PROJECT_HANDOFF.md)
+- 2026-12-14 指数跟踪支持自选分位点、收益与回撤分图、按行情源扩展日历。上市前日期单列。重开核对后台 20261214.4。[公司复验](index_tracking_error/PROJECT_HANDOFF.md)
 - 2026-12-14 指数跟踪增加接口版本检查和逐日缺价占比。旧后台须退出重开，核对页顶版本 `20261214.3`。[公司复验](index_tracking_error/PROJECT_HANDOFF.md)
 - 2026-12-14 指数回撤默认五年，仅补指数日线。Wind 历史补数可查看进度和停止，跟踪回放标记小仓位无前收估算。[公司复验](index_tracking_error/PROJECT_HANDOFF.md)
 - 2026-12-14 指数跟踪复用历史计算，增加首仓剔除市值、同日样本缺口及回撤异常说明。退出旧后台后更新重开。[验收步骤](index_tracking_error/PROJECT_HANDOFF.md)

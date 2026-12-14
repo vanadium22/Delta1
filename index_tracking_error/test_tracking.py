@@ -394,6 +394,18 @@ class ExcelImportTest(TestCase):
         self.assertFalse(replay["fund_gaps"])
         self.assertEqual(set(replay["daily"][0]["zero_return"]), set(codes[:2]))
 
+    def test_custom_percentiles_validate_deduplicate_and_interpolate(self):
+        from .drawdown import distribution
+        result = distribution([-0.2, 0.1, 0.4], [0, 2.5, 50, 75, 100])
+        for value, expected in zip(result["quantiles"], [-.2, -.185, .1, .25, .4], strict=True):
+            self.assertAlmostEqual(value, expected)
+        self.assertAlmostEqual(result["mean"], .1)
+        payload = dict(day="2026-11-20", start="2026-10-12", end="2026-11-20", threshold=100, months=[1])
+        for points in ([], [-1], [101], [True], [None], "5,95"):
+            response = self.client.post("/api/drawdown", json=dict(payload, percentiles=points), headers=AUTH)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("分位点", response.json["error"])
+
     def test_drawdown_without_index_closes_explains_what_to_sync(self):
         result = self.client.post("/api/drawdown", json={"day": "2026-11-20", "start": "2026-10-12",
             "end": "2026-11-20", "threshold": 4000, "months": [1, 3]}, headers=AUTH)
@@ -415,8 +427,14 @@ class ExcelImportTest(TestCase):
             quotes.extend([quote("index", "000300.SH", day, index), quote("stock", "600519.SH", day, price)])
         store.store_quotes(self.app.config["DDB_CACHE"], quotes)
         payload = {"day": "2026-11-20", "start": days[0], "end": days[-1], "threshold": 100, "months": [1, 3]}
+        payload["percentiles"] = [99, 1, 97.5, 1]
         response = self.client.post("/api/drawdown", json=payload, headers=AUTH)
         self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["percentiles"], [1, 97.5, 99])
+        summary = response.json["windows"][0]["index"]
+        self.assertEqual(summary["win_rate"], 1)
+        for measure in ("drawdown", "return"):
+            self.assertEqual(len(summary[measure]["quantiles"]), 3)
         result = response.json
         month, quarter = result["windows"]
         self.assertEqual(result["entries"], 2)
@@ -495,6 +513,99 @@ class SharedDDBTest(TestCase):
                 return job
             sleep(.01)
         self.fail("job did not finish")
+
+    def test_ddb_listing_metadata_and_unknowns(self):
+        from unittest.mock import Mock
+        session = Mock()
+        session.run.return_value = {"S_INFO_WINDCODE": ["a", "b", "b", "c", "d"],
+                                    "S_INFO_LISTDATE": ["20260702", "2026-06-26", "2026-06-25", None, "2026-07-02"]}
+        self.assertEqual(market.ddb_listings(session, ["a", "b", "c"]), {"a": "2026-07-02"})
+        session.run.side_effect = RuntimeError("no permission")
+        self.assertEqual(market.ddb_listings(session, ["a"]), {})
+
+    def test_manual_wind_calendar_and_index_only_before_2021(self):
+        from .app import historical_sessions
+        def runner(python, mode, arguments, **kwargs):
+            self.calls.append(mode)
+            if mode == "calendar":
+                return [str(d) for i in range(365) if (d := date(2019, 1, 1) + timedelta(days=i)).weekday() < 5]
+            self.assertEqual(mode, "history")
+            self.assertFalse(arguments["stocks"])
+            return [quote("index", self.benchmark, d, 100, source="Wind 日终") for d in arguments["days"]]
+        self.app.config["MARKET_RUNNER"] = runner
+        payload = dict(day="2019-12-31", study_start="2019-12-02")
+        job = self.wait_job(self.client.post("/api/quotes/wind-history/jobs", json=payload, headers=AUTH))
+        self.assertEqual(job["stage"], "finished", job)
+        self.assertEqual(job["remaining"], 0)
+        self.assertEqual(self.calls, ["calendar", "history"])
+        self.assertEqual(historical_sessions(self.app.config["DDB_CACHE"], "2019-12-02", "2019-12-31")[1], [])
+
+    def test_pre_2021_calendar_download_and_reuse(self):
+        from datetime import date
+        def runner(python, mode, arguments, *, on_batch=None):
+            self.assertEqual(mode, "ddb")
+            if arguments.get("calendar_only"):
+                self.assertEqual(arguments["days"], ["2020-01-01", "2020-12-31"])
+                return [str(d) for i in range(366) if (d := date(2020, 1, 1) + timedelta(days=i)).weekday() < 5]
+            return self.runner(python, mode, arguments, on_batch=on_batch)
+        self.app.config["MARKET_RUNNER"] = runner
+        payload = dict(day="2020-08-21", start="2020-05-01", end="2020-06-01", threshold=5000, months=[1])
+        before = self.client.post("/api/drawdown", json=payload, headers=AUTH)
+        self.assertTrue(before.json["calendar_needed"])
+        job = self.wait_job(self.client.post("/api/quotes/ddb/jobs",
+            json=dict(payload, study_start=payload["start"]), headers=AUTH))
+        self.assertEqual(job["stage"], "finished", job)
+        result = self.client.post("/api/drawdown", json=payload, headers=AUTH).json
+        self.assertGreater(result["windows"][0]["index"]["count"], 0)
+        self.assertEqual(result["missing"], [])
+        self.assertEqual(self.calls[0]["stocks"], [])
+
+    def test_verified_listing_dates_exclude_258_only_before_ipo(self):
+        from .app import calendar_days, prepare_download, sync_wind, sync_ddb
+        from .ddb_sync import DDBJob
+        days = calendar_days("2025-12-12", "2026-12-11")
+        codes = ["001248.SZ", "001399.SZ"] + [f"{600000+i}.SH" for i in range(296)]
+        cached = [quote("index", self.benchmark, day, 4000) for day in days]
+        cached.extend(quote("stock", code, day, 10) for code in codes for day in days
+                      if day >= store.PUBLIC_LISTINGS.get(code, ""))
+        self.assertEqual((len(days) * 299, len(cached)), (72358, 72100))
+        config = self.app.config
+        with patch("index_tracking_error.app.cached_closes", return_value=cached), \
+             patch.object(store, "market_quotes", return_value=cached):
+            wind = DDBJob("test", self.benchmark, "Wind")
+            sync_wind(config, self.database, self.benchmark, codes, days, job=wind)
+            ddb = sync_ddb(config, self.benchmark, codes, days, force=False, allow_vpn=False, job=None)
+        for status in (wind.snapshot(), ddb):
+            self.assertEqual((status["excluded"], status["remaining"], status["expected"]), (258, 0, 72100))
+            self.assertEqual(sorted(item["count"] for item in status["unlisted"]), [127, 131])
+        self.assertFalse(self.calls)
+        download, _ = prepare_download(config["DDB_CACHE"], self.benchmark, codes[:2], days, [])
+        self.assertEqual(download.pending["stock", codes[0]].intersection({"2026-07-01", "2026-07-02"}), {"2026-07-02"})
+        self.assertIn("2026-06-26", download.pending["stock", codes[1]])
+
+    def test_wind_discovers_listing_and_filters_first_request(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .app import sync_wind
+        from .ddb_sync import DDBJob
+        code = "600519.SH"
+        days = ["2026-11-18", "2026-11-19", "2026-11-20"]
+        store.store_quotes(self.app.config["DDB_CACHE"], [quote("index", self.benchmark, d, 100) for d in days])
+        wind = Mock()
+        wind.start.return_value.ErrorCode = 0
+        wind.wss.return_value = SimpleNamespace(ErrorCode=0, Codes=[code], Data=[[date(2026, 11, 19)]])
+        wind.wsd.return_value = SimpleNamespace(ErrorCode=0, Fields=["CLOSE"], Data=[[12, 13]], Times=days[1:])
+        def runner(python, mode, arguments, *, on_batch, cancel):
+            return market.wind_rows(mode, on_batch=on_batch, **arguments)
+        self.app.config["MARKET_RUNNER"] = runner
+        with patch.dict(sys.modules, {"WindPy": SimpleNamespace(w=wind)}):
+            for _ in range(2):
+                job = DDBJob("test", self.benchmark, "Wind")
+                sync_wind(self.app.config, self.database, self.benchmark, [code], days, job=job)
+                self.assertEqual(job.snapshot()["excluded"], 1)
+                self.assertEqual(job.snapshot()["remaining"], 0)
+        wind.wsd.assert_called_once()
+        self.assertEqual(wind.wsd.call_args.args[2], days[1])
 
     def test_five_year_index_only_download_cache_and_study(self):
         from .app import calendar_days
@@ -811,7 +922,7 @@ class ConnectionSettingsTest(TestCase):
         self.calls = []
         self.sealed = {}
 
-    def runner(self, python, mode, arguments, *, on_batch=None):
+    def runner(self, python, mode, arguments, *, on_batch=None, cancel=None):
         self.calls.append((mode, arguments))
         return [quote("index", arguments["benchmark"], arguments["days"][-1], 4000)]
 

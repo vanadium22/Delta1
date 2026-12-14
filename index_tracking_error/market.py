@@ -264,8 +264,60 @@ def ddb_requests(benchmark, stocks, days, requests):
             raise ValueError("DDB 分批证券超出同步范围")
 
 
+def listing_day(value):
+    raw = str(value).strip().split(" ")[0].split("T")[0].removesuffix(".0")
+    try:
+        day = datetime.strptime(raw, "%Y%m%d").date() if len(raw) == 8 else datetime.fromisoformat(raw).date()
+    except ValueError:
+        return None
+    return day.isoformat() if 1990 <= day.year and day <= china_now().date() and day.weekday() < 5 else None
+
+
+def ddb_listings(session, codes):
+    # Description tables are optional on company mirrors. Unknown dates remain ordinary gaps.
+    if not codes:
+        return {}
+    try:
+        session.upload({"trackingListingCodes": codes})
+    except Exception:
+        return {}
+    for database in ("dfs://ods_pkey_y_wind", "dfs://ods_tsdb_m_wind"):
+        try:
+            frame = session.run(
+                f'select S_INFO_WINDCODE,S_INFO_LISTDATE from loadTable("{database}", "asharedescription") '
+                'where S_INFO_WINDCODE in trackingListingCodes')
+            dates = {}
+            for code, value in zip(frame["S_INFO_WINDCODE"], frame["S_INFO_LISTDATE"], strict=True):
+                if code in codes and (day := listing_day(value)):
+                    dates.setdefault(str(code), set()).add(day)
+            if dates:
+                return {code: next(iter(values)) for code, values in dates.items() if len(values) == 1}
+        except Exception:
+            continue
+    return {}
+
+
+def wind_listings(w, codes):
+    dates = {}
+    for offset in range(0, len(codes), 100):
+        batch = codes[offset:offset + 100]
+        for field in ("ipo_date", "listdate"):
+            try:
+                result = w.wss(",".join(batch), field, "")
+                if result.ErrorCode or not result.Data:
+                    continue
+                for code, value in zip(result.Codes, result.Data[0], strict=True):
+                    if code in batch and (day := listing_day(value)):
+                        dates[code] = day
+                if all(code in dates for code in batch):
+                    break
+            except Exception:
+                continue
+    return dates
+
+
 def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None, requests=None,
-             on_batch=None, on_connected=None):
+             on_batch=None, on_connected=None, calendar_only=False, lookup=None):
     import numpy as np
     from dashboard.marketdata.ddb_connection import app_endpoint
     from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError
@@ -283,6 +335,28 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
         client = connect_ddb(profile, None if profile_endpoint else app_endpoint({}), vpn_profile)
         if on_connected is not None:
             on_connected()
+        if calendar_only:
+            first, last = (datetime.fromisoformat(day).strftime("%Y.%m.%d") for day in (days[0], days[-1]))
+            try:
+                dates = client.session.run(f'getMarketCalendar("XSHG", {first}, {last})')
+                return [str(value)[:10] for value in dates]
+            except Exception:
+                raise ValueError("DDB 未返回沪市交易日历，请手动用 Wind 补指数或核对日历权限") from None
+        if lookup and on_batch:
+            listings = ddb_listings(client.session, [code for code in lookup if code in stocks])
+            if listings:
+                on_batch({"listings": listings})
+                filtered = []
+                for request in requests:
+                    groups = {}
+                    for code in request["symbols"]:
+                        first = listings.get(code, "") if request["asset"] == "stock" else ""
+                        groups.setdefault(max(request["days"][0], first), []).append(code)
+                    for first, symbols in groups.items():
+                        sessions = [day for day in request["days"] if day >= first]
+                        if sessions:
+                            filtered.append({"asset": request["asset"], "symbols": symbols, "days": sessions})
+                requests = filtered
         for asset, symbols, requested_days in ddb_requests(benchmark, stocks, days, requests):
             for source, sessions in grouped_dates(asset, symbols[0], requested_days):
                 client.bind(source, symbols[0])
@@ -333,7 +407,7 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
     return output
 
 
-def wind_rows(mode, benchmark, stocks, days, requests=None, on_batch=None):
+def wind_rows(mode, benchmark, stocks, days, requests=None, on_batch=None, lookup=None):
     try:
         from WindPy import w
     except ImportError:
@@ -346,6 +420,11 @@ def wind_rows(mode, benchmark, stocks, days, requests=None, on_batch=None):
     instruments = [(benchmark, "index"), *((code, "stock") for code in stocks)]
     rows = []
     try:
+        if mode == "calendar":
+            result = w.tdays(days[0], days[-1], "TradingCalendar=SSE")
+            if result.ErrorCode or not result.Data:
+                raise ValueError(f"Wind 交易日历查询失败，错误码 {result.ErrorCode}")
+            return [str(value)[:10] for value in result.Data[0]]
         if mode == "live":
             day = days[-1]
             if day != china_now().date().isoformat():
@@ -367,12 +446,23 @@ def wind_rows(mode, benchmark, stocks, days, requests=None, on_batch=None):
                                      "source": "Wind 实时", "close": close})
             return rows
         if requests is not None:
+            listings = {}
+            if lookup:
+                on_batch({"current": "正在查询证券上市日期"})
+                listings = wind_listings(w, [code for code in lookup if code in stocks])
+                if listings:
+                    on_batch({"listings": listings})
             allowed = {(asset, code) for code, asset in instruments}
             calendar = set(days)
             for item in requests:
                 asset, code, dates = item["asset"], item["symbol"], item["days"]
                 if (asset, code) not in allowed or not dates or not set(dates) <= calendar:
                     raise ValueError("Wind 补数范围无效")
+                if asset == "stock" and code in listings:
+                    dates = [day for day in dates if day >= listings[code]]
+                    if not dates:
+                        on_batch({"current": f"{code} · 尚未上市", "last": item["last"]})
+                        continue
                 current = f"{code} · {dates[0]} 至 {dates[-1]}"
                 on_batch({"current": current})
                 try:

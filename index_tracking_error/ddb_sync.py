@@ -36,8 +36,24 @@ class DDBDownload:
         self.index_rows = 0
         self.through = None
         self.sources = set()
+        self.unlisted = []
         self._record(cached)
         self.reused = self.expected - sum(map(len, self.pending.values()))
+
+    def exclude_unlisted(self, listings):
+        with self.lock:
+            for code, listed in listings.items():
+                key = "stock", code
+                dates = self.pending.get(key)
+                if not dates:
+                    continue
+                before = {day for day in dates if day < listed}
+                if before:
+                    self.expected -= len(before)
+                    self.unlisted.append({"symbol": code, "listed": listed, "count": len(before)})
+                    dates.difference_update(before)
+                    if not dates:
+                        del self.pending[key]
 
     def _record(self, rows):
         matched = set()
@@ -77,6 +93,7 @@ class DDBDownload:
         with self.lock:
             covered = self.reused + self.downloaded
             return {
+                "unlisted": self.unlisted.copy(), "excluded": sum(item["count"] for item in self.unlisted),
                 "expected": self.expected, "reused": self.reused, "downloaded": self.downloaded,
                 "remaining": self.expected - covered, "count": self.downloaded, "covered": covered,
                 "start": self.days[0], "end": self.days[-1], "through": self.through,

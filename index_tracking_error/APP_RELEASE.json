@@ -1,7 +1,7 @@
 {
   "module": "index_tracking_error",
   "release_date": "2026-12-14",
-  "api_version": "20261214.3",
+  "api_version": "20261214.4",
   "release_stage": "company-acceptance",
   "company_entry": "start.cmd",
   "handoff": "PROJECT_HANDOFF.md",
@@ -16,6 +16,9 @@
   "sample_diagnostics": "unpaired dates, reasons and missing symbols",
   "opening_plan": "filter the effective blacklist and keep approved share counts",
   "basket_registry_display": "load saved baskets when rendering the page and display the active ledger path",
+  "listing_dates": "Exclude confirmed pre-listing sessions from historical quote requests and count them separately",
+  "study_calendar": "Local verified calendar plus XSHG from DDB or manually requested Wind SSE calendar",
+  "study_percentiles": {"default": [1,5,10,25,50,75,90,95,99], "custom": true, "separate_distributions": true},
   "extreme_drawdown": {"index_only": true, "default_years": 5, "auto_fill_ddb": true, "entry": "index close strictly below the user threshold", "default_months": [1, 3, 6, 12]},
   "daily_valuation_display": "completion status or data gap with the calculation basis",
   "history_replay": {"calendar_days_default": 365, "weights": "current holdings valued at latest complete close"},

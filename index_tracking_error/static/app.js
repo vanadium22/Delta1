@@ -1,6 +1,6 @@
 "use strict";
 
-const apiVersion = "20261214.3";
+const apiVersion = "20261214.4";
 const restartMessage = "页面和后台版本不一致。请在「连接设置」退出应用，关闭其他标签页，再双击更新后的 start.cmd。";
 const byId = (id) => document.getElementById(id);
 const settings = {
@@ -652,6 +652,9 @@ function renderDdbProgress(job) {
       : job.remaining ? "同步结束，仍有缺项" : "同步完成";
   const counts = countsReady ? `共需 ${format(job.expected)} 条 · 已复用 ${format(job.reused)} 条 · 本次已下载 ${format(job.downloaded)} 条 · 还缺 ${format(job.remaining)} 条` : "";
   status("ddb-counts", counts ? `${state} · ${counts}` : state, job.stage === "failed");
+  byId("unlisted-summary").hidden = !job.excluded;
+  if (job.excluded) text("unlisted-summary", `尚未上市 · 排除 ${job.excluded} 条 · ` +
+    job.unlisted.map(r => `${r.symbol} 上市日 ${r.listed}（排除 ${r.count} 条）`).join("；"));
   const breakdown = job.remaining ? `指数缺 ${format(job.index_missing?.length ?? 0)} 个交易日，${format(job.stocks_missing)} 只股票或 ETF 有缺项。` : "";
   status("ddb-gap-summary", [breakdown, job.error].filter(Boolean).join(" "), Boolean(
     job.stage === "failed" || (["finished", "paused"].includes(job.stage) && job.index_missing?.length)
@@ -755,8 +758,15 @@ let drawdownRequest = 0;
 function renderDrawdownSamples() {
   const window = drawdownReport?.windows[Number(byId("drawdown-detail-window").value)];
   if (!window) return;
-  const measure = byId("drawdown-detail-measure").value;
-  const common = window.samples.map(row => row.index[measure]);
+  renderBins(window.samples, "return");
+  renderBins(window.samples, "drawdown");
+  tableRows("drawdown-samples", window.samples.map(row => [
+    row.entry, format(row.close, 2), row.exit, pct(row.index.return), pct(row.index.drawdown), format(row.exit_close, 2),
+  ]), "暂无到期样本", 6);
+}
+
+function renderBins(samples, measure) {
+  const common = samples.map(row => row.index[measure]);
   const low = Math.min(...common);
   const high = Math.max(...common);
   const width = (high - low) / 8;
@@ -764,21 +774,33 @@ function renderDrawdownSamples() {
     width ? pct(low + width * i, 3) + " 至 " + pct(low + width * (i + 1), 3) : pct(low, 3),
     common.filter(value => !width || Math.min(7, Math.floor((value - low) / width)) === i).length,
   ]) : [];
-  tableRows("drawdown-bins", bins, "暂无有效样本", 2);
+  tableRows(measure + "-bins", bins, "暂无有效样本", 2);
   const max = Math.max(1, ...bins.flatMap(row => row.slice(1)));
-  for (const row of byId("drawdown-bins").rows) {
+  for (const row of byId(measure + "-bins").rows) {
     for (const cell of Array.from(row.cells).slice(1)) {
-      const meter = document.createElement("meter");
+      const meter = document.createElement("progress");
       meter.max = max;
       meter.value = Number(cell.textContent);
       meter.setAttribute("aria-hidden", "true");
       cell.prepend(meter);
     }
   }
-  tableRows("drawdown-samples", window.samples.map(row => [
-    row.entry, format(row.close, 2), row.exit, pct(row.index?.return), pct(row.index?.drawdown),
-    format(row.exit_close, 2),
-  ]), "暂无到期样本", 6);
+}
+
+function renderStudyTable(result, measure) {
+  const returns = measure === "return";
+  const headings = ["窗口", "有效", "未到期", ...(returns ? ["正收益比例"] : []),
+    "均值", "最小", ...result.percentiles.map(p => "P" + p), "最大"];
+  byId(measure + "-head").replaceChildren(...headings.map(label => {
+    const th = document.createElement("th");
+    th.textContent = label;
+    return th;
+  }));
+  tableRows(measure + "-summary", result.windows.map(w => {
+    const stats = w.index[measure];
+    return [w.months + " 月", w.index.count, w.pending, ...(returns ? [pct(w.index.win_rate)] : []),
+      pct(stats?.mean), pct(stats?.min), ...result.percentiles.map((_, i) => pct(stats?.quantiles[i])), pct(stats?.max)];
+  }), "暂无数据", headings.length);
 }
 
 async function indexSync(source, payload) {
@@ -800,6 +822,7 @@ async function runDrawdown(event, manualSource = "") {
     basket: settings.basket, index: settings.index || byId("benchmark").value, day: settings.day,
     start: byId("drawdown-start").value, end: byId("drawdown-end").value,
     months: byId("drawdown-months").value.trim().split(/[,，\s]+/).map(Number),
+    percentiles: byId("drawdown-percentiles").value.trim().split(/[,，\s]+/).filter(Boolean).map(Number),
     threshold: byId("drawdown-threshold").value,
   };
   const button = byId("drawdown-run");
@@ -816,13 +839,13 @@ async function runDrawdown(event, manualSource = "") {
     }
     let result = await api("/api/drawdown", payload);
     if (request !== drawdownRequest) return;
-    if (result.missing.length) {
-      status("drawdown-status", `缺 ${result.missing.length} 日指数收盘，正在通过 DDB 补齐…`);
+    if (result.calendar_needed || result.missing.length) {
+      status("drawdown-status", result.calendar_needed ? "正在通过 DDB 读取历史交易日历…" : `缺 ${result.missing.length} 日指数收盘，正在通过 DDB 补齐…`);
       const job = await indexSync("ddb", payload);
       if (request !== drawdownRequest) return;
       result = await api("/api/drawdown", payload);
       if (request !== drawdownRequest) return;
-      if (result.missing.length) {
+      if (result.calendar_needed || result.missing.length) {
         status("drawdown-status", [job.error, result.notice, result.missing.slice(0, 5).join("、")].filter(Boolean).join(" "), true);
         return;
       }
@@ -830,12 +853,8 @@ async function runDrawdown(event, manualSource = "") {
     drawdownReport = result;
     status("drawdown-status", `${result.benchmark} · 指数收盘齐全 ${result.expected} 日 · 符合点位 ${result.entries} 日 · 截至 ${result.as_of}`
       + (result.notice ? "。 " + result.notice : ""));
-    const measures = [["return", "收益"], ["drawdown", "最大回撤"]];
-    const points = ["min", "p05", "median", "p95", "max"];
-    tableRows("drawdown-summary", result.windows.flatMap(window => measures.map(([measure, label]) => [
-      window.months + " 月", label, window.index.count, window.pending,
-      ...points.map(point => pct(window.index[measure]?.[point])),
-    ])), "暂无数据", 9);
+    renderStudyTable(result, "return");
+    renderStudyTable(result, "drawdown");
     byId("drawdown-detail-window").replaceChildren(...result.windows.map((window, i) => new Option(window.months + " 个月", i)));
     byId("drawdown-output").hidden = false;
     renderDrawdownSamples();
@@ -959,7 +978,7 @@ byId("basket-filter").addEventListener("change", renderBasket);
 byId("ddb").addEventListener("click", () => sync("ddb", byId("ddb")));
 byId("drawdown-form")?.addEventListener("submit", runDrawdown);
 byId("drawdown-detail-window")?.addEventListener("change", renderDrawdownSamples);
-byId("drawdown-detail-measure")?.addEventListener("change", renderDrawdownSamples);
+
 byId("drawdown-sync").addEventListener("click", event => runDrawdown(event, "ddb"));
 byId("drawdown-wind")?.addEventListener("click", event => runDrawdown(event, "wind-history"));
 byId("import-opening")?.addEventListener("click", () => chooseImport("holdings", null, true));

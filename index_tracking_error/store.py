@@ -107,6 +107,22 @@ def set_preference(path, name, value):
                    (name, value))
 
 
+# Verified exchange disclosures, including markets without metadata access.
+PUBLIC_LISTINGS = {"001248.SZ": "2026-07-02", "001399.SZ": "2026-06-26"}
+
+
+def listing_dates(shared):
+    with transaction(shared) as db:
+        rows = db.execute("select name, value from preferences where name like 'listing:%'")
+        return {**{row["name"][8:]: row["value"] for row in rows}, **PUBLIC_LISTINGS}
+
+
+def save_listings(shared, dates):
+    with transaction(shared, update=True) as db:
+        db.executemany("insert or replace into preferences(name,value) values (?,?)",
+                       [("listing:" + code, day) for code, day in dates.items()])
+
+
 def list_baskets(path):
     with transaction(path) as db:
         return [dict(row) for row in db.execute("select * from baskets order by rowid")]
