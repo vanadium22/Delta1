@@ -78,6 +78,14 @@
       <button type="button" data-panel="connections">连接设置</button>
     </nav>
 
+    <details id="opening-audit" class="surface" hidden>
+      <summary id="opening-summary"></summary>
+      <p id="opening-note" class="muted"></p>
+      <div class="table-wrap basket-table"><table>
+        <thead><tr><th>剔除证券</th><th>简称</th><th>原股数</th><th>价格日</th><th>收盘价</th><th>剔除市值（元）</th></tr></thead>
+        <tbody id="opening-excluded"></tbody>
+      </table></div>
+    </details>
     <section id="overview" aria-labelledby="overview-title">
       <div class="section-header">
         <div><h2 id="overview-title">跟踪总览</h2><p id="overview-note" class="muted"></p></div>
@@ -92,6 +100,13 @@
         <article><span>指数累计收益</span><strong id="metric-index">—</strong><small id="metric-index-note"></small></article>
         <article><span id="metric-fund-label">实盘累计收益</span><strong id="metric-fund">—</strong><small id="metric-fund-note"></small></article>
       </div>
+      <details class="surface" id="sample-gaps" hidden>
+        <summary id="gap-summary"></summary>
+        <div class="table-wrap basket-table"><table>
+          <thead><tr><th>不可比日期</th><th>缺失收益</th><th>原因</th><th>缺价证券（前 10 只）</th></tr></thead>
+          <tbody id="gap-rows"></tbody>
+        </table></div>
+      </details>
       <section class="surface chart-panel" aria-labelledby="chart-heading">
         <div class="section-header">
           <h3 id="chart-heading">组合与指数累计收益</h3>
@@ -150,7 +165,7 @@
           <label>回看起日<input id="drawdown-start" type="date" required></label>
           <label>回看止日<input id="drawdown-end" type="date" required></label>
           <label>未来窗口（月，逗号分隔）<input id="drawdown-months" value="1, 3, 6, 12" required></label>
-          <button class="primary" type="submit">计算分布</button>
+          <button class="primary" id="drawdown-run" type="submit">计算分布</button>
           <button class="outline" type="button" id="drawdown-sync">补齐回看日线</button>
         </form>
         <p class="notice">每个符合条件的收盘独立建仓。篮子用首仓股数计算收盘价格路径，未来到期日遇休市取此前最后一个交易日。</p>

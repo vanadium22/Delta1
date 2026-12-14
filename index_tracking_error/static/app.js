@@ -9,9 +9,14 @@ const upload = { kind: "", basket: "", revision: null, file: null, token: null, 
 const ddbProgress = { job: null, offset: 0, request: 0 };
 const ddbJobKey = "index-tracking-ddb-job";
 const kinds = { weights: "指数权重", holdings: "实盘持仓", blacklist: "黑名单", trades: "实盘流水" };
-const format = (value, digits = 0) => value == null ? "—" : new Intl.NumberFormat("zh-CN", {
-  minimumFractionDigits: digits, maximumFractionDigits: digits,
-}).format(value);
+const formatters = new Map();
+function format(value, digits = 0) {
+  if (value == null) return "—";
+  if (!formatters.has(digits)) formatters.set(digits, new Intl.NumberFormat("zh-CN", {
+    minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }));
+  return formatters.get(digits).format(value);
+}
 const pct = (value, digits = 2) => value == null ? "—" : format(value * 100, digits) + "%";
 const signed = (value, digits = 2) => (value > 0 ? "+" : "") + format(value, digits);
 
@@ -26,9 +31,16 @@ async function api(path, body) {
       options.body = JSON.stringify(body);
     }
   }
-  const response = await fetch(path, options);
+  const response = await fetch(path, options).catch(() => {
+    throw new Error("无法连接本机后台，请确认应用仍在运行，必要时重开 start.cmd。");
+  });
   const data = await response.json().catch(() => null);
-  if (!response.ok || !data) throw new Error(data?.error || "请求失败，请重试");
+  if (!response.ok || !data) {
+    if (path === "/api/drawdown" && [404, 405].includes(response.status)) {
+      throw new Error("当前后台未加载极端回撤接口。请退出应用后，用更新后的 start.cmd 重开。");
+    }
+    throw new Error(data?.error || `接口未返回有效数据（HTTP ${response.status}），请核对后台版本并重启应用。`);
+  }
   return data;
 }
 
@@ -89,10 +101,12 @@ function showPanel(panel) {
     if (shown) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
   }
-  if (panel === "overview") drawChart();
+  if (panel === "overview") renderOverview();
+  if (panel === "basket") renderBasket();
+  if (panel === "imports" && settings.report) renderImports();
   if (panel === "drawdown" && settings.day && !byId("drawdown-end").value) {
     const start = new Date(settings.day + "T00:00:00Z");
-    start.setUTCDate(start.getUTCDate() - 365);
+    start.setUTCDate(start.getUTCDate() - ((settings.lookback || 365) - 1));
     byId("drawdown-start").value = start.toISOString().slice(0, 10);
     byId("drawdown-end").value = settings.day;
   }
@@ -273,6 +287,35 @@ function valuationStatus(row, historical) {
   return { text: "完成", detail };
 }
 
+function renderOpening(audit) {
+  byId("opening-audit").hidden = !audit;
+  if (!audit) return;
+  const rows = audit.excluded;
+  const missing = rows.filter(row => row.value == null).length;
+  const total = rows.reduce((sum, row) => sum + (row.value || 0), 0);
+  text("opening-summary", `首仓核对 · ${audit.day} · ${audit.applied ? "原计划" : "账面正持仓"} ${audit.original} 只`
+    + (audit.effective ? ` · 黑名单命中 ${rows.length} 只 · 剩余 ${audit.remaining} 只` : " · 首仓日无生效黑名单")
+    + (rows.length ? ` · 已估剔除市值 ${format(missing === rows.length ? null : total, 2)} 元` + (missing ? `（另有 ${missing} 只缺价）` : "") : ""));
+  text("opening-note", (audit.effective ? `名单生效日 ${audit.effective}。回放与回撤剔除命中股，保留其他股数。` : "按账面首仓计算。")
+    + (audit.plan ? "" : " 普通持仓和旧版首仓仅能核对已入账证券，无法还原早期已剔除项。实盘记录不变。")
+    + " 优先用首仓日收盘价，缺价时取窗口末日收盘，价格日见表。");
+  tableRows("opening-excluded", rows.map(row => [row.symbol, row.name, format(row.quantity),
+    row.price_day, format(row.close, 3), format(row.value, 2)]), "没有可列示的剔除记录", 6);
+}
+
+function renderGaps(metric) {
+  if (!metric || !byId("sample-gaps").open) return;
+  tableRows("gap-rows", metric.daily.filter(row => row.active == null).map(row => [row.day,
+    [row.portfolio == null && "组合", row.benchmark == null && "指数"].filter(Boolean).join("、"),
+    row.issues.join("；") || "前一交易日无可比基准", row.missing?.join("、") || "—"]),
+    metric.issue || "暂无缺口", 4);
+}
+
+byId("sample-gaps").addEventListener("toggle", () => renderGaps(settings.report?.[currentView()]));
+byId("replay-weights").addEventListener("toggle", event => {
+  if (event.currentTarget.open) renderOverview();
+});
+
 function renderOverview() {
   const data = settings.report;
   if (!data) return;
@@ -285,7 +328,7 @@ function renderOverview() {
   }
   const replayWeights = historical ? metric.weights || [] : [];
   byId("replay-weights").hidden = !replayWeights.length;
-  if (replayWeights.length) {
+  if (replayWeights.length && byId("replay-weights").open) {
     const weights = replayWeights.map(([code, weight]) => [code, pct(weight, 4)]);
     if (metric.cash_weight != null) weights.push(["现金", pct(metric.cash_weight, 4)]);
     tableRows("replay-weight-rows", weights, "", 2);
@@ -296,6 +339,10 @@ function renderOverview() {
   text("metric-fund", pct(metric.portfolio_return));
   text("metric-fund-label", historical ? "模拟组合累计收益" : "实盘累计收益");
   text("metric-status", metric.samples + "/" + metric.days + " 个同日样本");
+  const gaps = metric.days - metric.samples;
+  byId("sample-gaps").hidden = !gaps;
+  text("gap-summary", `有 ${gaps} 个交易日无法同时计算组合和指数日收益 · 查看日期及原因`);
+  if (gaps) renderGaps(metric);
   const indexGaps = metric.index_gaps?.length || 0;
   const fundGaps = metric.fund_gaps?.length || 0;
   text("metric-index-note", indexGaps ? "待补 " + indexGaps + " 个指数收益日" : data.benchmark);
@@ -375,11 +422,16 @@ function renderImports() {
   text("trades-status", data.trades_count ? "已录入 " + data.trades_count + " 笔" : "未导入");
   tableRows("import-history", data.imports.map(row => [
     kinds[row.kind], row.day, row.filename, row.count, new Date(row.saved_at).toLocaleString("zh-CN"),
-    row.superseded_by ? "已被修正" : { text: "修正", action: () => chooseImport(row.kind, row) },
+    row.superseded_by ? "已被修正" : { text: "修正", action: () => chooseImport(row.kind, row, data.opening?.plan && data.opening.id === row.id) },
   ]), "暂无导入历史", 6);
 }
 
 async function loadReport() {
+  drawdownRequest += 1;
+  drawdownReport = null;
+  byId("drawdown-output").hidden = true;
+  byId("drawdown-run").disabled = false;
+  status("drawdown-status", "");
   const generation = ++settings.reportRequest;
   const query = new URLSearchParams({
     basket: settings.basket, index: settings.index, day: settings.day,
@@ -390,6 +442,8 @@ async function loadReport() {
     const data = await api("/api/dashboard?" + query);
     if (generation !== settings.reportRequest) return;
     settings.report = data;
+    for (const id of ["overview", "basket", "imports"]) byId(id).inert = false;
+    renderOpening(data.opening);
     settings.index = data.benchmark;
     settings.basket = data.basket_id;
     settings.lookback = data.lookback;
@@ -404,9 +458,11 @@ async function loadReport() {
     if (byId("basket-registry-count")) text("basket-registry-count", `当前账簿和篮子（${data.baskets.length} 个）`);
     if (byId("delete-basket")) byId("delete-basket").disabled = !data.can_archive_baskets;
     text("source-status", (data.ddb_configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
-    renderOverview();
-    renderBasket();
-    renderImports();
+    if (!byId("drawdown").hidden && !byId("drawdown-end").value) showPanel("drawdown");
+    if (!byId("overview").hidden) renderOverview();
+    if (!byId("basket").hidden) renderBasket();
+    if (!byId("imports").hidden) renderImports();
+    if (byId("market-status").textContent === "正在读取所选篮子…") status("market-status", "");
   } catch (error) {
     if (generation === settings.reportRequest) status("market-status", error.message, true);
   }
@@ -422,7 +478,7 @@ function chooseImport(kind, revision = null, opening = false) {
   upload.revision = revision;
   upload.opening = opening;
   byId("opening-date-field").hidden = !opening;
-  byId("opening-date").value = settings.day;
+  byId("opening-date").value = revision?.day || settings.day;
   byId("opening-date").max = settings.report.today;
   upload.file = null;
   upload.token = null;
@@ -683,16 +739,22 @@ function renderDrawdownSamples() {
   }
   tableRows("drawdown-samples", window.samples.map(row => [
     row.entry, format(row.close, 2), row.exit, pct(row.index?.return), pct(row.index?.drawdown),
-    pct(row.basket?.return), pct(row.basket?.drawdown), row.carried ? "小仓位采用最近收盘价" : "",
+    pct(row.basket?.return), pct(row.basket?.drawdown), row.reason || (row.carried ? "小仓位采用最近收盘价" : ""),
   ]), "暂无到期样本", 8);
 }
 
 async function runDrawdown(event) {
   event.preventDefault();
+  if (!settings.report) {
+    status("drawdown-status", "请等待篮子读取完成，若读取失败请重新查询。", true);
+    return;
+  }
   const request = ++drawdownRequest;
   const start = byId("drawdown-start").value;
   const end = byId("drawdown-end").value;
   const months = byId("drawdown-months").value.trim().split(/[,，\s]+/).map(Number);
+  const button = byId("drawdown-run");
+  button.disabled = true;
   byId("drawdown-output").hidden = true;
   status("drawdown-status", "正在计算…");
   try {
@@ -701,7 +763,8 @@ async function runDrawdown(event) {
     if (request !== drawdownRequest) return;
     drawdownReport = result;
     status("drawdown-status", `符合点位 ${result.entries} 日 · 缺指数点位 ${result.unknown} 日 · 行情截至 ${result.as_of}`
-      + (result.opening ? ` · 篮子采用 ${result.opening} 首仓 ${result.positions} 只` : " · 待导入首仓才能计算篮子"));
+      + (result.opening ? ` · 篮子采用 ${result.opening} 首仓 ${result.positions} 只` : " · 待导入首仓才能计算篮子")
+      + (result.notice ? "。 " + result.notice : ""));
     const measures = [["return", "收益"], ["drawdown", "最大回撤"]];
     const points = ["min", "p05", "median", "p95", "max"];
     tableRows("drawdown-summary", result.windows.flatMap(window => [["index", "指数"], ["basket", "篮子"]].flatMap(
@@ -714,7 +777,12 @@ async function runDrawdown(event) {
     byId("drawdown-output").hidden = false;
     renderDrawdownSamples();
   } catch (error) {
-    if (request === drawdownRequest) status("drawdown-status", error.message, true);
+    if (request === drawdownRequest) {
+      byId("drawdown-output").hidden = true;
+      status("drawdown-status", error.message, true);
+    }
+  } finally {
+    if (request === drawdownRequest) button.disabled = false;
   }
 }
 
@@ -736,7 +804,7 @@ for (const button of document.querySelectorAll("[data-import]")) {
 }
 byId("settings").addEventListener("submit", async (event) => {
   event.preventDefault();
-  status("market-status", "");
+  status("market-status", "正在读取所选篮子…");
   try {
     settings.index = byId("benchmark").value;
     settings.day = byId("as-of").value;
@@ -749,17 +817,15 @@ byId("settings").addEventListener("submit", async (event) => {
   }
 });
 function switchBasket(basket) {
-  drawdownRequest += 1;
-  if (byId("drawdown-output")) {
-    byId("drawdown-output").hidden = true;
-    status("drawdown-status", "");
-  }
+  clearTimeout(notionalTimer);
+  byId("opening-audit").hidden = true;
+  for (const id of ["overview", "basket", "imports"]) byId(id).inert = true;
   settings.basket = basket;
   settings.index = "";
   settings.lookback = null;
   settings.view = null;
   settings.report = null;
-  status("market-status", "");
+  status("market-status", "正在读取所选篮子…");
   return loadReport();
 }
 byId("active-basket").addEventListener("change", event => switchBasket(event.target.value));

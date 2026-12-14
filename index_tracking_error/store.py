@@ -194,19 +194,34 @@ def replacement_row(db, identifier, kind):
     return row
 
 
+def plan_rows(db, identifier):
+    if not db.execute("select 1 from sqlite_master where type='table' and name='opening_plans'").fetchone():
+        return None
+    row = db.execute("select original from opening_plans where import_id=?", (identifier,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def effective_list(db, day):
+    return db.execute("select day, rows from imports where kind='blacklist' and superseded_by is null "
+                      "and day<=? order by day desc,id desc limit 1", (day,)).fetchone()
+
+
 def stage(path, kind, filename, document, replace_id=None):
     with transaction(path, update=True) as db:
+        if replace_id and plan_rows(db, replace_id) and not document.get("opening"):
+            raise ValueError("修正首仓计划须重新预览黑名单剔除结果")
         if opening := document.get("opening"):
-            if kind != "holdings" or replace_id is not None or db.execute(
-                "select 1 from imports where kind='holdings' and superseded_by is null"
-            ).fetchone():
-                raise ValueError("首仓计划只能导入没有持仓记录的篮子")
-            blacklist = db.execute("select rows from imports where kind='blacklist' and superseded_by is null "
-                                   "and day<=? order by day desc,id desc limit 1", (opening,)).fetchone()
+            first = db.execute("select id,day from imports where kind='holdings' and superseded_by is null "
+                               "order by day,id limit 2").fetchall()
+            if kind != "holdings" or first and (first[0]["id"] != replace_id or
+                                                len(first) > 1 and opening >= first[1]["day"]):
+                raise ValueError("请在空篮子导入或修正首笔计划，日期须早于后续持仓")
+            blacklist = effective_list(db, opening)
             if blacklist is None:
                 raise ValueError("请先在同一篮子导入首仓日期已生效的黑名单")
             blocked = {row["symbol"] for row in json.loads(blacklist["rows"])}
             wanted = [row for row in document["records"] if row["quantity"] > 0]
+            document["original"] = wanted
             excluded = [row["symbol"] for row in wanted if row["symbol"] in blocked]
             document["records"] = [row for row in wanted if row["symbol"] not in blocked]
             if not document["records"]:
@@ -286,6 +301,9 @@ def commit(path, token, day, benchmark, cash, expected_kind):
         saved = db.execute("insert into imports(kind,day,benchmark,filename,digest,saved_at,cash,rows) "
                            "values (?,?,?,?,?,?,?,?)",
                            (kind, day, benchmark, draft["filename"], signature, utc_now(), cash, basis)).lastrowid
+        if document.get("opening"):
+            db.execute("create table if not exists opening_plans (import_id integer primary key, original text not null)")
+            db.execute("insert into opening_plans values (?,?)", (saved, json.dumps(document["original"])))
         if kind != "trades":
             db.execute("update imports set superseded_by=? where id<>? and superseded_by is null "
                        "and kind=? and day=? and benchmark=?", (saved, saved, kind, day, benchmark))
@@ -304,8 +322,24 @@ def state(path, benchmark, day, *, include_quotes=True):
         snapshots = []
         for row in db.execute("select * from imports where kind='holdings' and superseded_by is null "
                               "and day<=? order by day,id", (day,)):
-            snap = {"day": row["day"], "cash": row["cash"], "rows": json.loads(row["rows"])}
+            snap = {"id": row["id"], "day": row["day"], "cash": row["cash"], "rows": json.loads(row["rows"])}
             snapshots.append(snap)
+        audit = None
+        if snapshots:
+            first = snapshots[0]
+            original = plan_rows(db, first["id"])
+            listing = effective_list(db, first["day"])
+            source = original if original and listing else first["rows"]
+            blocked = {item["symbol"] for item in json.loads(listing["rows"])} if listing else set()
+            wanted = [item for item in source if item["quantity"] > 0]
+            excluded = [item for item in wanted if item["symbol"] in blocked]
+            kept = [item for item in wanted if item["symbol"] not in blocked]
+            audit = {"id": first["id"], "day": first["day"], "plan": original is not None, "applied": bool(original and listing),
+                     "effective": listing["day"] if listing else None, "original": len(wanted),
+                     "excluded": excluded, "remaining": len(kept), "rows": kept}
+            # Only an explicitly tagged plan can change the initial simulated ledger.
+            if original is not None and listing:
+                first["rows"] = kept
         selected = {}
         for kind in ("weights", "blacklist"):
             row = db.execute("select * from imports where kind=? and day<=? and benchmark=? and superseded_by is null "
@@ -316,16 +350,26 @@ def state(path, benchmark, day, *, include_quotes=True):
         quotes = [dict(row) for row in db.execute(
             "select * from quotes where day<=? and (asset='stock' or symbol=?)",
             (day, benchmark))] if include_quotes else []
-        return {**selected, "snapshots": snapshots, "trades": trades, "quotes": quotes, "recent": recent}
+        return {**selected, "opening": audit, "snapshots": snapshots, "trades": trades, "quotes": quotes, "recent": recent}
 
 
-def market_quotes(path, benchmark, stocks, end, *, start="", ddb=None):
+def market_quotes(path, benchmark, stocks, end, *, start="", ddb=None, prior=False):
     source = "and source like 'DDB%'" if ddb is True else "and source not like 'DDB%'" if ddb is False else ""
     with transaction(path) as db:
-        return [dict(row) for row in db.execute(
-            "select * from quotes where day between ? and ? and close>0 and "
-            "((asset='index' and symbol=?) or (asset='stock' and symbol in (select value from json_each(?)))) "
-            f"{source} order by refreshed desc, source", (start, end, benchmark, json.dumps(stocks)))]
+        # One indexed lookup per symbol preserves carry-in prices without loading years of old quotes.
+        rows = []
+        if prior and start:
+            for code in stocks:
+                rows.extend(dict(row) for row in db.execute(
+                    "select * from quotes where asset='stock' and symbol=? and day=("
+                    "select max(day) from quotes where asset='stock' and symbol=? and day<? "
+                    f"and close>0 and source!='Wind 实时' {source}) and close>0 {source} "
+                    "order by refreshed desc, source", (code, code, start)))
+        return rows + [dict(row) for row in db.execute(
+            f"select * from quotes where asset='index' and symbol=? and day between ? and ? and close>0 {source} "
+            f"union all select * from quotes where asset='stock' and symbol in (select value from json_each(?)) "
+            f"and day between ? and ? and close>0 {source} order by refreshed desc, source",
+            (benchmark, start, end, json.dumps(stocks), start, end))]
 
 
 def store_quotes(path, quotes):

@@ -7,10 +7,13 @@ from statistics import stdev
 
 def quote_index(quotes):
     result = {}
-    for row in sorted(quotes, key=lambda row: not row["source"].startswith("DDB")):
+    for row in quotes:
         if row["source"] == "Wind 实时":
             continue
-        result.setdefault((row["asset"], row["symbol"], row["day"]), row)
+        key = row["asset"], row["symbol"], row["day"]
+        existing = result.get(key)
+        if existing is None or (row["source"].startswith("DDB") and not existing["source"].startswith("DDB")):
+            result[key] = row
     return result
 
 
@@ -50,11 +53,13 @@ def missing_note(count, weight):
 def stock_observations(quotes, before):
     daily = defaultdict(dict)
     latest = {}
-    for (asset, code, day), row in sorted(quotes.items()):
+    last_day = {}
+    for (asset, code, day), row in quotes.items():
         if asset == "stock":
             daily[day][code] = row
-            if day < before:
+            if day < before and day > last_day.get(code, ""):
                 latest[code] = row["close"]
+                last_day[code] = day
     return daily, latest
 
 
@@ -96,7 +101,7 @@ def simulation(data, benchmark, days, coverage):
     trades = defaultdict(list)
     for trade in data["trades"]:
         trades[trade["date"]].append(trade)
-    quotes = quote_index(data["quotes"])
+    quotes = data["indexed_quotes"] if "indexed_quotes" in data else quote_index(data["quotes"])
     observations, latest = stock_observations(quotes, days[0])
     positions = {}
     cash = None
@@ -287,7 +292,11 @@ def actual_window(daily, start, end):
 def history_replay(data, benchmark, days, start, end):
     """Replay the most recent quantities at a single closing-weight vector."""
     positions = current_positions(data)
-    quote = quote_index(data["quotes"])
+    opening = data.get("opening")
+    if opening:
+        excluded = {row["symbol"] for row in opening["excluded"]}
+        positions = {code: size for code, size in positions.items() if code not in excluded}
+    quote = data["indexed_quotes"] if "indexed_quotes" in data else quote_index(data["quotes"])
     latest = data["snapshots"][-1] if data["snapshots"] else None
     after_snapshot = [row for row in data["trades"] if latest and row["date"] > latest["day"]]
     result = {**window_statistics([]), "start": start, "end": end, "quote_day": end if days else None,
@@ -313,8 +322,18 @@ def history_replay(data, benchmark, days, start, end):
     result["weights"] = sorted(weights.items(), key=lambda entry: (-entry[1], entry[0]))
     result["cash_weight"] = cash / basis if cash is not None else None
     result["anchor_carried"] = anchor_carry
-    _, latest = stock_observations(quote, days[0])
+    latest = {}
+    for prior in sorted(day for day in observations if day < days[0]):
+        latest.update((code, row["close"]) for code, row in observations[prior].items())
     latest.update((code, record["close"]) for code, record in observations[days[0]].items())
+    def unavailable(day):
+        absent = weights.keys() - observations[day].keys()
+        if absent and (not absent <= latest.keys() or
+                       not can_carry(fsum(values[k] for k in absent) / securities_value)):
+            return absent
+        return set()
+
+    previous_gap = unavailable(days[0])
     for prior, day in zip(days, days[1:]):
         current_index = quote.get(("index", benchmark, day))
         previous_index = quote.get(("index", benchmark, prior))
@@ -344,12 +363,17 @@ def history_replay(data, benchmark, days, start, end):
             issues.append(carry_note(len(carry), carry_weight))
         if not current_index or not previous_index:
             issues.append("指数缺相邻日行情")
+        # A price change across a non-carryable gap is not a one-day return.
+        if previous_gap:
+            issues.append(f"前一交易日 {prior} 缺有效估值")
+            missing = sorted(previous_gap.union(missing))
+        previous_gap = unavailable(day)
         portfolio = None if missing else fsum(changes)
         index = current_index["close"] / previous_index["close"] - 1 if current_index and previous_index else None
         result["daily"].append({"day": day, "portfolio": portfolio, "benchmark": index,
                                 "active": portfolio - index if portfolio is not None and index is not None else None,
                                 "equity": None, "quality": "缺口" if missing or index is None else "历史模拟",
-                                "issues": issues, "carried": carry})
+                                "issues": issues, "missing": missing[:10], "carried": carry})
     result.update(window_statistics(result["daily"]))
     valid = [row for row in result["daily"] if row["active"] is not None]
     if valid:
@@ -368,11 +392,15 @@ def order_lot(symbol, size):
 
 
 def basket(data, notional, as_of, *, rounded):
+    return size_basket(notional, rounded, **basket_inputs(data, as_of))
+
+
+def basket_inputs(data, as_of):
     positions = current_positions(data)
     weights = {row["symbol"]: row for row in (data["weights"] or {"rows": []})["rows"]}
     blacklist = {row["symbol"]: row for row in (data["blacklist"] or {"rows": []})["rows"]}
     identifiers = set(weights) | set(positions)
-    quotes = quote_index(data["quotes"])
+    quotes = data["indexed_quotes"] if "indexed_quotes" in data else quote_index(data["quotes"])
     anchor = data["snapshots"][0] if data["snapshots"] else None
     opening_quotes = {}
     if anchor:
@@ -388,13 +416,18 @@ def basket(data, notional, as_of, *, rounded):
             if row["day"] == as_of and row["source"] == "Wind 实时" and row["asset"] == "stock"}
     price_day = max((day for asset, code, day in quotes if asset == "stock" and code in identifiers), default="")
     prices = {code: live.get(code) or quotes.get(("stock", code, price_day)) for code in identifiers}
+    return dict(positions=positions, weights=weights, blacklist=blacklist, opening_quotes=opening_quotes,
+                price_day=price_day, prices=prices, live_count=len(live))
+
+
+def size_basket(notional, rounded, *, positions, weights, blacklist, opening_quotes, price_day, prices, live_count):
     protected = {code: size for code, size in positions.items() if code in blacklist and size > 0}
     locked_missing = [code for code in protected if not prices[code]]
     reserved = None if locked_missing else fsum(size * prices[code]["close"] for code, size in protected.items())
     remaining = None if reserved is None else max(0.0, notional - reserved)
     eligible_weight = fsum(row["weight"] for code, row in weights.items() if code not in blacklist)
     rows = []
-    for code in sorted(identifiers, key=lambda k: (-weights.get(k, {}).get("weight", 0), k)):
+    for code in sorted(prices, key=lambda k: (-weights.get(k, {}).get("weight", 0), k)):
         row = weights.get(code, {})
         price_row = prices[code]
         price = price_row["close"] if price_row else None
@@ -426,4 +459,4 @@ def basket(data, notional, as_of, *, rounded):
     return {"rows": rows, "price_day": price_day, "reserved": reserved, "locked_missing": locked_missing,
             "price_missing": sum(row["price"] is None for row in rows if not row["blocked"]),
             "notional_below_reserved": reserved is not None and reserved > notional,
-            "live_count": len(live), "buy_amount": fsum(row["amount"] or 0 for row in rows), "round_tail": tail}
+            "live_count": live_count, "buy_amount": fsum(row["amount"] or 0 for row in rows), "round_tail": tail}

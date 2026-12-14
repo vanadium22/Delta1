@@ -230,7 +230,7 @@ class ExcelImportTest(TestCase):
     def test_page_shows_existing_baskets_and_opening_entry_independently_of_report(self):
         database = self.app.config["DATABASE"]
         saved = store.create_basket(database, "历史测试篮子", "000300.SH")
-        with patch("index_tracking_error.app.report", side_effect=ValueError("模拟估值不可用")):
+        with patch("index_tracking_error.app.tracking_report", side_effect=ValueError("模拟估值不可用")):
             self.assertEqual(self.client.get("/api/dashboard").status_code, 400)
             page = self.client.get("/")
         html = page.get_data(as_text=True)
@@ -239,6 +239,130 @@ class ExcelImportTest(TestCase):
         self.assertIn("当前账簿和篮子（2 个）", html)
         self.assertIn(str(database), html)
         self.assertIn("导入首仓计划并剔除黑名单", html)
+
+    def test_dashboard_reuses_result_and_refreshes_after_quote_write(self):
+        from .app import tracking_report
+        with patch("index_tracking_error.app.tracking_report", wraps=tracking_report) as calculate:
+            url = "/api/dashboard?day=2026-11-20"
+            self.assertEqual(self.client.get(url).status_code, 200)
+            self.assertEqual(self.client.get(url).status_code, 200)
+            self.assertEqual(self.client.get(url + "&notional=5000&rounded=1").status_code, 200)
+            self.assertEqual(calculate.call_count, 1)
+            store.store_quotes(self.app.config["DDB_CACHE"], [quote("index", "000300.SH", "2026-11-20", 4000)])
+            self.assertEqual(self.client.get(url).status_code, 200)
+            self.assertEqual(calculate.call_count, 2)
+
+    def test_legacy_holdings_filter_only_simulations_and_invalidate_caches(self):
+        from .app import calendar_days
+        from . import drawdown
+        a, b = "000001.SZ", "600519.SH"
+        days = calendar_days("2026-10-12", "2026-11-20")
+        url = "/api/dashboard?day=2026-11-20&lookback=35"
+        payload = {"day": days[-1], "start": days[0], "end": days[-1], "threshold": 100, "months": [1]}
+
+        def study():
+            return self.client.post("/api/drawdown", json=payload, headers=AUTH).json
+
+        store.store_quotes(self.app.config["DDB_CACHE"], [
+            row for i, day in enumerate(days) for row in (
+                quote("index", "000300.SH", day, 90), quote("stock", a, day, 10 + i),
+                quote("stock", b, day, 20))])
+        self.assertIsNone(self.client.get(url).json["opening"])
+        held = self.preview("holdings", excel(("仓", [["证券代码", "股数"], [a, 100], [b, 200]])))
+        self.commit("holdings", held)
+        self.assertEqual(study()["positions"], 2)
+        self.assertEqual(len(self.client.get(url).json["history"]["weights"]), 2)
+        self.commit("blacklist", self.preview("blacklist", excel(("限买", [["证券代码"], [a]]))))
+        report = self.client.get(url).json
+        self.assertEqual(report["opening"]["excluded"][0]["value"], 100 * (10 + days.index("2026-11-17")))
+        self.assertEqual(report["history"]["weights"], [[b, 1]])
+        self.assertEqual(report["holdings"]["count"], 2)
+        self.assertGreater(report["actual"]["portfolio_return"], 0)
+        self.assertEqual(report["history"]["te"], 0)
+        with patch.object(drawdown, "paths", wraps=drawdown.paths) as paths:
+            self.assertEqual(study()["windows"][0]["samples"][0]["basket"]["return"], 0)
+            payload["threshold"] = 110
+            self.assertEqual(study()["positions"], 1)
+            self.assertEqual(paths.call_count, 1)
+            store.store_quotes(self.app.config["DDB_CACHE"], [quote("stock", b, days[0], 10)])
+            self.assertEqual(study()["windows"][0]["samples"][0]["basket"]["return"], 1)
+            self.assertEqual(paths.call_count, 2)
+        trade = excel(("流水", [["证券代码", "股数", "成交日期", "成交编号", "方向", "成交价格"],
+                             [a, 50, 20261118, "X", "买入", 20]]))
+        self.commit("trades", self.preview("trades", trade))
+        changed = self.client.get(url).json
+        self.assertEqual(changed["trades_count"], 1)
+        self.assertEqual(next(row["held"] for row in changed["basket"]["rows"] if row["symbol"] == a), 150)
+        self.assertEqual(study()["positions"], 1)
+
+    def test_plan_original_survives_blacklist_correction_and_later_list(self):
+        a, b = "000001.SZ", "600519.SH"
+        def block(code, day):
+            self.commit("blacklist", self.preview("blacklist", excel(("限", [["证券代码"], [code]]))), day=day)
+        block(a, "2026-11-17")
+        sheet = excel(("计划", [["证券代码", "股数"], [a, 100], [b, 200]]))
+        staged = self.client.post("/api/import/preview", data={"kind": "holdings", "opening": "2026-11-17",
+            "file": (BytesIO(sheet), "plan.xlsx")}, headers=AUTH).json
+        self.commit("holdings", staged)
+        block(b, "2026-11-18")
+        url = "/api/dashboard?day=2026-11-20"
+        audit = self.client.get(url).json["opening"]
+        self.assertEqual((audit["original"], audit["remaining"], audit["excluded"][0]["symbol"]), (2, 1, a))
+        self.assertIsNone(audit["excluded"][0]["value"])
+        block(b, "2026-11-17")
+        state = store.state(self.app.config["DATABASE"], "000300.SH", "2026-11-20")
+        self.assertEqual(analytics.current_positions(state), {a: 100})
+        self.assertEqual(self.client.get(url).json["opening"]["excluded"][0]["quantity"], 200)
+
+    def test_plan_revision_keeps_original_and_refilters(self):
+        block = self.preview("blacklist", excel(("名单", [["证券代码"], ["000001.SZ"]])))
+        self.commit("blacklist", block)
+        for quantity in (100, 200):
+            sheet = excel(("首仓", [["证券代码", "股数"], ["000001.SZ", 50], ["600519.SH", quantity]]))
+            form = {"kind": "holdings", "opening": "2026-11-17", "file": (BytesIO(sheet), "plan.xlsx")}
+            if quantity == 200:
+                form["replace_id"] = str(state["opening"]["id"])
+            preview = self.client.post("/api/import/preview", data=form, headers=AUTH).json
+            self.assertTrue(self.commit("holdings", preview).json["saved"])
+            state = store.state(self.app.config["DATABASE"], "000300.SH", "2026-11-20")
+            self.assertEqual(analytics.current_positions(state), {"600519.SH": quantity})
+            self.assertEqual(state["opening"]["original"], 2)
+        self.assertEqual(len(state["snapshots"]), 1)
+        self.assertEqual(len(state["recent"]), 3)
+
+    def test_scenario_errors_and_missing_path_dates(self):
+        from .app import calendar_days
+        from . import drawdown
+        days = calendar_days("2026-10-12", "2026-11-20")
+        payload = {"day": days[-1], "start": days[0], "end": days[-1], "threshold": 100, "months": [1]}
+        self.assertEqual(self.client.post("/api/drawdown", json=[], headers=AUTH).status_code, 400)
+        with patch.object(drawdown, "paths", side_effect=RuntimeError("private")), patch.object(self.app, "log_exception"):
+            response = self.client.post("/api/drawdown", json=payload, headers=AUTH)
+            self.assertEqual(response.status_code, 500)
+            self.assertIn("RuntimeError", response.json["error"])
+            self.assertNotIn("private", response.json["error"])
+        store.store_quotes(self.app.config["DDB_CACHE"], [quote("index", "000300.SH", days[0], 99)])
+        result = self.client.post("/api/drawdown", json=payload, headers=AUTH).json
+        self.assertIn(days[1], result["windows"][0]["samples"][0]["reason"])
+
+    def test_replay_counts_only_adjacent_returns_after_large_gap(self):
+        days = window_days("2026-12-11", 365)[1]
+        index, stock = "000300.SH", "600519.SH"
+        data = {"snapshots": [{"day": days[-1], "cash": 0, "rows": [{"symbol": stock, "quantity": 1}]}],
+                "trades": [], "quotes": [quote("index", index, day, 100) for day in days] +
+                [quote("stock", stock, day, 10) for day in days[-111:]]}
+        result = analytics.history_replay(data, index, days, days[1], days[-1])
+        self.assertEqual((result["samples"], result["days"], len(result["fund_gaps"])), (110, 242, 132))
+        data["quotes"].append(quote("stock", stock, days[0], 10))
+        result = analytics.history_replay(data, index, days, days[1], days[-1])
+        self.assertEqual(result["samples"], 110)
+        self.assertIn("前一交易日", result["daily"][-111]["issues"][-1])
+
+    def test_drawdown_without_index_closes_explains_what_to_sync(self):
+        result = self.client.post("/api/drawdown", json={"day": "2026-11-20", "start": "2026-10-12",
+            "end": "2026-11-20", "threshold": 4000, "months": [1, 3]}, headers=AUTH)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("补齐回看日线", result.json["notice"])
 
     def test_drawdown_api_uses_independent_entries_and_peak_to_trough_loss(self):
         doc = self.preview("holdings", excel(("持仓", [["证券代码", "持仓股数"], ["600519.SH", 100]])))

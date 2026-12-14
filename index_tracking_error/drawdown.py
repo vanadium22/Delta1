@@ -36,7 +36,7 @@ def distribution(values):
     return {key: quantile(p) for key, p in (("min", 0), ("p05", .05), ("median", .5), ("p95", .95), ("max", 1))}
 
 
-def study(quotes, benchmark, positions, days, entry_end, as_of, threshold, horizons):
+def paths(quotes, benchmark, positions, days):
     indexed = analytics.quote_index(quotes)
     observations, latest = analytics.stock_observations(indexed, days[0])
     index_values, basket_values, carried = [], [], []
@@ -48,6 +48,11 @@ def study(quotes, benchmark, positions, days, entry_end, as_of, threshold, horiz
         carried.append(bool(carry))
         latest.update((code, row["close"]) for code, row in observations[day].items())
 
+    return index_values, basket_values, carried
+
+
+def study(series, days, entry_end, as_of, threshold, horizons):
+    index_values, basket_values, carried = series
     candidates = [i for i, day in enumerate(days) if day <= entry_end and index_values[i] is not None
                   and index_values[i] < threshold]
     results = []
@@ -62,7 +67,13 @@ def study(quotes, benchmark, positions, days, entry_end, as_of, threshold, horiz
             end = bisect_right(days, target) - 1
             index = path_result(index_values[start:end + 1])
             basket = path_result(basket_values[start:end + 1]) if not carried[start] else None
-            samples.append({"entry": days[start], "close": index_values[start], "exit": days[end], "index": index,
+            reasons = []
+            if index is None:
+                reasons.append("缺指数收盘 " + days[index_values.index(None, start, end + 1)])
+            if basket is None:
+                reasons.append("建仓日缺实际收盘" if carried[start] else
+                               "缺篮子估值 " + days[basket_values.index(None, start, end + 1)])
+            samples.append({"reason": "、".join(reasons),"entry": days[start], "close": index_values[start], "exit": days[end], "index": index,
                             "basket": basket, "carried": basket is not None and any(carried[start:end + 1])})
         summaries = {}
         for asset in ("index", "basket"):

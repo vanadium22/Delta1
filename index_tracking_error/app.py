@@ -2,7 +2,7 @@
 
 import argparse
 from datetime import date, time, timedelta
-from functools import partial
+from functools import lru_cache, partial
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 import secrets
@@ -83,6 +83,8 @@ def stock_codes(data):
     result = {row["symbol"] for row in (data["weights"] or {"rows": []})["rows"]}
     result.update(row["symbol"] for anchor in data["snapshots"] for row in anchor["rows"] if row["quantity"])
     result.update(row["symbol"] for row in data["trades"])
+    if data.get("opening"):
+        result.update(row["symbol"] for row in data["opening"]["excluded"])
     return sorted(result)
 
 
@@ -199,18 +201,44 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
             "sources": sources, "index_missing": index_missing, "checked": smoke, "sample": rows if smoke else []}
 
 
+def opening_audit(state, end):
+    audit = state["opening"]
+    if not audit:
+        return None
+    quotes = state["indexed_quotes"]
+    details = []
+    for item in audit["excluded"]:
+        code = item["symbol"]
+        day = audit["day"]
+        row = quotes.get(("stock", code, day))
+        if not row:
+            day = end
+            row = quotes.get(("stock", code, end))
+        price = row["close"] if row else None
+        details.append({**item, "price_day": day if row else None, "close": price,
+                        "value": price * item["quantity"] if row else None})
+    return {**{key: value for key, value in audit.items() if key != "rows"}, "excluded": details}
+
+
 def report(config, index, as_of, coverage, notional, rounded, *, database=None, lookback=DEFAULT_LOOKBACK):
+    result, inputs = tracking_report(config, index, as_of, coverage, database, lookback)
+    return {**result, "basket": analytics.size_basket(notional, rounded, **inputs)}
+
+
+def tracking_report(config, index, as_of, coverage, database, lookback):
     database = database or config["DATABASE"]
     state = store.state(database, index, as_of, include_quotes=False)
     stocks = stock_codes(state)
-    state["quotes"] = store.market_quotes(database, index, stocks, as_of, ddb=False)
-    state["quotes"].extend(store.market_quotes(config["DDB_CACHE"], index, stocks, as_of, ddb=True))
+    earliest = (date.fromisoformat(as_of) - timedelta(days=lookback + 42)).isoformat()
+    if state["snapshots"]:
+        earliest = min(earliest, state["snapshots"][0]["day"])
+    state["quotes"] = store.market_quotes(database, index, stocks, as_of, start=earliest, ddb=False, prior=True)
+    state["quotes"].extend(store.market_quotes(config["DDB_CACHE"], index, stocks, as_of,
+                                               start=earliest, ddb=True, prior=True))
+    state["indexed_quotes"] = analytics.quote_index(state["quotes"])
     market_end = as_of
     today = market.china_now().date()
-    if as_of == today.isoformat() and not any(
-        row["day"] == as_of and row["asset"] == "index" and row["source"] != "Wind 实时"
-        for row in state["quotes"]
-    ):
+    if as_of == today.isoformat() and ("index", index, as_of) not in state["indexed_quotes"]:
         market_end = (today - timedelta(days=1)).isoformat()
     cutoff = date.fromisoformat(market_end)
     if state["snapshots"]:
@@ -224,7 +252,7 @@ def report(config, index, as_of, coverage, notional, rounded, *, database=None, 
     anchors = state["snapshots"]
     valued = next((row for row in reversed(daily) if row["equity"] is not None and row["index_close"]), None)
     metrics_end = next((i + 1 for i in range(len(daily) - 1, -1, -1) if daily[i]["active"] is not None), 0)
-    target = analytics.basket(state, notional, as_of, rounded=rounded)
+    inputs = analytics.basket_inputs(state, as_of)
     start, history_days, calendar_issue = None, [], None
     end = market_end
     try:
@@ -244,14 +272,15 @@ def report(config, index, as_of, coverage, notional, rounded, *, database=None, 
         "tracked_through": daily[-1]["day"] if daily else None,
         "weights": {"day": weights["day"], "count": len(weights["rows"])} if weights else None,
         "blacklist": {"day": blacklist["day"], "count": len(blacklist["rows"]),
-                      "matched": sum(row["blocked"] for row in target["rows"])} if blacklist else None,
+                      "matched": len(inputs["prices"].keys() & inputs["blacklist"].keys())} if blacklist else None,
         "holdings": {"day": anchors[-1]["day"], "count": len(anchors[-1]["rows"]),
                      "cash": anchors[-1]["cash"]} if anchors else None,
+        "opening": opening_audit(state, end),
         "trades_count": len(state["trades"]),
         "metrics": {str(window): analytics.metrics(daily[:metrics_end], window) for window in (20, 60)},
         "daily": daily[-120:], "history": replay, "actual": actual, "lookback": lookback,
-        "basket": target, "imports": state["recent"],
-    }
+        "imports": state["recent"],
+    }, inputs
 
 
 def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_python=None,
@@ -309,6 +338,11 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
     def invalid(error):
         return jsonify(error=str(error)), 400
 
+    @app.errorhandler(sqlite3.Error)
+    def database_error(error):
+        app.logger.error("读取账簿或行情失败: %s", error)
+        return jsonify(error="账簿或行情库暂时无法读取。请等同步结束后再试，仍失败请核对当前账簿路径。"), 503
+
     @app.errorhandler(413)
     def too_large(_error):
         if request.endpoint == "save_connection":
@@ -346,6 +380,26 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
         return Response(presence(), mimetype="text/event-stream")
 
+    def revision(path):
+        result = []
+        for file in (path, path.with_name(path.name + "-wal")):
+            try:
+                stat = file.stat()
+                # Include SQLite's file change counter for same-size, same-timestamp writes.
+                counter = None
+                if file == path:
+                    with file.open("rb") as stream:
+                        stream.seek(24)
+                        counter = stream.read(4)
+                result.append((stat.st_mtime_ns, stat.st_size, counter))
+            except FileNotFoundError:
+                result.append(None)
+        return tuple(result)
+
+    @lru_cache(maxsize=12)
+    def dashboard_data(database, index, day, coverage, lookback, ledger_version, quote_version, today):
+        return tracking_report(app.config, index, day, coverage, database, lookback)
+
     @app.get("/api/dashboard")
     def dashboard():
         basket, database = basket_scope(app.config, request.args.get("basket"))
@@ -355,8 +409,10 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         coverage = request_day(coverage) if coverage else ""
         capital = workbooks.number(request.args.get("notional", "100000000"), "名义本金")
         lookback = requested_lookback(request.args.get("lookback") or saved_lookback(database))
-        return jsonify(**report(app.config, index, day, coverage, capital,
-                                request.args.get("rounded") == "1", database=database, lookback=lookback),
+        result, inputs = dashboard_data(database, index, day, coverage, lookback, revision(database),
+                                        revision(shared), market.china_now().date())
+        target = analytics.size_basket(capital, request.args.get("rounded") == "1", **inputs)
+        return jsonify(**result, basket=target,
                        basket_id=basket["id"], baskets=store.list_baskets(app.config["DATABASE"]),
                        can_archive_baskets=True, ddb_progress=True,
                        **enabled_sources(app.config))
@@ -451,7 +507,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         if not document["errors"] and (kind != "trades" or document["records"] or replace_id is not None):
             token = store.stage(database, kind, filename, document, replace_id)
         records = document["records"]
-        return jsonify(**{key: value for key, value in document.items() if key != "records"},
+        return jsonify(**{key: value for key, value in document.items() if key not in ("records", "original")},
                        rows=records[:12], count=len(records), token=token, filename=filename)
 
     @app.post("/api/import/confirm")
@@ -501,9 +557,33 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         job = app.config["DDB_JOBS"].start(basket["name"], index, run)
         return jsonify(job.snapshot()), 202
 
+    @lru_cache(maxsize=8)
+    def scenario_paths(database, index, as_of, start, ledger_version, quote_version, today):
+        opening = store.state(database, index, as_of, include_quotes=False)["opening"]
+        positions = analytics.quantities(opening["rows"]) if opening else {}
+        stocks = list(positions)
+        quotes = store.market_quotes(database, index, stocks, as_of, start=start, ddb=False, prior=True)
+        quotes.extend(store.market_quotes(shared, index, stocks, as_of, start=start, ddb=True, prior=True))
+        if as_of == today.isoformat() and not any(
+            row["day"] == as_of and row["asset"] == "index" and row["source"] != "Wind 实时" for row in quotes
+        ):
+            as_of = (today - timedelta(days=1)).isoformat()
+        days = calendar_days(start, as_of)
+        if not days:
+            raise ValueError("区间内没有已完成的交易日")
+        return opening, days, as_of, drawdown.paths(quotes, index, positions, days)
+
+    @app.errorhandler(500)
+    def unexpected(error):
+        cause = type(error.original_exception).__name__
+        label = "极端回撤计算" if request.endpoint == "drawdown_study" else "接口处理"
+        return jsonify(error=f"{label}异常（{cause}），请记录篮子、日期和参数并核对后台日志"), 500
+
     @app.post("/api/drawdown")
     def drawdown_study():
-        payload = request.get_json()
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise ValueError("极端回撤请求格式错误，请刷新页面后重试")
         basket, database = basket_scope(app.config, payload.get("basket"))
         index = workbooks.symbol(payload.get("index") or basket["benchmark"], benchmark=True)
         as_of = request_day(payload.get("day"))
@@ -518,21 +598,27 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
             raise ValueError("未来窗口须在 1 至 36 个月内")
         if start > end or end > as_of or (date.fromisoformat(as_of) - date.fromisoformat(start)).days > MAX_LOOKBACK:
             raise ValueError("回看起止须处于估值日前 1095 个自然日内")
-        snapshots = store.state(database, index, as_of, include_quotes=False)["snapshots"]
-        opening = snapshots[0] if snapshots else None
-        positions = analytics.quantities(opening["rows"]) if opening else {}
-        stocks = list(positions)
-        quotes = store.market_quotes(database, index, stocks, as_of, ddb=False)
-        quotes.extend(store.market_quotes(app.config["DDB_CACHE"], index, stocks, as_of, ddb=True))
-        if as_of == market.china_now().date().isoformat() and not any(
-            row["day"] == as_of and row["asset"] == "index" and row["source"] != "Wind 实时" for row in quotes
-        ):
-            as_of = (date.fromisoformat(as_of) - timedelta(days=1)).isoformat()
-        days = calendar_days(start, as_of)
-        if not days:
-            raise ValueError("区间内没有可观察的交易日")
-        return jsonify(**drawdown.study(quotes, index, positions, days, end, as_of, threshold, horizons),
-                       opening=opening["day"] if opening else None, positions=len(positions), as_of=as_of)
+        opening, days, as_of, series = scenario_paths(
+            database, index, as_of, start, revision(database), revision(shared), market.china_now().date())
+        result = drawdown.study(series, days, end, as_of, threshold, horizons)
+        observed = sum(day <= end for day in days) - result["unknown"]
+        if observed == 0:
+            result["notice"] = "回看区间缺指数收盘价。请先点「补齐回看日线」，等待同步后再计算。"
+        elif not result["entries"]:
+            result["notice"] = "回看区间内已取得点位的交易日均未达到建仓条件。请核对点位阈值和回看日期。"
+        elif all(not window["samples"] for window in result["windows"]):
+            result["notice"] = "符合点位的样本尚未走完所选未来窗口，可设更早的回看日期或较短的未来窗口。"
+        elif any(w[key]["missing"] for w in result["windows"] for key in ("index", "basket")):
+            result["notice"] = "到期样本有行情缺口，请查看明细日期并补齐回看日线。"
+        if not opening and result["entries"] and any(w["samples"] for w in result["windows"]):
+            result["notice"] = "未导入首仓，仅统计指数。" + ("指数路径缺价，请补齐日线。" if any(
+                w["index"]["missing"] for w in result["windows"]) else "")
+        if opening and not opening["remaining"]:
+            result["notice"] = result.get("notice", "") + " 剔除后没有可建仓证券，仅统计指数。"
+        elif opening and not opening["effective"]:
+            result["notice"] = result.get("notice", "") + " 首仓日无生效黑名单，按账面首仓计算。"
+        return jsonify(**result, opening=opening["day"] if opening else None,
+                       positions=opening["remaining"] if opening else 0, as_of=as_of)
 
     @app.get("/api/quotes/ddb/jobs/<identifier>")
     def ddb_progress(identifier):
