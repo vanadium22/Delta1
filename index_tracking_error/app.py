@@ -17,13 +17,13 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 from . import analytics, connection_settings, drawdown, market, store, workbooks
 from .browser_lifecycle import BrowserLifecycle
-from .ddb_sync import DDBDownload, DDBJobs, date_ranges
+from .ddb_sync import DDBDownload, DDBJob, DDBJobs, date_ranges
 
 
 MODULE = Path(__file__).resolve().parent
 DEFAULT_DB = MODULE / "runtime/portfolio.sqlite3"
 DEFAULT_BENCHMARK = "000300.SH"
-API_VERSION = "20261214.3"
+API_VERSION = "20261214.4"
 DEFAULT_LOOKBACK = 365
 MAX_LOOKBACK = 1095
 MAX_FILE = 12 * 1024 * 1024
@@ -49,6 +49,68 @@ def calendar_days(start, end):
         return earlier + (verified_days(day, last) if day <= last else [])
     except ValueError:
         raise ValueError("所选区间有尚未核验的交易日历年份") from None
+
+
+class CalendarNeeded(ValueError):
+    pass
+
+
+def historical_sessions(shared, start, end):
+    """Use verified local years and previously fetched exchange calendars only."""
+    result, missing = [], []
+    for year in range(int(start[:4]), int(end[:4]) + 1):
+        first, last = max(start, f"{year:04}-01-01"), min(end, f"{year:04}-12-31")
+        try:
+            result.extend(calendar_days(first, last))
+        except ValueError:
+            saved = store.get_preference(shared, f"calendar:XSHG:{year}")
+            sessions = saved.split(",") if saved else []
+            if not sessions or (sessions[0][5:7] != "01" and sessions[0] > first) or sessions[-1][:7] < last[:7]:
+                missing.append(year)
+            else:
+                result.extend(day for day in sessions if first <= day <= last)
+    return result, missing
+
+
+def sync_history(config, database, index, stocks, start, cutoff, wind, *, job):
+    shared = config["DDB_CACHE"]
+    days, years = historical_sessions(shared, start, cutoff)
+    if years:
+        job.progress(current=f"正在读取 {years[0]} 至 {years[-1]} 年沪市交易日历")
+        bounds = [f"{years[0]:04}-01-01", min(f"{years[-1]:04}-12-31", (market.china_now().date() - timedelta(days=1)).isoformat())]
+        if wind:
+            dates = config["MARKET_RUNNER"](connection_settings.wind_python(config), "calendar",
+                                            {"benchmark": index, "stocks": [], "days": bounds}, timeout=45)
+        else:
+            args = ddb_arguments(config, index, [], bounds, True)
+            dates = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", dict(args, calendar_only=True))
+        if job.cancel.is_set():
+            return
+        if not dates or dates != sorted(set(dates)):
+            raise ValueError("交易日历为空或有重复、乱序日期，请检查行情源")
+        grouped = {year: [] for year in years}
+        for raw in dates:
+            day = date.fromisoformat(raw)
+            if not bounds[0] <= raw <= bounds[1] or day.weekday() >= 5:
+                raise ValueError("交易日历含范围外或周末日期，请核对行情源")
+            if day.year in grouped:
+                grouped[day.year].append(raw)
+        for year, sessions in grouped.items():
+            if not sessions:
+                raise ValueError(f"行情源未覆盖 {year} 年沪市日历，请调整回看起日或切换行情源")
+            # A source may begin midyear. Do not treat unreported months as exchange holidays.
+            required_end = min(bounds[1], f"{year:04}-12-31")
+            if (sessions[0][5:7] != "01" and sessions[0] > start) or sessions[-1][:7] != required_end[:7]:
+                raise ValueError(f"{year} 年日历未完整覆盖，请核对行情源或手动用 Wind 补充")
+            store.set_preference(shared, f"calendar:XSHG:{year}", ",".join(sessions))
+            days.extend(day for day in sessions if start <= day <= cutoff)
+        days.sort()
+    if not days:
+        raise ValueError("补数区间没有已完成交易日")
+    if wind:
+        sync_wind(config, database, index, stocks, days, job=job)
+    else:
+        sync_ddb(config, index, [], days, force=False, allow_vpn=True, database=database, job=job)
 
 
 def enabled_sources(config):
@@ -118,9 +180,19 @@ def cached_closes(config, database, index, stocks, days):
     return [row for row in rows if row["source"] != "Wind 实时"]
 
 
+def prepare_download(shared, index, stocks, days, cached):
+    listings = store.listing_dates(shared)
+    download = DDBDownload(index, stocks, days, cached)
+    download.exclude_unlisted(listings)
+    unknown = [code for (asset, code), dates in download.pending.items()
+               if asset == "stock" and code not in listings and days[0] in dates
+               and market.instrument_type(code) == "stock"]
+    return download, unknown
+
+
 def sync_wind(config, database, index, stocks, days, *, job):
     cached = cached_closes(config, database, index, stocks, days)
-    download = DDBDownload(index, stocks, days, cached)
+    download, unknown = prepare_download(config["DDB_CACHE"], index, stocks, days, cached)
     job.prepared(download)
     requests = []
     for (asset, code), missing in download.pending.items():
@@ -133,14 +205,20 @@ def sync_wind(config, database, index, stocks, days, *, job):
     job.progress(current="正在启动 Wind 并登录", total=len(download.pending))
 
     def receive(message):
+        if message.get("listings"):
+            store.save_listings(config["DDB_CACHE"], message["listings"])
+            download.exclude_unlisted(message["listings"])
+            return True
         if message.get("rows"):
             download.save_batch(message["rows"], partial(store.store_quotes, database))
         job.progress(current=message["current"], completed=message.get("last", False), error=message.get("error"))
         return True
 
-    args = {"benchmark": index, "stocks": stocks, "days": days, "requests": requests}
-    config["MARKET_RUNNER"](connection_settings.wind_python(config), "history", args,
-                            on_batch=receive, cancel=job.cancel)
+    args = {"benchmark": index, "stocks": stocks, "days": days, "requests": requests, "lookup": unknown}
+    rows = config["MARKET_RUNNER"](connection_settings.wind_python(config), "history", args,
+                                   on_batch=receive, cancel=job.cancel)
+    if rows:
+        download.save_batch(rows, partial(store.store_quotes, database))
 
 
 def sync_ddb(config, index, stocks, days, *, force, allow_vpn, job, database=None):
@@ -149,16 +227,21 @@ def sync_ddb(config, index, stocks, days, *, force, allow_vpn, job, database=Non
     if database is not None:
         cached.extend(row for row in store.market_quotes(database, index, stocks, days[-1], start=days[0], ddb=False)
                       if row["source"] != "Wind 实时")
-    download = DDBDownload(index, stocks, days, cached)
+    download, unknown = prepare_download(shared, index, stocks, days, cached)
     if job is not None:
         job.prepared(download)
     plan = download.requests()
     if plan:
         def save(rows):
+            if isinstance(rows, dict) and "listings" in rows:
+                store.save_listings(shared, rows["listings"])
+                download.exclude_unlisted(rows["listings"])
+                return True
             return download.save_batch(rows, partial(store.store_quotes, shared))
 
         arguments = ddb_arguments(config, index, stocks, days, allow_vpn)
         arguments["requests"] = plan
+        arguments["lookup"] = unknown
         rows = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", arguments, on_batch=save)
         if rows:
             save(rows)
@@ -201,6 +284,15 @@ def refresh(config, index, as_of, source, *, since="", smoke=False, recent=False
         start = (end - timedelta(days=8)).isoformat()
     else:
         start = max(snapshot["snapshots"][0]["day"], (end - timedelta(days=365)).isoformat())
+    if source == "wind-history" and not smoke:
+        stocks = stock_codes(snapshot)
+        if start > cutoff or len(stocks) > 1500:
+            raise ValueError("请核对 Wind 补数起日及证券范围")
+        with config["DDB_JOBS"].exclusive():
+            history = DDBJob("历史补齐", index, "Wind")
+            sync_history(config, database, index, stocks, start, cutoff, True, job=history)
+            history.finish("finished", "")
+            return history.snapshot()
     allowed = MAX_LOOKBACK + 21 if source == "ddb" else 366
     if (end - date.fromisoformat(start)).days > allowed or start > cutoff:
         raise ValueError("行情同步区间超出可用范围，请核对日期")
@@ -612,15 +704,9 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
                 stocks = stock_codes(store.state(database, index, day, include_quotes=False))
                 if len(stocks) > 1500:
                     raise ValueError("当前篮子超过 1,500 个证券")
-            if start < "2021-01-01" or start > cutoff:
-                raise ValueError("补数起日须在 2021 年至估值日之间，最晚为昨天")
-            days = calendar_days(start, cutoff)
-            if not days:
-                raise ValueError("补数区间没有已完成交易日")
-            if wind:
-                run = partial(sync_wind, app.config, database, index, stocks, days)
-            else:
-                run = partial(sync_ddb, app.config, index, [], days, force=False, allow_vpn=True, database=database)
+            if start > cutoff:
+                raise ValueError("补数起日不能晚于最后可补日期")
+            run = partial(sync_history, app.config, database, index, stocks, start, cutoff, wind)
         else:
             lookback = requested_lookback(payload.get("lookback") or saved_lookback(database))
             run = partial(refresh, app.config, index, day, "ddb", database=database, lookback=lookback, allow_vpn=True)
@@ -637,7 +723,9 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
 
     @lru_cache(maxsize=8)
     def scenario_paths(database, index, as_of, start, ledger_version, quote_version, today):
-        days = calendar_days(start, as_of)
+        days, missing_years = historical_sessions(shared, start, as_of)
+        if missing_years:
+            raise CalendarNeeded("需要补齐沪市交易日历")
         if not days:
             raise ValueError("区间内没有交易日")
         quotes = analytics.quote_index(cached_closes(app.config, database, index, [], days))
@@ -666,21 +754,26 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         start = workbooks.iso_day(payload.get("start"))
         end = workbooks.iso_day(payload.get("end"))
         threshold = workbooks.number(payload.get("threshold"), "建仓点位", positive=True)
+        points = drawdown.parse_percentiles(payload.get("percentiles", list(drawdown.DEFAULT_PERCENTILES)))
         months = payload.get("months")
         if not isinstance(months, list) or not months or len(months) > 12:
             raise ValueError("请设置 1 至 12 个未来窗口")
         horizons = sorted({workbooks.number(value, "未来月数", integer=True, positive=True) for value in months})
         if horizons[-1] > 36:
             raise ValueError("未来窗口须在 1 至 36 个月内")
-        if start > end or end > as_of or start < "2021-01-01":
-            raise ValueError("回看起止须在 2021 年至估值日之间")
-        days, as_of, series = scenario_paths(
-            database, index, as_of, start, revision(database), revision(shared), market.china_now().date())
+        if start > end or end > as_of:
+            raise ValueError("请检查回看起日、止日和估值日的先后顺序")
+        try:
+            days, as_of, series = scenario_paths(
+                database, index, as_of, start, revision(database), revision(shared), market.china_now().date())
+        except CalendarNeeded as error:
+            return jsonify(api_version=API_VERSION, benchmark=index, as_of=as_of, calendar_needed=True,
+                           missing=[], windows=[], notice=str(error))
         missing = [day for day, value in zip(days, series) if value is None]
         if missing:
             return jsonify(api_version=API_VERSION, benchmark=index, as_of=as_of, expected=len(days), missing=missing, windows=[],
                            notice=f"指数缺 {len(missing)} 个交易日收盘，暂不计算。请补齐回看日线或手动用 Wind 补指数。")
-        result = drawdown.study(series, days, end, as_of, threshold, horizons)
+        result = drawdown.study(series, days, end, as_of, threshold, horizons, points)
         if not result["entries"]:
             result["notice"] = "回看期内没有低于建仓点位的收盘，请核对阈值和日期。"
         elif all(not window["samples"] for window in result["windows"]):

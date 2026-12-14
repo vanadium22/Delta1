@@ -55,6 +55,7 @@
         <p id="ddb-counts" class="muted" role="status"></p>
         <p id="wind-detail" class="muted" hidden></p>
         <button id="wind-stop" class="outline" type="button" hidden>停止 Wind 补数</button>
+        <p id="unlisted-summary" class="muted" hidden></p>
         <p id="ddb-gap-summary" class="muted"></p>
         <details id="ddb-gaps" hidden>
           <summary>查看缺失证券和交易日</summary>
@@ -168,6 +169,7 @@
           <label>回看起日<input id="drawdown-start" type="date" required></label>
           <label>回看止日<input id="drawdown-end" type="date" required></label>
           <label>未来窗口（月，逗号分隔）<input id="drawdown-months" value="1, 3, 6, 12" required></label>
+          <label>分位点（%，逗号分隔）<input id="drawdown-percentiles" value="1, 5, 10, 25, 50, 75, 90, 95, 99" required></label>
           <button class="primary" id="drawdown-run" type="submit">计算分布</button>
           <button class="outline" type="button" id="drawdown-sync">DDB 补指数</button>
           <button class="outline" type="button" id="drawdown-wind">Wind 补指数</button>
@@ -177,17 +179,30 @@
       </div>
       <div id="drawdown-output" class="surface" hidden>
         <div class="table-wrap"><table>
-          <thead><tr><th>窗口</th><th>指标</th><th>有效</th><th>未到期</th><th>最小</th><th>P5</th><th>中位数</th><th>P95</th><th>最大</th></tr></thead>
+          <caption>指数收益率</caption>
+          <thead><tr id="return-head"></tr></thead>
+          <tbody id="return-summary"></tbody>
+        </table></div>
+        <div class="table-wrap"><table>
+          <caption>最大回撤（正数表示跌幅）</caption>
+          <thead><tr id="drawdown-head"></tr></thead>
           <tbody id="drawdown-summary"></tbody>
         </table></div>
         <div class="toolbar drawdown-controls">
-          <label>查看未来窗口<select id="drawdown-detail-window"></select></label>
-          <label>分布指标<select id="drawdown-detail-measure"><option value="return">收益</option><option value="drawdown">最大回撤</option></select></label>
+          <label>分布图及明细的持有期<select id="drawdown-detail-window"></select></label>
         </div>
-        <div class="table-wrap"><table>
-          <thead><tr><th>区间</th><th>指数样本数</th></tr></thead>
-          <tbody id="drawdown-bins"></tbody>
-        </table></div>
+        <div class="study-charts">
+          <div class="table-wrap"><table>
+            <caption>收益率分布</caption>
+            <thead><tr><th>收益率区间</th><th>样本数</th></tr></thead>
+            <tbody id="return-bins"></tbody>
+          </table></div>
+          <div class="table-wrap"><table>
+            <caption>最大回撤分布</caption>
+            <thead><tr><th>回撤区间</th><th>样本数</th></tr></thead>
+            <tbody id="drawdown-bins"></tbody>
+          </table></div>
+        </div>
         <details>
           <summary>查看逐笔独立建仓样本</summary>
           <div class="table-wrap basket-table"><table>
