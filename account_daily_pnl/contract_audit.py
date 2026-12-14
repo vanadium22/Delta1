@@ -13,7 +13,7 @@ from shared_data.io import atomic_json, sha256
 
 from .index_enhancement import QUANT_DESK, label, otc_changes, row_group, swap_direction
 from .ledger import ZERO
-from .swap_business import SIDES, excluded
+from .swap_business import METRICS, SIDES
 from .swap_report import EARNINGS_COLUMNS, VALUATION_SHEET, WORKBOOK_ERRORS, ReportError, settlement_currency, valuation_columns
 
 
@@ -133,6 +133,7 @@ class ContractAudit:
         self.revisions = {}
         self.notes = {}
         self.index_hedge = {}
+        self.business_groups = {}
         self.cash_hedges = defaultdict(list)
 
     def select(self, sources):
@@ -145,6 +146,7 @@ class ContractAudit:
         reported = current if reported is None else reported
         active = {key for key, record in reported.items() if record[0] in groups}
         prior_reported = (opening or {}) if prior_reported is None else prior_reported
+        self.business_groups.update({key: reported[key][0] for key in active if reported[key][0] in METRICS})
         previous_active = {key for key, record in prior_reported.items() if record[0] in groups}
         if notes is None and opening is not None:
             _, _, notes = otc_changes(current, opening, rollover_positions=current if rollover else None,
@@ -193,8 +195,8 @@ class ContractAudit:
                 code = label(row["标的物代码"]).upper()
                 key = label(row["合约编号"]), code
                 group = row_group(row, code, bool(QUANT_DESK.fullmatch(label(row["交易对手名称"]))))
-                if group is None and not excluded(row, code):
-                    group = SIDES.get(swap_direction(row))
+                if group is None:
+                    group = self.business_groups.get(key)
                 revision = self.revisions.get(day, {}).get(key)
                 if (day, key) in traced:
                     meta.setdefault((day, key), (n, row))
@@ -249,6 +251,8 @@ class ContractAudit:
         if revision:
             status = " ".join(filter(None, (status, "方向已回修")))
         direction = revision["corrected_direction"] if revision else swap_direction(raw) if raw else (None, None)
+        if line.group == "client_position" and SIDES.get(tuple(direction)) == "lending":
+            status = " ".join(filter(None, (status, "零费率同日反向配对")))
         quantity = row.get("标的名义数量")
         if not row and line.pnl is not None:
             quantity = ZERO

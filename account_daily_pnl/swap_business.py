@@ -1,6 +1,7 @@
 """Daily P&L from the residual business in the swap valuation archive."""
 
 from collections import defaultdict
+from datetime import date, datetime
 import json
 from pathlib import Path
 
@@ -21,14 +22,63 @@ SIDES = {("多头", "收取"): "lending", ("空头", "支付"): "lending",
          ("空头", "收取"): "client_position", ("多头", "支付"): "client_position"}
 EXCLUDED_COUNTERPARTIES = {DESK, "财通证券资管智选FOF3号单一资产管理计划"}
 CHARTS = {key: {"annual": name + "_年内.png", "history": name + "_历史.png"} for key, name in METRICS.items()}
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def excluded(row, code):
     name = label(row["标的物名称"]).upper()
     counterparty = label(row["交易对手名称"])
     return bool((index_code(code) and "ETF" not in name)
-                or counterparty in EXCLUDED_COUNTERPARTIES or QUANT_DESK.fullmatch(counterparty))
+                or QUANT_DESK.fullmatch(counterparty)
+                or (counterparty in EXCLUDED_COUNTERPARTIES and not (
+                    counterparty == DESK and label(row.get("交易确认书编号")).upper().startswith("CLB"))))
+
+
+def opening_day(row):
+    value = row.get("开仓日期") or row.get("开仓日") or row.get("起始日")
+    if isinstance(value, datetime):
+        return value.date()
+    try:
+        return date.fromisoformat(label(value).split(" ")[0].replace("/", "-"))
+    except ValueError:
+        return None
+
+
+def internal_openings(candidates, exposure):
+    """Reserve hedges in their original group. Only match whole residual contracts."""
+    pools = defaultdict(lambda: defaultdict(list))
+    residuals = {}
+    for (code, group), legs in candidates.items():
+        residual = exposure[code]["units"][group]
+        if not residual:
+            continue
+        residuals[code, group] = abs(residual)
+        for key, day, units in sorted(legs):
+            if units * residual > 0:
+                pools[code, day][group].append((key, units))
+    moved = set()
+    for (code, _), pool in sorted(pools.items()):
+        loans, clients = pool["lending"], pool["client_position"]
+        if not loans or not clients or loans[0][1] * clients[0][1] >= 0:
+            continue
+        limit = min(residuals[code, group] for group in METRICS)
+        # Match a split order as a whole, or exact opposite lots in an unbalanced pool.
+        volume = abs(sum(q for _, q in loans))
+        if volume <= limit and sum(q for _, q in loans + clients) == ZERO:
+            moved.update(key for key, _ in loans)
+        else:
+            available = defaultdict(int)
+            for _, q in clients:
+                available[-q] += 1
+            volume = ZERO
+            for key, q in sorted(loans, key=lambda pair: -abs(pair[1])):
+                if available[q] and volume + abs(q) <= limit:
+                    moved.add(key)
+                    volume += abs(q)
+                    available[q] -= 1
+        for group in METRICS:
+            residuals[code, group] -= volume
+    return moved
 
 
 def read_business_snapshot(path, expected_sha):
@@ -37,6 +87,7 @@ def read_business_snapshot(path, expected_sha):
     records, signatures, issues, exposure = {}, {}, {}, {}
     valid_exposure = True
     counts = dict.fromkeys(METRICS, 0)
+    candidates = defaultdict(list)
 
     def mark(groups, message):
         for group in groups:
@@ -49,7 +100,7 @@ def read_business_snapshot(path, expected_sha):
         rows = sheet.iter_rows(min_row=2, values_only=True)
         header = tuple(label(value) for value in next(rows, ()))
         cols = valuation_columns(iter((header,)))
-        for field in ("标的乘数", "标的估值价格"):
+        for field in ("标的乘数", "标的估值价格", "交易确认书编号", "计息费率", "开仓日期", "开仓日", "起始日"):
             if header.count(field) == 1:
                 cols[field] = header.index(field)
         has_rows = False
@@ -86,7 +137,9 @@ def read_business_snapshot(path, expected_sha):
             quantity = decimal_value(row["标的名义数量"])
             factor = decimal_value(row.get("标的乘数", 1 if CASH_SECURITY.fullmatch(code) else None))
             price = decimal_value(row.get("标的估值价格"))
-            signature = record, direction, counterparty, settlement_currency(row), quantity, factor, price
+            zero_rate = decimal_value(label(row.get("计息费率")).removesuffix("%")) == ZERO
+            opened = opening_day(row) if zero_rate else None
+            signature = record, direction, counterparty, settlement_currency(row), quantity, factor, price, zero_rate, opened
             if key in records:
                 if signatures[key] != signature:
                     distinct = {bucket for bucket in (group, records[key][0]) if bucket}
@@ -98,28 +151,44 @@ def read_business_snapshot(path, expected_sha):
             signatures[key] = signature
             if group:
                 counts[group] += 1
-                item = exposure.setdefault(code, {"units": {}, "price": None, "prices": set()})
+                item = exposure.setdefault(code, {"units": {}, "price": None, "prices": set(), "active": set()})
                 units = item["units"].get(group, ZERO)
                 if quantity == ZERO:
                     pass
                 elif units is None or quantity is None or factor is None or factor <= 0:
                     units = None
                 else:
-                    units += abs(quantity) * factor * (1 if direction[0] == "多头" else -1)
+                    signed = abs(quantity) * factor * (1 if direction[0] == "多头" else -1)
+                    units += signed
+                    if opened and label(row["交易货币"]).upper() == "CNY":
+                        candidates[code, group].append((key, opened, signed))
                 item["units"][group] = units
                 if price is not None and price > 0 and label(row["交易货币"]).upper() == "CNY":
                     item["prices"].add(price)
+                    if quantity:
+                        item["active"].add(price)
         if not has_rows:
             raise ReportError("存续合约估值没有数据行。")
     finally:
         book.close()
     if sha256(path) != expected_sha:
         raise ReportError("读取期间互换日报发生变化。")
+    moved = internal_openings(candidates, exposure)
+    for (code, group), legs in candidates.items():
+        for key, _, signed in legs:
+            if key in moved:
+                _, settled, earnings = records[key]
+                records[key] = ("client_position", settled, earnings)
+                counts[group] -= 1
+                counts["client_position"] += 1
+                exposure[code]["units"][group] -= signed
+                exposure[code]["units"]["client_position"] += signed
     for item in exposure.values():
         prices = item.pop("prices")
+        prices = item.pop("active") or prices
         item["price"] = str(next(iter(prices))) if len(prices) == 1 else None
         item["units"] = {key: str(qty) if qty is not None else None for key, qty in item["units"].items()}
-    return records, issues, counts, exposure if valid_exposure else None
+    return records, issues, counts, exposure if valid_exposure else None, moved
 
 
 def cached_snapshot(source, target):
@@ -129,14 +198,14 @@ def cached_snapshot(source, target):
         if cached["version"] == CACHE_VERSION and cached["sha256"] == checksum:
             records = {(contract, code): (group, settled, tuple(map(decimal_value, earnings)))
                        for contract, code, group, settled, earnings in cached["records"]}
-            return records, cached["issues"], cached["counts"], cached["exposure"]
+            return records, cached["issues"], cached["counts"], cached["exposure"], set(map(tuple, cached["moved"]))
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    records, issues, counts, exposure = read_business_snapshot(path, checksum)
+    records, issues, counts, exposure, moved = read_business_snapshot(path, checksum)
     atomic_json(target, {"version": CACHE_VERSION, "sha256": checksum, "issues": issues, "counts": counts,
-                         "exposure": exposure, "records": [[*key, group, settled, [str(value) if value is not None else None for value in values]]
+                         "exposure": exposure, "moved": sorted(moved), "records": [[*key, group, settled, [str(value) if value is not None else None for value in values]]
                                      for key, (group, settled, values) in records.items()]})
-    return records, issues, counts, exposure
+    return records, issues, counts, exposure, moved
 
 
 def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None):
@@ -156,7 +225,7 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None):
             continue
         detail["source"] = source
         try:
-            current, issues, counts, exposure = cached_snapshot(source, cache_root / f"{day}.json")
+            current, issues, counts, exposure, moved = cached_snapshot(source, cache_root / f"{day}.json")
         except WORKBOOK_ERRORS as exc:
             detail["notes"] = dict.fromkeys(METRICS, str(exc))
             continue
@@ -169,12 +238,27 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None):
         prior_reported = None
         rollover = False
         if previous is not None:
-            old_day, opening, old_issues, old_reported = previous
+            old_day, opening, old_issues, old_reported, old_moved = previous
             rollover = old_day[:4] != day[:4]
+            # A closed leg has no quantity left to pair. Retain its last confirmed owner.
+            for key in old_moved & current.keys():
+                group, settled, values = current[key]
+                if settled and group == "lending":
+                    current[key] = ("client_position", settled, values)
+                    moved.add(key)
+                    counts[group] -= 1
+                    counts["client_position"] += 1
             if not rollover:
+                moved.update(key for key in old_moved - current.keys() if opening[key][1]
+                             and opening[key][0] not in old_issues)
                 current = current | {key: row for key, row in opening.items() if key not in current
                                      and row[0] and row[0] not in old_issues and row[1]}
             if old_day == prev_session:
+                # Only a pairing change may rebase the comparison, never a source direction change.
+                opening = opening.copy()
+                for key in (moved ^ old_moved) & opening.keys() & current.keys():
+                    if {opening[key][0], current[key][0]} == set(METRICS):
+                        opening[key] = (current[key][0], *opening[key][1:])
                 baseline = opening
                 prior_reported = old_reported
                 changes, _, notes = otc_changes(current, opening, rollover_positions=current if rollover else None,
@@ -205,8 +289,29 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None):
         if contract_audit is not None and day >= start:
             contract_audit.capture(day, METRICS, current, baseline, rollover=rollover,
                                    notes=detail["notes"], reported=reported, prior_reported=prior_reported)
-        previous = day, current, issues, reported
+        previous = day, current, issues, reported, moved
     return amounts, trace
+
+
+def exposure_review(tables, title, day):
+    """Use the same signed end-of-day balances as the workbook, before rounding."""
+    _, cols, rows = next(t for t in tables if t[0] == "业务敞口明细")
+    selected = []
+    available = False
+    for values in rows:
+        if values[0].isoformat() != day:
+            continue
+        available = True
+        row = dict(zip(cols, values))
+        if row["业务"] != title or not row["期末净敞口"]:
+            continue
+        close = row["收盘"]
+        value = row["期末净敞口"] * close if close and close > ZERO else None
+        if value is None or abs(value) >= 500000:
+            selected.append((row["标的"], row["期末场外净数量"], row["2602期末数量"],
+                             row["期末净敞口"], close, value))
+    selected.sort(key=lambda r: (-abs(r[-1] or ZERO), r[0]))
+    return day, available, selected
 
 
 def publish_swap_business(outputs, calendar, start, sources, cache_root, *, accounts, tables, contract_audit=None):
@@ -220,13 +325,15 @@ def publish_swap_business(outputs, calendar, start, sources, cache_root, *, acco
     tables.extend(audit)
     if contract_audit is not None:
         contract_audit.add_cash_hedges(audit)
+    review_day = contract_audit.day if contract_audit else max((d for d in trace if d in sources and d >= start), default=None)
     groups, charts = {}, {}
     for group, title in METRICS.items():
         groups[group] = {}
+        review = exposure_review(audit, title, review_day)
         for scope, (first, rows) in profit_views(calendar, start, amounts[group]).items():
             name = CHARTS[group][scope]
             path = outputs / name
-            write_swap_business_chart(path, rows, title=title, start=first, scope=scope)
+            write_swap_business_chart(path, rows, title=title, start=first, scope=scope, review=review)
             latest = latest_row(rows, "daily")
             groups[group][scope] = {"start": first, "latest": latest["day"] if latest else None, "rows": stored_rows(rows)}
             charts[name] = sha256(path)

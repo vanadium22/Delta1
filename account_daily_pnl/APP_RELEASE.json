@@ -1,6 +1,6 @@
 {
   "module": "account_daily_pnl",
-  "release_date": "2026-12-11",
+  "release_date": "2026-12-14",
   "release_stage": "company-acceptance",
   "performance_outputs": ["逐交易日统计.xlsx", "历史至今_账户收益.png", "目标年_账户收益.png"],
   "baseline": "2025-12-29",
@@ -36,6 +36,7 @@
   "supplemental_pnl": {"workbook": "补充业务收益.xlsx", "start": "2026-12-01", "sheets": ["2602每日收益", "境内指数互换台", "境内期权对冲台", "业务归属日汇总", "业务敞口明细", "2602逐笔归属"], "etf_overrides": "index_etf_classification"},
   "daily_contract_audit": {"source_sheet": "存续合约估值", "sheets": ["指增合约原表", "指增合约计算", "融券合约原表", "融券合约计算", "客户建仓合约原表", "客户建仓合约计算"], "detail_date": "latest verified valuation date within the chart window", "cache": "swap_contract_audit_cache"},
   "index_exposure_summary": {"sheet": "指数敞口日汇总", "business_pnl_sheet": "指增收益日汇总", "sources": ["指数本身", "场内5524", "合计"]},
+  "swap_business_review": {"strategy_desk_prefix": "CLB", "zero_rate_pair": "same underlying and opening date, equal opposite residual units", "threshold_cny": 500000},
   "swap_hedge_attribution": {"account": "2602", "basis": "eligible actual fills and signed underlying exposure", "cache": "swap_business_cache/attribution", "inline_report_images": 6},
   "supplemental_charts": ["境内指数互换台收益.png", "境内期权对冲台收益.png"],
   "desk_interest_source": {"report": "pnl1 linear XLSX", "sheet": "累积盈亏统计", "column": "利息总成本"},

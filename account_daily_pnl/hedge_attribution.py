@@ -92,15 +92,16 @@ def split(amount, weights):
     return result
 
 
-def distribute(qty, owned, target, prior_target=None):
+def distribute(qty, owned, target, prior_target=None, *, open_close=None):
     direction = 1 if qty > 0 else -1
     assigned = defaultdict(Decimal)
     needs = {g: (target.get(g, ZERO) - owned.get(g, ZERO)) * direction for g in BUCKETS}
     needs = {g: n for g, n in needs.items() if n > 0}
-    # First close positions whose hedge is ending, then allocate new hedges by outstanding need.
+    # Respect explicit opening fills without transferring any existing inventory.
     closing = {g: min(n, max(ZERO, -owned.get(g, ZERO) * direction)) for g, n in needs.items()}
     remaining = abs(qty)
-    for weights in (closing, {g: n - closing[g] for g, n in needs.items()}):
+    opening = {g: n - closing[g] for g, n in needs.items()}
+    for weights in ((opening, closing) if open_close == "OPEN" else (closing, opening)):
         take = min(remaining, sum(weights.values(), ZERO))
         if take:
             for g, q in split(take * direction, weights).items():
@@ -150,7 +151,7 @@ def attribution_day(day, before, after, account, state, rebase):
             if event["kind"] == "TRADE":
                 if not change:
                     raise ValueError(f"{code} 成交净额对应的归属数量待核")
-                parts = distribute(change, owned, target, prior_target)
+                parts = distribute(change, owned, target, prior_target, open_close=event.get("open_close"))
             else:
                 # Dividends and bonus shares belong to the owners of the eligible long lots.
                 weights = {g: q for g, q in owned.items() if q > ZERO}
@@ -221,7 +222,7 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
             status = "此前有未归属的流水，待补档后从原归属续算"
         elif old is not None and current is not None and cash is not None:
             fresh = state is None
-            fingerprint = digest([1, prev, day, old, current, cash, state])
+            fingerprint = digest([2, prev, day, old, current, cash, state])
             path = cache_root / f"{day}.json"
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"), object_hook=decode)

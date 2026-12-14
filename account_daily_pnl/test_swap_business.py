@@ -7,7 +7,9 @@ from unittest.mock import patch
 from shared_data.io import sha256
 
 from .swap_business import CHARTS, EXCLUDED_COUNTERPARTIES, daily_changes, publish_swap_business
-from .swap_report import EARNINGS_COLUMNS
+from .swap_report import EARNINGS_COLUMNS, VALUATION_COLUMNS
+from .contract_audit import ContractAudit
+from .swap_business import exposure_review
 from .test_index_enhancement import row
 from .test_swap_report import make_swap
 
@@ -22,6 +24,72 @@ class SwapBusinessTests(unittest.TestCase):
     def source(self, day, rows):
         path = make_swap(self.root, day, rows=rows)
         return {"date": day, "path": str(path), "sha256": sha256(path)}
+
+    def detailed(self, day, rows):
+        columns = (*VALUATION_COLUMNS, "计息费率", "起始日", "交易确认书编号", "标的估值价格")
+        path = make_swap(self.root, day, rows=rows, columns=columns)
+        return {"date": day, "path": str(path), "sha256": sha256(path)}
+
+    def test_strategy_prefix_and_internal_split_order_across_days(self):
+        prior, day = days = ["2026-12-09", "2026-12-10"]
+        legs = [{**row(k, "510500.SH", direction, "支付", quantity=q, name="指数ETF"),
+                 "计息费率": 0, "起始日": prior, "标的估值价格": 6}
+                for k, direction, q in [("A", "空头", 100), ("B", "多头", 65), ("C", "多头", 35)]]
+        desk = [{**row(k, "688347.SH", "多头", "支付", desk="策略部交易台"), "交易确认书编号": k}
+                for k in ("CLB1", "DOB2", "OTHER")]
+        before = [legs[0], *desk]
+        after = [{**legs[0], EARNINGS_COLUMNS[0]: 8}, *legs[1:], *desk]
+        sources = {prior: self.detailed(prior, before), day: self.detailed(day, after)}
+        audit = ContractAudit(days, day)
+        audit.select(sources)
+        amounts, trace = daily_changes(days, day, sources, self.cache, contract_audit=audit)
+        self.assertEqual(trace[day]["rows"], {"lending": 0, "client_position": 4})
+        self.assertEqual(trace[day]["exposure"]["510500.SH"]["units"], {"lending": "0", "client_position": "0"})
+        self.assertEqual(amounts["client_position"][day], 13)
+        self.assertEqual(amounts["lending"][day], 0)
+        tables = {name: rows for name, _, rows in audit.tables(sources, self.cache / "raw")}
+        self.assertEqual({r[7] for r in tables["客户建仓合约原表"]}, {"A", "B", "C", "CLB1"})
+        self.assertFalse(tables["融券合约原表"])
+        line = next(r for r in tables["客户建仓合约计算"] if r[3] == "A")
+        self.assertEqual(line[9], 7)
+        self.assertIn("零费率", line[-2])
+        self.assertEqual(daily_changes(days, day, sources, self.cache), (amounts, trace))
+
+    def test_closed_zero_rate_pair_keeps_last_settlement_in_client_group(self):
+        prior, day = days = ["2026-12-09", "2026-12-10"]
+        opened = [{**row(k, "600001.SH", side, "支付", values=(10, 0, 0, 0)),
+                   "计息费率": "0%", "起始日": prior} for k, side in [("A", "空头"), ("B", "多头")]]
+        closed = [{**r, "标的名义数量": 0, "标的名义本金额": 0, EARNINGS_COLUMNS[0]: 12} for r in opened]
+        sources = {prior: self.detailed(prior, opened), day: self.detailed(day, closed)}
+        amounts, trace = daily_changes(days, day, sources, self.cache)
+        self.assertEqual(trace[day]["rows"], {"lending": 0, "client_position": 2})
+        self.assertEqual(amounts["client_position"][day], 4)
+        self.assertEqual(amounts["lending"][day], 0)
+
+    def test_keep_normal_hedges_and_unconfirmed_zero_rates(self):
+        day = "2026-12-10"
+        rows = []
+        for n, (rate, opened, size) in enumerate([(None, day, 10), (0, None, 10), (0, day, 9),
+                                                  (0, "2026-12-09", 10), (0, day, 10)]):
+            code = f"60000{n}.SH"
+            rows.extend([{**row("A", code), "计息费率": 0, "起始日": day},
+                         {**row("B", code, "多头", "支付", quantity=size), "计息费率": rate, "起始日": opened}])
+            if n == 4:
+                rows.append({**row("C", code, "多头", "收取"), "计息费率": 0.03})
+        _, trace = daily_changes([day], day, {day: self.detailed(day, rows)}, self.cache)
+        self.assertEqual(trace[day]["rows"], {"lending": 6, "client_position": 5})
+
+    def test_review_cutoff_missing_quotes_and_late_day(self):
+        from datetime import date
+        day = date(2026, 12, 10)
+        cols = ("交易日", "业务", "标的", "期末场外净数量", "2602期末数量", "期末净敞口", "收盘")
+        rows = [(day, "融券收益", code, q + 2, -2, q, price)
+                for code, q, price in [("A", 50000, 10), ("B", -50001, 10), ("C", 49999, 10), ("D", 1, None)]]
+        tables = [("业务敞口明细", cols, rows)]
+        review = exposure_review(tables, "融券收益", day.isoformat())
+        self.assertEqual([r[0] for r in review[2]], ["B", "A", "D"])
+        self.assertEqual(review[2][0][-1], -500010)
+        self.assertFalse(exposure_review(tables, "客户建仓收益", "2026-12-11")[1])
 
     def test_four_direction_pairs_and_exclusions_with_index_etf(self):
         prior, day = "2026-11-30", "2026-12-01"

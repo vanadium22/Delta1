@@ -31,6 +31,16 @@ def cash(opening, closing, previous, close, events):
 
 
 class HedgeAttributionTests(unittest.TestCase):
+    def test_opening_buy_does_not_unwind_another_business_short(self):
+        before, after = snap(100, 0, 10), snap(0, -100, 12)
+        state = {CODE: [{LEND: D(-100)}, {}]}
+        for flag, expected in [("OPEN", {LEND: -100, CLIENT: 50}), ("CLOSE", {LEND: -50})]:
+            event = dict(fill("buy", 50, 11), open_close=flag)
+            result = attribution_day("2026-12-10", before, after, cash(-100, -50, 10, 12, [event]), state, False)
+            self.assertEqual(result["state"][CODE][0], expected)
+            self.assertEqual(result["symbols"][0][5], -100)
+            self.assertEqual(sum(result["cash"].values()), result["control"])
+
     def test_short_hedge_partial_overfill_and_close_at_actual_fill_prices(self):
         old, current = snap(0, 0, 10), snap(600, 400, 12)
         a = attribution_day("2026-12-01", old, current,
