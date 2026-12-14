@@ -375,10 +375,32 @@ class ExcelImportTest(TestCase):
         data["snapshots"][0]["rows"][1]["quantity"] = 2
         self.assertEqual(analytics.history_replay(data, index, days, days[1], days[-1])["samples"], 110)
 
+    def test_dashboard_300_positions_two_small_unpriced_and_version(self):
+        from .app import API_VERSION
+        days = window_days("2026-12-11", 365)[1]
+        codes = [f"{600000 + i}.SH" for i in range(300)]
+        holdings = excel(("持仓", [["证券代码", "股数"], *[[code, 100] for code in codes]]))
+        self.assertTrue(self.commit("holdings", self.preview("holdings", holdings), day=days[-1]).json["saved"])
+        store.store_quotes(self.app.config["DDB_CACHE"], [
+            quote("index", "000300.SH", d, 4000) for d in days] +
+            [quote("stock", code, d, 10) for i, code in enumerate(codes)
+             for d in (days if i >= 2 else days[-111:])])
+        result = self.client.get("/api/dashboard?day=2026-12-11").json
+        self.assertEqual(result["api_version"], API_VERSION)
+        self.assertIn("app.js?v=" + API_VERSION, self.client.get("/").get_data(as_text=True))
+        replay = result["history"]
+        self.assertEqual((replay["samples"], replay["days"], replay["zero_days"]), (242, 242, 132))
+        self.assertAlmostEqual(replay["daily"][0]["missing_weight"], 2 / 300)
+        self.assertFalse(replay["fund_gaps"])
+        self.assertEqual(set(replay["daily"][0]["zero_return"]), set(codes[:2]))
+
     def test_drawdown_without_index_closes_explains_what_to_sync(self):
         result = self.client.post("/api/drawdown", json={"day": "2026-11-20", "start": "2026-10-12",
             "end": "2026-11-20", "threshold": 4000, "months": [1, 3]}, headers=AUTH)
         self.assertEqual(result.status_code, 200)
+        from .app import API_VERSION
+        self.assertEqual(result.json["api_version"], API_VERSION)
+        self.assertIsInstance(result.json["missing"], list)
         self.assertIn("补齐回看日线", result.json["notice"])
 
     def test_drawdown_api_uses_independent_entries_and_peak_to_trough_loss(self):

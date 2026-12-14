@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>指数跟踪误差</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
-  <script defer src="{{ url_for('static', filename='app.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='app.js', v=api_version|default('legacy')) }}"></script>
 </head>
 <body{% if manage_browser %} data-manage-browser{% endif %}>
   <header class="masthead">
@@ -40,10 +40,11 @@
         <label>历史回看（自然日）<input type="number" id="lookback" min="2" max="1095" step="1" value="365" required></label>
         <button type="submit" class="outline">查询</button>
       </form>
+      <p id="version-warning" class="notice" role="alert" hidden></p>
       <p class="muted" id="market-status" role="status"></p>
       <details class="notice">
         <summary id="basket-registry-count">当前账簿和篮子（{{ baskets|length }} 个）</summary>
-        <p class="muted">账簿位置 <code>{{ database }}</code></p>
+        <p class="muted">后台版本 {{ api_version|default("旧版，请退出应用并重开") }} · 账簿位置 <code>{{ database }}</code></p>
       </details>
       <section class="ddb-progress" id="ddb-progress" aria-labelledby="ddb-progress-title" hidden>
         <div class="ddb-progress-heading">
@@ -105,7 +106,7 @@
       <details class="surface" id="sample-gaps" hidden>
         <summary id="gap-summary"></summary>
         <div class="table-wrap basket-table"><table>
-          <thead><tr><th>交易日</th><th>收益状态</th><th>原因</th><th>缺价证券（前 10 只）</th></tr></thead>
+          <thead><tr><th>交易日</th><th>收益状态</th><th>缺价市值占比</th><th>原因</th><th>缺价证券（前 10 只）</th></tr></thead>
           <tbody id="gap-rows"></tbody>
         </table></div>
       </details>

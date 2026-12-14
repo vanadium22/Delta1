@@ -363,7 +363,7 @@ def history_replay(data, benchmark, days, start, end):
             carry = []
             unpriced = []
         if unpriced:
-            issues.append(f"{len(unpriced)} 只无前收，保留权重并按零收益估算")
+            issues.append(f"{len(unpriced)} 只无前收，缺价合计低于 3%，保留权重并按零收益估算")
         if missing:
             issues.append(missing_note(len(missing), carry_weight))
         if carry:
@@ -380,7 +380,8 @@ def history_replay(data, benchmark, days, start, end):
         result["daily"].append({"day": day, "portfolio": portfolio, "benchmark": index,
                                 "active": portfolio - index if portfolio is not None and index is not None else None,
                                 "equity": None, "quality": "缺口" if missing or index is None else "历史模拟",
-                                "issues": issues, "missing": missing[:10], "carried": carry, "zero_return": unpriced})
+                                "missing_weight": carry_weight, "issues": issues,
+                                "missing": missing[:10], "carried": carry, "zero_return": unpriced})
     result.update(window_statistics(result["daily"]))
     valid = [row for row in result["daily"] if row["active"] is not None]
     if valid:

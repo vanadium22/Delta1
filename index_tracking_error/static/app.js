@@ -1,5 +1,7 @@
 "use strict";
 
+const apiVersion = "20261214.3";
+const restartMessage = "页面和后台版本不一致。请在「连接设置」退出应用，关闭其他标签页，再双击更新后的 start.cmd。";
 const byId = (id) => document.getElementById(id);
 const settings = {
   index: "000300.SH", day: "", coverage: "", capital: 100000000, rounded: false,
@@ -40,6 +42,19 @@ async function api(path, body) {
       throw new Error("当前后台未加载极端回撤接口。请退出应用后，用更新后的 start.cmd 重开。");
     }
     throw new Error(data?.error || `接口未返回有效数据（HTTP ${response.status}），请核对后台版本并重启应用。`);
+  }
+  if (path.startsWith("/api/dashboard?") || path === "/api/drawdown") {
+    if (data.api_version !== apiVersion) {
+      const warning = byId("version-warning");
+      if (warning) {
+        warning.hidden = false;
+        warning.textContent = restartMessage;
+      }
+      throw new Error(restartMessage);
+    }
+    if (path === "/api/drawdown" && (!Array.isArray(data.missing) || !Array.isArray(data.windows))) {
+      throw new Error("极端回撤接口缺少指数缺口或窗口数据，请核对后台版本。");
+    }
   }
   return data;
 }
@@ -310,8 +325,8 @@ function renderGaps(metric) {
   if (!metric || !byId("sample-gaps").open) return;
   tableRows("gap-rows", metric.daily.filter(row => row.active == null || row.zero_return?.length || row.carried?.length).map(row => [row.day,
     row.active != null ? "估算" : [row.portfolio == null && "组合缺失", row.benchmark == null && "指数缺失"].filter(Boolean).join("、"),
-    row.issues.join("；") || "前一交易日无可比基准", [...(row.missing || []), ...(row.zero_return || []), ...(row.carried || [])].slice(0, 10).join("、") || "—"]),
-    metric.issue || "暂无缺口", 4);
+    pct(row.missing_weight, 4), row.issues.join("；") || "前一交易日无可比基准", [...(row.missing || []), ...(row.zero_return || []), ...(row.carried || [])].slice(0, 10).join("、") || "—"]),
+    metric.issue || "暂无缺口", 5);
 }
 
 byId("sample-gaps").addEventListener("toggle", () => renderGaps(settings.report?.[currentView()]));
@@ -345,7 +360,10 @@ function renderOverview() {
   const gaps = metric.days - metric.samples;
   const estimated = metric.daily.filter(row => row.active != null && (row.zero_return?.length || row.carried?.length)).length;
   byId("sample-gaps").hidden = !gaps && !estimated;
-  text("gap-summary", `不可比 ${gaps} 日 · 缺价估算 ${estimated} 日 · 查看日期、证券及原因`);
+  const maxMissing = Math.max(0, ...metric.daily.map(row => row.missing_weight || 0));
+  text("gap-summary", `不可比 ${gaps} 日 · 缺价估算 ${estimated} 日`
+    + (maxMissing ? ` · 最高缺价权重 ${pct(maxMissing, 4)}（须低于 3%）` : "")
+    + " · 查看日期、证券及原因");
   if (gaps || estimated) renderGaps(metric);
   const indexGaps = metric.index_gaps?.length || 0;
   const fundGaps = metric.fund_gaps?.length || 0;
@@ -462,7 +480,7 @@ async function loadReport() {
       new Option(basket.name, basket.id, false, basket.id === data.basket_id)));
     if (byId("basket-registry-count")) text("basket-registry-count", `当前账簿和篮子（${data.baskets.length} 个）`);
     if (byId("delete-basket")) byId("delete-basket").disabled = !data.can_archive_baskets;
-    text("source-status", (data.ddb_configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
+    text("source-status", `后台 ${data.api_version} · ` + (data.ddb_configured ? "DDB 已配置" : "DDB 待配置") + " · Wind 手动");
     if (!byId("drawdown").hidden && !byId("drawdown-end").value) showPanel("drawdown");
     if (!byId("overview").hidden) renderOverview();
     if (!byId("basket").hidden) renderBasket();
@@ -634,7 +652,7 @@ function renderDdbProgress(job) {
       : job.remaining ? "同步结束，仍有缺项" : "同步完成";
   const counts = countsReady ? `共需 ${format(job.expected)} 条 · 已复用 ${format(job.reused)} 条 · 本次已下载 ${format(job.downloaded)} 条 · 还缺 ${format(job.remaining)} 条` : "";
   status("ddb-counts", counts ? `${state} · ${counts}` : state, job.stage === "failed");
-  const breakdown = job.remaining ? `指数缺 ${format(job.index_missing.length)} 个交易日，${format(job.stocks_missing)} 只股票或 ETF 有缺项。` : "";
+  const breakdown = job.remaining ? `指数缺 ${format(job.index_missing?.length ?? 0)} 个交易日，${format(job.stocks_missing)} 只股票或 ETF 有缺项。` : "";
   status("ddb-gap-summary", [breakdown, job.error].filter(Boolean).join(" "), Boolean(
     job.stage === "failed" || (["finished", "paused"].includes(job.stage) && job.index_missing?.length)
   ));
@@ -656,7 +674,7 @@ async function watchDdb(job, reload = true) {
   return job;
 }
 
-byId("wind-stop").addEventListener("click", async () => {
+byId("wind-stop")?.addEventListener("click", async () => {
   const job = ddbProgress.job;
   if (job?.source !== "Wind") return;
   try {
@@ -943,7 +961,7 @@ byId("drawdown-form")?.addEventListener("submit", runDrawdown);
 byId("drawdown-detail-window")?.addEventListener("change", renderDrawdownSamples);
 byId("drawdown-detail-measure")?.addEventListener("change", renderDrawdownSamples);
 byId("drawdown-sync").addEventListener("click", event => runDrawdown(event, "ddb"));
-byId("drawdown-wind").addEventListener("click", event => runDrawdown(event, "wind-history"));
+byId("drawdown-wind")?.addEventListener("click", event => runDrawdown(event, "wind-history"));
 byId("import-opening")?.addEventListener("click", () => chooseImport("holdings", null, true));
 byId("import-opening-in-panel")?.addEventListener("click", () => chooseImport("holdings", null, true));
 byId("opening-date")?.addEventListener("change", () => showPreview());

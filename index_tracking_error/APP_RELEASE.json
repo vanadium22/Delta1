@@ -1,6 +1,7 @@
 {
   "module": "index_tracking_error",
   "release_date": "2026-12-14",
+  "api_version": "20261214.3",
   "release_stage": "company-acceptance",
   "company_entry": "start.cmd",
   "handoff": "PROJECT_HANDOFF.md",

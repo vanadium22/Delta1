@@ -23,6 +23,7 @@ from .ddb_sync import DDBDownload, DDBJobs, date_ranges
 MODULE = Path(__file__).resolve().parent
 DEFAULT_DB = MODULE / "runtime/portfolio.sqlite3"
 DEFAULT_BENCHMARK = "000300.SH"
+API_VERSION = "20261214.3"
 DEFAULT_LOOKBACK = 365
 MAX_LOOKBACK = 1095
 MAX_FILE = 12 * 1024 * 1024
@@ -398,7 +399,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
     @app.get("/")
     def page():
         database = app.config["DATABASE"]
-        return render_template("index.html", manage_browser=bool(app.config.get("BROWSER_LIFECYCLE")),
+        return render_template("index.html", api_version=API_VERSION, manage_browser=bool(app.config.get("BROWSER_LIFECYCLE")),
                                baskets=store.list_baskets(database), database=database)
 
     @app.get("/api/browser-tab")
@@ -458,7 +459,7 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
         result, inputs = dashboard_data(database, index, day, coverage, lookback, revision(database),
                                         revision(shared), market.china_now().date())
         target = analytics.size_basket(capital, request.args.get("rounded") == "1", **inputs)
-        return jsonify(**result, basket=target,
+        return jsonify(**result, basket=target, api_version=API_VERSION,
                        basket_id=basket["id"], baskets=store.list_baskets(app.config["DATABASE"]),
                        can_archive_baskets=True, ddb_progress=True,
                        **enabled_sources(app.config))
@@ -677,14 +678,14 @@ def create_app(database=DEFAULT_DB, *, ddb_profile=None, ddb_python=None, wind_p
             database, index, as_of, start, revision(database), revision(shared), market.china_now().date())
         missing = [day for day, value in zip(days, series) if value is None]
         if missing:
-            return jsonify(benchmark=index, as_of=as_of, expected=len(days), missing=missing, windows=[],
+            return jsonify(api_version=API_VERSION, benchmark=index, as_of=as_of, expected=len(days), missing=missing, windows=[],
                            notice=f"指数缺 {len(missing)} 个交易日收盘，暂不计算。请补齐回看日线或手动用 Wind 补指数。")
         result = drawdown.study(series, days, end, as_of, threshold, horizons)
         if not result["entries"]:
             result["notice"] = "回看期内没有低于建仓点位的收盘，请核对阈值和日期。"
         elif all(not window["samples"] for window in result["windows"]):
             result["notice"] = "样本尚未走完所选未来窗口，请选择更早的日期或较短的窗口。"
-        return jsonify(**result, benchmark=index, expected=len(days), missing=[], as_of=as_of)
+        return jsonify(**result, api_version=API_VERSION, benchmark=index, expected=len(days), missing=[], as_of=as_of)
 
     @app.get("/api/quotes/ddb/jobs/<identifier>")
     def ddb_progress(identifier):
