@@ -24,6 +24,7 @@ class Result:
     summary: dict
     coverage: tuple
     latest_basis: pd.DataFrame
+    sessions: tuple
 
 
 def connect(settings, progress, stopped):
@@ -91,7 +92,7 @@ def run(settings, destination, requested, report, stopped):
         directory, summary = export_range(output, selected, requested, reused, now, progress)
         basis = selected[-1].basis()
         latest = basis.loc[basis.minute_end.eq(basis.minute_end.max())]
-        return Result(directory, summary, tuple(selected[-1].quality().items()), latest)
+        return Result(directory, summary, tuple(selected[-1].quality().items()), latest, tuple(selected))
 
 
 def error_message(error):
@@ -109,7 +110,7 @@ def error_message(error):
         return "读写失败。请检查所选目录的权限和剩余空间。"
     if isinstance(error, ValueError) and str(error).startswith((
         "请求日期尚未收盘", "中金所交易日历", "未查到四个有效挂牌期限",
-        "请选择", "仓库内请选择", "保存位置", "本机 JC VPN 配置", "DDB 分钟标签", "所选范围", "同日已有",
+        "请选择", "仓库内请选择", "保存位置", "本机 JC VPN 配置", "DDB 分钟标签", "所选范围", "同日已有", "保存的分钟",
     )):
         return str(error)
     return f"下载或处理未完成（{type(error).__name__}）。请重试，或记录发生错误时的阶段。"

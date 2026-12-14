@@ -55,7 +55,7 @@ def download_day(client, day, previous, report=None, *, quotes=None, contracts=N
         info = {"source": source, "source_rows": len(cached)}
         cached_values, _ = align(cached, labels, info)
         required = cached_values.close.isna()
-        if code in {etf for _, etf in PRODUCTS.values()}:
+        if code.endswith(".CFE") or code in {etf for _, etf in PRODUCTS.values()}:
             required |= cached_values.volume.isna()
         incoming = pd.DataFrame()
         if required.any():
@@ -102,12 +102,14 @@ def write_sample(destination, day, previous, raw, audit, basis, reference):
         "missing_anchors": missing_anchors,
         "missing_minute_rows": int(coverage.missing_rows.sum()),
         "invalid_closes": int(coverage.invalid_closes.sum()),
+        "future_missing_volume_rows": int(coverage.loc[
+            coverage.symbol.str.endswith(".CFE"), "missing_volume_rows"].sum()),
         "etf_missing_volume_rows": int(coverage.loc[
             coverage.symbol.isin([etf for _, etf in PRODUCTS.values()]), "missing_volume_rows"].sum()),
     }
     summary["complete"] = not any([
         summary["missing_anchors"], summary["missing_minute_rows"],
-        summary["invalid_closes"], summary["etf_missing_volume_rows"],
+        summary["invalid_closes"], summary["etf_missing_volume_rows"], summary["future_missing_volume_rows"],
         any(counts[col] != len(basis) for col in value_columns[:2]),
         any(counts[col] != annual_expected for col in value_columns[2:]),
     ])
