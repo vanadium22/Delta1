@@ -11,7 +11,7 @@ import pandas as pd
 
 from .app_settings import local_path
 from .basis import PRODUCTS, TIMEZONE, minute_labels
-from .research import read_minutes, save_month, validate_day
+from .research import read_minutes, validate_day
 from .sample import contract_map, merge_quotes, source_timestamps
 
 
@@ -54,6 +54,10 @@ class Daily:
         frame = pd.read_csv(path, dtype={"slot": str}) if path.is_file() else contract_map(self.basis())
         if not frame.trade_date.eq(self.day.isoformat()).all():
             raise ValueError("保存的合约映射与交易日不符")
+        return self.parse_contracts(frame, self.day)
+
+    @staticmethod
+    def parse_contracts(frame, day):
         mapping = {}
         for root, (index, etf) in PRODUCTS.items():
             rows = frame.loc[frame["product"].eq(root)].sort_values("slot")
@@ -63,7 +67,7 @@ class Daily:
                 or not rows["etf"].eq(etf).all()):
                 raise ValueError("保存的合约映射不完整")
             expiries = [date.fromisoformat(day) for day in rows.expiry]
-            if expiries != sorted(set(expiries)) or min(expiries) < self.day:
+            if expiries != sorted(set(expiries)) or min(expiries) < day:
                 raise ValueError("保存的合约到期日无效")
             mapping[root] = list(zip(rows.contract, expiries, strict=True))
         return mapping
@@ -104,14 +108,19 @@ class Daily:
             return False
 
 
-def catalog(root):
+def catalog(root, start="", end="9999-12", indexed=None):
     result = {}
     if not root.is_dir():
         return result
     for item in sorted(root.iterdir(), reverse=True):
         if not re.match(r"^\d{4}-\d{2}-\d{2}_", item.name):
             continue
+        if not start <= item.name[:7] <= end:
+            continue
         try:
+            key = date.fromisoformat(item.name[:10])
+            if indexed and key in indexed and indexed[key][0].summary["complete"]:
+                continue
             folder = local_path(item)
             if not local_path(folder / "ddb_minutes.csv").is_file():
                 continue
@@ -205,7 +214,6 @@ def export_range(root, days, requested, reused, now, report):
     name = f"{days[0].day}_to_{days[-1].day}_{now.strftime('%H%M%S')}_{uuid4().hex[:8]}"
     destination = parent / name
     basis_rows = 0
-    month_parts = []
     usable = 0
     with TemporaryDirectory(prefix=".pending-", dir=parent) as directory:
         staged = Path(directory) / "range"
@@ -221,11 +229,6 @@ def export_range(root, days, requested, reused, now, report):
                 validate_day(frame, daily.day, daily.contracts())
                 usable += int(frame[["index_basis_points", "etf_basis_points", "etf_volume_shares",
                                      "future_volume"]].notna().all(axis=1).sum())
-                month_parts.append(frame)
-                if position + 1 == len(days) or days[position + 1].day.replace(day=1) != daily.day.replace(day=1):
-                    report(f"正在保存 {daily.day:%Y-%m} 的 Parquet 分区")
-                    save_month(root, month_parts)
-                    month_parts.clear()
                 frame.to_csv(data, index=False, header=position == 0)
                 contract_map(frame).to_csv(mapping, index=False, header=position == 0)
                 basis_rows += len(frame)
@@ -255,7 +258,7 @@ def select_series(root, first, last, series, field):
     else:
         covered.update(cached.trade_date)
         parts.append(cached[columns])
-    for day, records in sorted(catalog(root).items()):
+    for day, records in sorted(catalog(root, str(first)[:7], str(last)[:7]).items()):
         if not first <= day <= last or day.isoformat() in covered:
             continue
         candidates = sorted(records, key=lambda record: bool(record.summary.get("complete")), reverse=True)

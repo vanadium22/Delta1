@@ -40,7 +40,13 @@ def save_month(root, parts):
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             old = pd.read_parquet(path, engine="pyarrow")
-            kept = old.loc[~old.trade_date.isin(rows.trade_date)]
+            replacing = old.trade_date.isin(rows.trade_date)
+            if replacing.sum() == len(rows):
+                before = old.loc[replacing].reset_index(drop=True)
+                after = rows.sort_values(["minute_end", "series"]).reset_index(drop=True)
+                if before.equals(after):
+                    continue
+            kept = old.loc[~replacing]
             rows = pd.concat([kept, rows], ignore_index=True)
         rows = rows.sort_values(["minute_end", "series"]).reset_index(drop=True)
         if rows.duplicated(["minute_end", "series"]).any():

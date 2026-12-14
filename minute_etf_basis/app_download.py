@@ -1,21 +1,27 @@
 """Run the desktop download away from the GUI thread."""
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import date
+from itertools import groupby
+import json
 from pathlib import Path
-from uuid import uuid4
+from time import monotonic
 
 import pandas as pd
 
 from dashboard.marketdata import ddb_vpn
-from dashboard.marketdata.bars import _writer_lock
+from dashboard.marketdata.bars import _atomic_bytes, _writer_lock
 from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError, open_direct
 from index_strategy.history.protected_config import CredentialError, load_config
 
 from .app_settings import local_path, output_directory
 from .basis import TIMEZONE
 from .ddb import date_pairs, dates, last_closed_date
-from .range_history import Daily, catalog, closing_points, export_range, known_pairs, retained
-from .sample import download_day, export_sample
+from .local_history import Partition, describe, inventory, publish, usable
+from .monthly import collect
+from .range_history import Daily, known_pairs
+from .research import validate_day
+from .sample import contract_map
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,67 @@ def connect(settings, progress, stopped):
     return open_direct(settings.ddb)
 
 
+def review(output, selected, reused=0):
+    if not selected:
+        return None
+    total = sum(d.summary["basis_rows"] for d in selected)
+    count = sum(d.summary["usable_rows"] for d in selected)
+    summary = dict(first_session=str(selected[0].day), last_session=str(selected[-1].day),
+                   trading_days=len(selected), reused_days=reused, processed_days=len(selected)-reused,
+                   usable_rows=count, basis_rows=total, complete_pct=round(100 * count / total, 4),
+                   missing_minute_rows=sum(d.summary["missing_minute_rows"] for d in selected),
+                   incomplete_sessions=[str(d.day) for d in selected if not d.summary["complete"]])
+    last = selected[-1]
+    basis = last.basis()
+    latest = basis.loc[basis.minute_end.eq(basis.minute_end.max())]
+    return Result(output, summary, tuple(last.quality().items()), latest, tuple(selected))
+
+
+def local_result(destination):
+    output = output_directory(destination)
+    selected = []
+    for day, items in sorted(inventory(output).items()):
+        for item in items:
+            if isinstance(item, Partition):
+                selected.append(item)
+                break
+            try:
+                frame = item.basis()
+                item.quality()
+                item.summary.update(usable_rows=usable(frame), complete=item.complete())
+            except (ValueError, KeyError, AttributeError, OSError):
+                continue
+            selected.append(item)
+            break
+    return review(output, selected)
+
+
+def calendar_pairs(output, records, requested, session, now):
+    first, last = requested
+    if not first:
+        return [dates(session().session, now)]
+    pairs = known_pairs(records, first, last)
+    if pairs:
+        return pairs
+    path = local_path(output / ".minute_etf_basis" / "calendar.json")
+    windows = []
+    if path.is_file():
+        try:
+            windows = json.loads(path.read_text(encoding="utf8"))
+            for start, end, saved in windows:
+                if start <= str(first) and str(last) <= end:
+                    pairs = [(date.fromisoformat(d), date.fromisoformat(p))
+                             for d, p in saved if str(first) <= d <= str(last)]
+                    if pairs:
+                        return pairs
+        except (ValueError, TypeError):
+            windows = []
+    pairs = date_pairs(session().session, now, first, last)
+    retained = [w for w in windows if w[0] < str(first) or w[1] > str(last)]
+    _atomic_bytes(path, json.dumps([[first, last, pairs], *retained], default=str).encode())
+    return pairs
+
+
 def run(settings, destination, requested, report, stopped):
     output = output_directory(destination)
     first, last = requested
@@ -55,44 +122,58 @@ def run(settings, destination, requested, report, stopped):
     local_path(lock_root / "writer.lock")
     with _writer_lock(lock_root), ExitStack() as cleanup:
         progress("正在核对保存目录中的已有批次")
-        records = catalog(output)
-        pairs = known_pairs(records, first, last) if first else None
+        started = monotonic()
+        records = inventory(output, cache=True, first=first, last=last)
         client = None
 
         def session():
             nonlocal client
+            ddb_vpn.check_stop(stopped)
             if client is None:
                 client = connect(settings, progress, stopped)
                 cleanup.callback(client.close)
             return client
 
-        if pairs is None:
-            pairs = (date_pairs(session().session, now, first, last)
-                     if first else [dates(session().session, now)])
-        selected = []
-        reused = 0
-        for position, (day, previous) in enumerate(pairs, 1):
-            progress(f"正在检查 {day}  ·  {position}/{len(pairs)}")
-            current = records.get(day, ())
-            cached = next((item for item in current if item.previous == previous and item.complete()), None)
-            if cached is not None:
-                selected.append(cached)
-                reused += 1
-                continue
-            quotes, contracts, reference = retained(current, previous)
-            previous_closes = closing_points(records.get(previous, ()))
-            sample = download_day(session(), day, previous, progress, quotes=quotes, contracts=contracts,
-                                  reference=reference, previous_closes=previous_closes)
-            progress(f"正在保存 {day} 的分钟行情及基差")
-            folder = local_path(output / f"{day}_{now.strftime('%H%M%S')}_{uuid4().hex[:8]}")
-            summary = export_sample(folder, sample)
-            new_day = Daily(folder, day, previous, summary)
-            records.setdefault(day, []).insert(0, new_day)
-            selected.append(new_day)
-        directory, summary = export_range(output, selected, requested, reused, now, progress)
-        basis = selected[-1].basis()
-        latest = basis.loc[basis.minute_end.eq(basis.minute_end.max())]
-        return Result(directory, summary, tuple(selected[-1].quality().items()), latest, tuple(selected))
+        pairs = calendar_pairs(output, records, requested, session, now)
+        reused = done = 0
+        for month, group in groupby(pairs, key=lambda pair: str(pair[0])[:7]):
+            days = list(group)
+            updates, pending = [], []
+
+            def stage(message):
+                elapsed = monotonic() - started
+                eta = f"{elapsed * (len(pairs)-done)/done:.0f}s" if done else "估算中"
+                progress(f"{month} · 已完成 {done}/{len(pairs)} 日 · 用时 {elapsed:.0f}s · 剩余 {eta} · {message}")
+
+            try:
+                stage("检查本地分区")
+                for day, previous in days:
+                    ddb_vpn.check_stop(stopped)
+                    cached = next((item for item in records.get(day, ())
+                                   if item.previous == previous and item.complete()), None)
+                    if cached is None:
+                        pending.append((day, previous))
+                        continue
+                    if not isinstance(cached, Partition):
+                        frame = cached.basis()
+                        frame["minute_end"] = pd.to_datetime(frame.minute_end, utc=True).dt.tz_convert(TIMEZONE)
+                        validate_day(frame, day, cached.contracts())
+                        updates.append((frame, dict(cached.summary, audit=cached.quality(),
+                                                    reference=cached.anchors(), usable_rows=usable(frame))))
+                    reused += 1
+                    done += 1
+                if pending:
+                    for sample in collect(session(), pending, records, stage):
+                        frame = sample[4]
+                        validate_day(frame, sample[0], Daily.parse_contracts(contract_map(frame), sample[0]))
+                        updates.append((frame, describe(sample)))
+                        done += 1
+                        if not stopped():
+                            stage(f"已处理 {sample[0]}")
+            finally:
+                publish(output, month, records, updates)
+            stage("分区已保存" if updates else "完整分区已跳过")
+        return review(output, [records[day][0] for day, _ in pairs], reused)
 
 
 def error_message(error):

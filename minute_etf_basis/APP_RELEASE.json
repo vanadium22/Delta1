@@ -6,7 +6,7 @@
   "command_line_entry": "python -B -X utf8 -m minute_etf_basis",
   "handoff": "PROJECT_HANDOFF.md",
   "source": "DolphinDB",
-  "scope": "Monthly Parquet research inputs, incremental volume repair, daily coverage and contract review",
+  "scope": "Monthly DDB batches, sparse repair, resumable Parquet, offline history, on-demand CSV and backtest design",
   "sample_trade_date": "2026-12-10",
   "sample_instruments": 24,
   "sample_basis_rows": 3840

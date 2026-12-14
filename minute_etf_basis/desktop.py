@@ -13,7 +13,8 @@ from dashboard.marketdata.ddb_vpn import VPNCancelled, VPNError
 from dashboard.vpn_profile_settings import display_defaults
 from index_strategy.history.protected_config import CredentialError
 
-from .app_download import error_message, run
+from .app_download import error_message, local_result, run
+from .range_history import export_range
 from .app_settings import DEFAULT_HOME, DEFAULT_OUTPUT, Settings, credential_fields, local_path, output_directory
 from .basis import PRODUCTS
 from .chart import BasisChart
@@ -56,11 +57,15 @@ class App:
         tabs.add(accounts, text="账号设置")
         self.build_work(work)
         self.build_accounts(accounts)
+        self.download_progress = tk.StringVar()
+        ttk.Label(header, textvariable=self.download_progress, background="#122c46",
+                  foreground=WHITE).pack(anchor="w")
         self.status = tk.StringVar(value="选择目录和起止日期后补数，两栏留空时取最近已收盘日。")
         ttk.Label(root, textvariable=self.status, style="Footer.TLabel", wraplength=775,
                   padding=(19, 0, 12, 12)).pack(fill="x")
         self.load_accounts()
         root.after(60, self.poll)
+        root.after_idle(self.refresh_local)
 
     def style(self):
         style = ttk.Style(self.root)
@@ -129,7 +134,11 @@ class App:
         self.review_day = ttk.Combobox(controls, width=19, state="readonly")
         self.review_day.pack(side="left", padx=10)
         self.review_day.bind("<<ComboboxSelected>>", self.review_session)
-        ttk.Label(controls, text="齐备率按双口径基差及两腿成交量均有效的行数计算", style="Hint.TLabel").pack(side="left")
+        self.refresh_button = ttk.Button(controls, text="刷新本地数据", command=self.refresh_local)
+        self.refresh_button.pack(side="left")
+        self.export_button = ttk.Button(controls, text="导出当前范围 CSV", command=self.export_csv, state="disabled")
+        self.export_button.pack(side="left", padx=8)
+        self.sessions = ()
         review = ttk.Notebook(frame)
         review.grid(row=4, column=0, columnspan=4, sticky="nsew")
         self.coverage = self.table(review, "分钟覆盖", (
@@ -254,7 +263,55 @@ class App:
             self.status.set(str(exc) if isinstance(exc, ValueError) else "保存目录设置失败。")
         else:
             self.directory.set(str(path))
-            self.status.set("保存目录已更新。")
+            self.refresh_local()
+
+    def refresh_local(self):
+        if self.running:
+            return
+        try:
+            output = output_directory(self.directory.get().strip())
+            if str(output) != self.settings.data.get("output_directory", str(DEFAULT_OUTPUT)):
+                self.settings.update(output_directory=str(output))
+        except (ValueError, OSError) as exc:
+            self.status.set(error_message(exc))
+            return
+        self.stop.clear()
+        self.set_running(True)
+        self.cancel_button.configure(state="disabled")
+        self.status.set("正在读取本地历史，无需连接 DDB")
+        Thread(target=self.scan, args=(output, ""), daemon=True).start()
+
+    def scan(self, output, notice):
+        try:
+            result = local_result(output)
+        except Exception as exc:
+            self.events.put(("done", notice + f" 本地读取失败（{type(exc).__name__}）"))
+        else:
+            self.events.put(("local", (result, notice)))
+
+    def export_csv(self):
+        if self.running or not self.sessions:
+            return
+        self.stop.clear()
+        self.set_running(True)
+        self.status.set("导出当前查看范围")
+        Thread(target=self.write_csv, args=(self.data_root, self.sessions), daemon=True).start()
+
+    def write_csv(self, output, days):
+        def report(message):
+            if self.stop.is_set():
+                raise VPNCancelled()
+            self.events.put(("status", message))
+
+        try:
+            folder, _ = export_range(output, days, (days[0].day, days[-1].day), len(days),
+                                     pd.Timestamp.now(), report)
+        except VPNCancelled:
+            self.events.put(("done", "已取消导出。"))
+        except Exception as exc:
+            self.events.put(("done", f"导出失败（{type(exc).__name__}），请核对分区完整性和目录权限。"))
+        else:
+            self.events.put(("export", folder))
 
     def open_output(self):
         try:
@@ -283,6 +340,7 @@ class App:
             return
         self.stop.clear()
         self.set_running(True)
+        self.download_progress.set("正在准备下载")
         self.status.set("正在准备下载")
         Thread(target=self.worker, args=(output, (first, last)), daemon=True).start()
 
@@ -290,23 +348,24 @@ class App:
         try:
             result = run(self.settings, output, requested, lambda msg: self.events.put(("status", msg)), self.stop.is_set)
         except VPNCancelled:
-            self.events.put(("done", "已停止下载。"))
+            self.scan(output, "已停止下载，已保留完成的批次。")
         except Exception as exc:
-            self.events.put(("done", error_message(exc)))
+            self.scan(output, error_message(exc))
         else:
             self.events.put(("result", result))
 
     def set_running(self, running):
         self.running = running
         for item in (self.run_button, self.directory_entry, self.start_entry, self.end_entry, self.browse_button,
-                     self.save_ddb, self.save_vpn):
+                     self.save_ddb, self.save_vpn, self.refresh_button):
             item.configure(state="disabled" if running else "normal")
+        self.export_button.configure(state="normal" if self.sessions and not running else "disabled")
         self.cancel_button.configure(state="normal" if running else "disabled")
 
     def cancel(self):
         self.stop.set()
         self.cancel_button.configure(state="disabled")
-        self.status.set("正在停止。已发出的 DDB 查询返回后结束。")
+        self.status.set("正在停止，等待当前操作完成并保存已返回的行情。")
 
     def close(self):
         if self.running:
@@ -323,7 +382,12 @@ class App:
                 break
             if event == "status":
                 if not self.stop.is_set():
-                    self.status.set(data)
+                    if " · 已完成 " in data:
+                        progress, _, message = data.rpartition(" · ")
+                        self.download_progress.set(progress)
+                        self.status.set(message)
+                    else:
+                        self.status.set(data)
                 continue
             self.set_running(False)
             if self.closing:
@@ -331,6 +395,27 @@ class App:
                 return
             if event == "result":
                 self.show_result(data)
+            elif event == "export":
+                self.last_output = data
+                self.status.set(f"CSV 已导出到 {data}")
+            elif event == "local":
+                result, notice = data
+                if result:
+                    self.show_result(result)
+                    self.download_progress.set(f"本地范围  {result.sessions[0].day} 至 {result.sessions[-1].day}")
+                    self.status.set(notice + f" 已加载本地 {len(result.sessions)} 个交易日。")
+                else:
+                    self.download_progress.set("")
+                    self.sessions = ()
+                    self.clear_review()
+                    self.review_day.set("")
+                    self.review_day.configure(values=[])
+                    for metric in self.metrics.values():
+                        metric.set("—")
+                    self.open_button.configure(state="disabled")
+                    self.export_button.configure(state="disabled")
+                    self.chart.set_range("", "")
+                    self.status.set(notice + " 当前目录未找到可查看的数据。")
             else:
                 self.status.set(data)
         self.root.after(60, self.poll)
@@ -347,7 +432,8 @@ class App:
         ])
         self.review_day.current(len(self.sessions) - 1)
         self.show_session(result.coverage, result.latest_basis, self.sessions[-1])
-        self.last_output = result.directory
+        self.data_root = self.last_output = result.directory
+        self.export_button.configure(state="normal")
         self.open_button.configure(state="normal")
         self.chart.set_range(summary["first_session"], summary["last_session"])
         label = "已保存，分钟及基差完整" if not summary["incomplete_sessions"] else "已保存，有缺项，详见缺失明细"

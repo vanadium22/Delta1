@@ -48,6 +48,8 @@ class BasisChart(ttk.Frame):
         ttk.Label(self, textvariable=self.notice, style="Hint.TLabel", wraplength=760).pack(fill="x")
 
     def set_range(self, first, last):
+        self.points = None
+        self.canvas.delete("all")
         self.first.set(first)
         self.last.set(last)
 

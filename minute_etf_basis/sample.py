@@ -80,7 +80,7 @@ def contract_map(basis):
     return basis[MAP_COLUMNS].drop_duplicates().sort_values(["trade_date", "product", "slot"])
 
 
-def write_sample(destination, day, previous, raw, audit, basis, reference):
+def summarize(day, previous, raw, audit, basis, reference):
     coverage = pd.DataFrame([
         {"symbol": code, "source": record["source"], "source_rows": record["source_rows"],
          "identical_duplicates_removed": record["identical_duplicates_removed"],
@@ -113,6 +113,11 @@ def write_sample(destination, day, previous, raw, audit, basis, reference):
         any(counts[col] != len(basis) for col in value_columns[:2]),
         any(counts[col] != annual_expected for col in value_columns[2:]),
     ])
+    return summary, coverage
+
+
+def write_sample(destination, day, previous, raw, audit, basis, reference):
+    summary, coverage = summarize(day, previous, raw, audit, basis, reference)
     destination.mkdir(parents=True, exist_ok=False)
     raw.to_csv(destination / "ddb_minutes.csv", index=False, encoding="utf-8-sig")
     coverage.to_csv(destination / "coverage.csv", index=False, encoding="utf-8-sig")

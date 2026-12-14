@@ -64,6 +64,10 @@ def listed(session, day):
     rows = session.run(f"select S_INFO_WINDCODE,S_INFO_LISTDATE,S_INFO_DELISTDATE,FS_INFO_LTDLDATE,OPDATE,OPMODE "
                        f"from {DESCRIPTION} where S_INFO_WINDCODE in basisContracts, "
                        "S_INFO_LISTDATE<=basisDate, S_INFO_DELISTDATE>=basisDate")
+    return parse_listed(rows, day)
+
+
+def parse_listed(rows, day):
     metadata = {}
     for code, group in rows.groupby("S_INFO_WINDCODE"):
         updates = group.OPDATE
@@ -107,6 +111,10 @@ def unit_nav(session, previous, day, etfs):
     rows = session.run(f"select F_INFO_WINDCODE,S_INFO_ASHARECODE,F_NAV_UNIT,ANN_DATE,OPDATE from {NAV} "
                        "where PRICE_DATE=basisAnchor, ANN_DATE<=basisDate, "
                        'OPMODE!="D", (F_INFO_WINDCODE in basisEtfs or S_INFO_ASHARECODE in basisEtfs)')
+    return parse_nav(rows, etfs)
+
+
+def parse_nav(rows, etfs):
     values = {}
     for etf in etfs:
         codes = {etf, etf[:6] + ".OF", etf[:6]}
@@ -120,14 +128,14 @@ def unit_nav(session, previous, day, etfs):
     return values
 
 
-def anchors(client, previous, day, existing=None, previous_closes=None):
+def anchors(client, previous, day, existing=None, previous_closes=None, *, prefetched=None):
     existing = existing or {}
     previous_closes = previous_closes or {}
     for_economic_date = {root: row for root, row in existing.items()
                          if row.get("anchor_date") == previous.isoformat()}
     needed = [etf for root, (_, etf) in PRODUCTS.items()
               if pd.isna(for_economic_date.get(root, {}).get("etf_unit_nav"))]
-    nav = unit_nav(client.session, previous, day, needed) if needed else {}
+    nav = prefetched if prefetched is not None else (unit_nav(client.session, previous, day, needed) if needed else {})
     result = {}
     close_label = minute_labels(previous)[-1:]
     for product, (index, etf) in PRODUCTS.items():
@@ -135,7 +143,7 @@ def anchors(client, previous, day, existing=None, previous_closes=None):
         price, source = row.get("index_anchor_close"), row.get("index_anchor_source")
         if pd.isna(price):
             price, source = previous_closes.get(index, (None, None))
-        if pd.isna(price):
+        if pd.isna(price) and prefetched is None:
             frame, info = fetch(client, index, previous, "1m", labels=close_label)
             aligned, _ = align(frame, close_label, info)
             price, source = aligned["close"].iloc[0], info["source"]

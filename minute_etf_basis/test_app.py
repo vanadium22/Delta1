@@ -14,6 +14,7 @@ from index_strategy.history.protected_config import load_config
 from .app_download import run
 from .app_settings import LOCAL_ARTIFACTS, Settings, output_directory
 from .sample import export_sample
+from .test_range import fixture
 
 
 class DesktopTests(unittest.TestCase):
@@ -52,14 +53,10 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("protected_credentials", json.loads(config.read_text(encoding="utf-8")))
 
     def test_download_checks_route_and_logs_in_only_when_needed(self):
-        import pandas as pd
-
-        chosen = self.home / "exports"
         profiles = SimpleNamespace(ddb=self.home / "ddb.local.json",
                                    vpn_files=lambda: (self.home / "vpn.local.json", self.home / "vpn.trust.local.json"))
         trade_day = date(2026, 12, 10)
-        prices = pd.DataFrame({"minute_end": [pd.Timestamp("2026-12-10 15:00")]})
-        sample = trade_day, date(2026, 12, 9), None, {}, prices, {}
+        sample, _ = fixture(trade_day, date(2026, 12, 9))
         requested = (trade_day, trade_day)
         for reachable, calls in (([True], 0), ([False, False, True], 1)):
             with (
@@ -71,22 +68,16 @@ class DesktopTests(unittest.TestCase):
                 patch.object(ddb_vpn, "invoke", return_value={"mode": "native_login"}) as invoke,
                 patch("minute_etf_basis.app_download.open_direct") as connect,
                 patch("minute_etf_basis.app_download.date_pairs", return_value=[sample[:2]]),
-                patch("minute_etf_basis.app_download.download_day", return_value=sample) as download,
-                patch("minute_etf_basis.app_download.export_sample", return_value={"complete": True}) as export,
-                patch("minute_etf_basis.app_download.Daily") as daily,
-                patch("minute_etf_basis.app_download.export_range", return_value=(chosen / "ranges", {"complete": True})),
+                patch("minute_etf_basis.app_download.collect", return_value=[sample]) as download,
             ):
-                daily.return_value.basis.return_value = prices
-                daily.return_value.quality.return_value = {}
+                chosen = self.home / str(calls)
                 report = Mock()
                 result = run(profiles, chosen, requested, report, lambda: False)
                 self.assertEqual(invoke.call_count, calls)
-                self.assertEqual(result.directory, chosen / "ranges")
+                self.assertEqual(result.directory, chosen)
                 download.assert_called_once()
                 connect.return_value.close.assert_called_once()
-                export.assert_called_once()
-                self.assertTrue(export.call_args.args[0].name.startswith("2026-12-10_"))
-                self.assertEqual(export.call_args.args[1], sample)
+                self.assertTrue((chosen / "parquet/IF/2026/12/minutes.parquet").is_file())
                 self.assertIn("已自动连接" if calls else "DDB 网络已连通", report.call_args_list[2].args[0])
 
     def test_write_error_never_publishes_partial_batch(self):

@@ -10,7 +10,7 @@ import pandas as pd
 from .app_download import run
 from .app_settings import LOCAL_ARTIFACTS
 from .basis import PRODUCTS, align, calculate, minute_labels
-from .range_history import catalog, closing_points, retained, select_series
+from .range_history import catalog, closing_points, export_range, retained, select_series
 from .desktop import App
 from .research import read_minutes, validate_day
 from .sample import download_day, export_sample
@@ -68,8 +68,10 @@ class RangeTests(unittest.TestCase):
         connect.assert_not_called()
         self.assertEqual(result.summary["reused_days"], 2)
         self.assertEqual(result.summary["basis_rows"], 7680)
-        frame = pd.read_csv(result.directory / "continuous_basis.csv", dtype={"slot": str})
-        mappings = pd.read_csv(result.directory / "contract_map.csv", dtype={"slot": str})
+        self.assertFalse((self.output / "ranges").exists())
+        directory, _ = export_range(self.output, result.sessions, (first, second), 2, pd.Timestamp.now(), Mock())
+        frame = pd.read_csv(directory / "continuous_basis.csv", dtype={"slot": str})
+        mappings = pd.read_csv(directory / "contract_map.csv", dtype={"slot": str})
         self.assertEqual(len(mappings), 32)
         self.assertTrue(frame.series.eq(frame["product"] + frame.slot).all())
         self.assertEqual(frame.loc[frame.series.eq("IF00"), "contract"].unique().tolist(), ["IF2612.CFE", "IF2701.CFE"])
@@ -132,9 +134,13 @@ class RangeTests(unittest.TestCase):
                 frame["volume"] = float("nan")
             return frame, {"source": "fixture", "source_rows": len(frame)}
 
+        def query(client, key, symbols):
+            return {(day, code): fill(client, code, day, "1m", pd.DatetimeIndex(key[-1]))
+                    for code in symbols.values()}
+
         with (patch("minute_etf_basis.app_download.connect", return_value=Mock()),
               patch("minute_etf_basis.app_download.last_closed_date", return_value=day),
-              patch("minute_etf_basis.sample.fetch", side_effect=fill) as fetch):
+              patch("minute_etf_basis.monthly.query", side_effect=query) as fetch):
             for available in (False, True):
                 fetch.reset_mock()
                 result = run(SimpleNamespace(), self.output, (day, day), Mock(), lambda: False)
