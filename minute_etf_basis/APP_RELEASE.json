@@ -7,6 +7,7 @@
   "strategy": "FRONT_STRATEGY.md",
   "signal_spec": "SIGNALS.md",
   "signal_template": "signals_v1.csv",
+  "next_validation": "NEXT_VALIDATION.md",
   "handoff": "PROJECT_HANDOFF.md",
   "source": "DolphinDB",
   "scope": "Monthly DDB batches, sparse repair, resumable Parquet, offline history, on-demand CSV and daily signal v1 backtesting, paired volume charts and front-month percentile strategy",

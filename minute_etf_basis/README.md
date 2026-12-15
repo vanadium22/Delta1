@@ -1,5 +1,7 @@
 # ETF 与期指分钟基差
 
+[项目交接](PROJECT_HANDOFF.md) · [策略汇报图解](策略汇报.md) · [下一阶段核验提示词](NEXT_VALIDATION.md)
+
 从公司 DolphinDB 读取 4 个现货指数、4 只 ETF 和当日挂牌的 16 个股指期货实际合约。配对为 510300–IF、510500–IC、512100–IM、510050–IH。
 
 ## Windows App

@@ -1,19 +1,114 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="106" viewBox="0 0 980 106" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
-<title>ETF 与股指期货基差策略流程</title>
-<rect width="980" height="106" rx="10" fill="#f1f5f9"/>
-<text x="16" y="29" font-size="20" font-weight="bold" fill="#163451">ETF 与股指期货基差策略</text>
-<rect x="16" y="43" width="164" height="47" rx="8" fill="#214569"/>
-<text x="98" y="73" text-anchor="middle" fill="white" font-size="18">分钟行情规整</text>
-<path d="M186 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
-<rect x="212" y="43" width="164" height="47" rx="8" fill="#235581"/>
-<text x="294" y="73" text-anchor="middle" fill="white" font-size="18">基差分位信号</text>
-<path d="M382 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
-<rect x="408" y="43" width="164" height="47" rx="8" fill="#236782"/>
-<text x="490" y="73" text-anchor="middle" fill="white" font-size="18">底仓与下单决策</text>
-<path d="M578 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
-<rect x="604" y="43" width="164" height="47" rx="8" fill="#197473"/>
-<text x="686" y="73" text-anchor="middle" fill="white" font-size="18">双腿分时成交</text>
-<path d="M774 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
-<rect x="800" y="43" width="164" height="47" rx="8" fill="#10665E"/>
-<text x="882" y="73" text-anchor="middle" fill="white" font-size="18">回测收益评价</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1082" width="1200" height="1082" font-family="Microsoft YaHei, SimHei, Noto Sans CJK SC, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">一笔 IF 与 510300 基差交易如何计入收益</title>
+<desc id="desc">合成示例。ETF 原计划卖出 30 万份，因成交量限制只成交 24.9 万份，未成交的 5.1 万份仍在底仓。按实际成交计算净收益和敞口。</desc>
+<rect x="0" y="0" width="1200" height="1082" rx="0" fill="#fff"/>
+<rect x="0" y="0" width="1200" height="116" rx="0" fill="#102e48"/>
+<text x="32" y="48" font-size="34" fill="#ffffff" font-weight="bold">基差交易如何从信号走到收益</text>
+<text x="33" y="88" font-size="21" fill="#d0eaf5">IF 近月合约  ×  沪深 300 ETF（510300）    /    指数年化基差触发，按两腿实际成交记账</text>
+<rect x="934" y="22" width="236" height="40" rx="9" fill="#224d64"/>
+<text x="954" y="49" font-size="19" fill="#f4fbff" font-weight="bold">合成示例  ·  仅供说明</text>
+<rect x="0" y="116" width="1200" height="56" rx="0" fill="#e7eff5"/>
+<text x="35" y="153" font-size="22" fill="#153d58" font-weight="bold">环节</text>
+<text x="212" y="153" font-size="22" fill="#153d58" font-weight="bold">输入示例</text>
+<text x="550" y="153" font-size="22" fill="#153d58" font-weight="bold">判断与计算</text>
+<text x="898" y="153" font-size="22" fill="#153d58" font-weight="bold">输出结果</text>
+<g>
+<rect x="0" y="172" width="1200" height="128" rx="0" fill="#fff"/>
+<rect x="876" y="180" width="310" height="111" rx="9" fill="#e4f5ef"/>
+<path d="M42 248v43m-6 -7 6 7 6 -7" stroke="#86a8bc" fill="none" stroke-width="2.5"/>
+<circle cx="42" cy="235" r="18" fill="#1b5677"/>
+<text x="36" y="242" font-size="20" fill="white" font-weight="bold">1</text>
+<text x="72" y="243" font-size="23" fill="#163e58" font-weight="bold">对齐行情</text>
+<text x="211" y="211" font-size="20" fill="#253e53">10:00　IF 近月 3,990 点</text>
+<text x="211" y="244" font-size="20" fill="#253e53">指数 4,000 点，ETF 4 元</text>
+<text x="211" y="277" font-size="20" fill="#253e53">距离合约到期还有 30 天</text>
+<text x="549" y="211" font-size="20" fill="#253e53">取同一分钟的收盘价</text>
+<text x="549" y="244" font-size="20" fill="#253e53">期货价减指数点位，再除以</text>
+<text x="549" y="277" font-size="20" fill="#253e53">指数点位，乘以 365 / 30</text>
+<text x="895" y="225" font-size="21" fill="#075f54" font-weight="bold">指数基差 −10 点</text>
+<text x="895" y="262" font-size="21" fill="#075f54" font-weight="bold">年化基差 −3.04%</text>
+</g>
+<g>
+<rect x="0" y="300" width="1200" height="128" rx="0" fill="#f4f8fb"/>
+<rect x="876" y="308" width="310" height="111" rx="9" fill="#e4f5ef"/>
+<path d="M42 376v43m-6 -7 6 7 6 -7" stroke="#86a8bc" fill="none" stroke-width="2.5"/>
+<circle cx="42" cy="363" r="18" fill="#1b5677"/>
+<text x="36" y="370" font-size="20" fill="white" font-weight="bold">2</text>
+<text x="72" y="371" font-size="23" fill="#163e58" font-weight="bold">判断机会</text>
+<text x="211" y="339" font-size="20" fill="#253e53">过去 60 个交易日</text>
+<text x="211" y="372" font-size="20" fill="#253e53">近月连续合约的全部有效</text>
+<text x="211" y="405" font-size="20" fill="#253e53">分钟年化基差</text>
+<text x="549" y="339" font-size="20" fill="#253e53">每日开盘前算好阈值</text>
+<text x="549" y="372" font-size="20" fill="#253e53">第 15 分位假设为 −2.50%</text>
+<text x="549" y="405" font-size="20" fill="#253e53">10:00 首次低于这条线</text>
+<text x="895" y="353" font-size="21" fill="#075f54" font-weight="bold">发出做多基差信号</text>
+<text x="895" y="390" font-size="21" fill="#075f54" font-weight="bold">下一分钟起可执行</text>
+</g>
+<g>
+<rect x="0" y="428" width="1200" height="128" rx="0" fill="#fff"/>
+<rect x="876" y="436" width="310" height="111" rx="9" fill="#e4f5ef"/>
+<path d="M42 504v43m-6 -7 6 7 6 -7" stroke="#86a8bc" fill="none" stroke-width="2.5"/>
+<circle cx="42" cy="491" r="18" fill="#1b5677"/>
+<text x="36" y="498" font-size="20" fill="white" font-weight="bold">3</text>
+<text x="72" y="499" font-size="23" fill="#163e58" font-weight="bold">匹配两腿</text>
+<text x="211" y="467" font-size="20" fill="#253e53">本例指定买入 1 手 IF</text>
+<text x="211" y="500" font-size="20" fill="#253e53">乘数 300，ETF 底仓 2,500 万份</text>
+<text x="211" y="533" font-size="20" fill="#253e53">当日尚未交易该 ETF</text>
+<text x="549" y="467" font-size="20" fill="#253e53">按指数计算单边名义金额</text>
+<text x="549" y="500" font-size="20" fill="#253e53">4,000 × 300 = 120 万元</text>
+<text x="549" y="533" font-size="20" fill="#253e53">120 万元 ÷ 4 元 = 30 万份</text>
+<text x="895" y="481" font-size="21" fill="#075f54" font-weight="bold">期货买开 1 手</text>
+<text x="895" y="518" font-size="21" fill="#075f54" font-weight="bold">ETF 计划卖出 30 万份</text>
+</g>
+<g>
+<rect x="0" y="556" width="1200" height="128" rx="0" fill="#f4f8fb"/>
+<rect x="876" y="564" width="310" height="111" rx="9" fill="#e4f5ef"/>
+<path d="M42 632v43m-6 -7 6 7 6 -7" stroke="#86a8bc" fill="none" stroke-width="2.5"/>
+<circle cx="42" cy="619" r="18" fill="#1b5677"/>
+<text x="36" y="626" font-size="20" fill="white" font-weight="bold">4</text>
+<text x="72" y="627" font-size="23" fill="#163e58" font-weight="bold">估算时长</text>
+<text x="211" y="595" font-size="20" fill="#253e53">10:01 和 10:02 的同期均量</text>
+<text x="211" y="628" font-size="20" fill="#253e53">近 3 日均为 60 万份</text>
+<text x="211" y="661" font-size="20" fill="#253e53">近 30 日均为 40 万份</text>
+<text x="549" y="595" font-size="20" fill="#253e53">两组均量等权平均为 50 万份</text>
+<text x="549" y="628" font-size="20" fill="#253e53">按 33% 估算每分钟可卖</text>
+<text x="549" y="661" font-size="20" fill="#253e53">16.5 万份，需分两分钟</text>
+<text x="895" y="609" font-size="21" fill="#075f54" font-weight="bold">10:01 至 10:02</text>
+<text x="895" y="646" font-size="21" fill="#075f54" font-weight="bold">每分钟计划卖 15 万份</text>
+</g>
+<g>
+<rect x="0" y="684" width="1200" height="128" rx="0" fill="#fff"/>
+<rect x="876" y="692" width="310" height="111" rx="9" fill="#fff0dc"/>
+<path d="M42 760v43m-6 -7 6 7 6 -7" stroke="#86a8bc" fill="none" stroke-width="2.5"/>
+<circle cx="42" cy="747" r="18" fill="#1b5677"/>
+<text x="36" y="754" font-size="20" fill="white" font-weight="bold">5</text>
+<text x="72" y="755" font-size="23" fill="#163e58" font-weight="bold">模拟成交</text>
+<text x="211" y="723" font-size="20" fill="#253e53">ETF 两分钟市场成交量</text>
+<text x="211" y="756" font-size="20" fill="#253e53">依次为 50 万份、30 万份</text>
+<text x="211" y="789" font-size="20" fill="#253e53">两腿独立成交，关闭补单</text>
+<text x="549" y="723" font-size="20" fill="#253e53">首分钟卖出 15 万份</text>
+<text x="549" y="756" font-size="20" fill="#253e53">次分钟受 33% 上限约束</text>
+<text x="549" y="789" font-size="20" fill="#253e53">30 万 × 33% = 9.9 万份</text>
+<text x="895" y="737" font-size="20" fill="#934607" font-weight="bold">买入 1 手，卖出 24.9 万份</text>
+<text x="895" y="774" font-size="20" fill="#934607" font-weight="bold">撤销未成交的 5.1 万份</text>
+</g>
+<g>
+<rect x="0" y="812" width="1200" height="128" rx="0" fill="#f4f8fb"/>
+<rect x="876" y="820" width="310" height="111" rx="9" fill="#e4f5ef"/>
+<circle cx="42" cy="875" r="18" fill="#1b5677"/>
+<text x="36" y="882" font-size="20" fill="white" font-weight="bold">6</text>
+<text x="72" y="883" font-size="23" fill="#163e58" font-weight="bold">核算收益</text>
+<text x="211" y="851" font-size="20" fill="#253e53">收盘 IF 4,000 点，ETF 4.01 元</text>
+<text x="211" y="884" font-size="20" fill="#253e53">期货按 1 手、ETF 按实际</text>
+<text x="211" y="917" font-size="20" fill="#253e53">卖出的 24.9 万份计算</text>
+<text x="549" y="851" font-size="20" fill="#253e53">按收盘价变动计算的损益</text>
+<text x="549" y="884" font-size="20" fill="#253e53">期货 +3,000 元，ETF −2,490 元</text>
+<text x="549" y="917" font-size="20" fill="#253e53">滑点 219.30 元，手续费 67.37 元</text>
+<text x="895" y="865" font-size="21" fill="#075f54" font-weight="bold">当日净收益 223.33 元</text>
+<text x="895" y="902" font-size="21" fill="#075f54" font-weight="bold">收盘净敞口 201,510 元</text>
+</g>
+<rect x="0" y="940" width="1200" height="142" rx="0" fill="#102e48"/>
+<text x="32" y="979" font-size="23" fill="#fff" font-weight="bold">同一笔净收益，按两种资金口径评价</text>
+<text x="32" y="1016" font-size="20" fill="#d6f4f1">按实际占用峰值 2,198,490 元计算，收益率为 0.01016%。按固定双边额度 2 亿元计算，收益率为 0.000112%。</text>
+<text x="32" y="1053" font-size="19" fill="#cedfea">示例假设两分钟价格均与 10:00 相同。底仓本身涨跌不计入策略收益，滑点只扣一次，金额按元保留两位小数。</text>
 </svg>
