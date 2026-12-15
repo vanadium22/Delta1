@@ -18,6 +18,7 @@ from .range_history import export_range
 from .app_settings import DEFAULT_HOME, DEFAULT_OUTPUT, Settings, credential_fields, local_path, output_directory
 from .basis import PRODUCTS
 from .chart import BasisChart
+from .backtest_ui import BacktestPanel
 from .sample import REPO
 
 
@@ -54,6 +55,7 @@ class App:
         tabs.add(work, text="下载与处理")
         self.chart = BasisChart(tabs, lambda: self.directory.get())
         tabs.add(self.chart, text="基差走势")
+        tabs.add(BacktestPanel(tabs, lambda: self.directory.get()), text="策略回测")
         tabs.add(accounts, text="账号设置")
         self.build_work(work)
         self.build_accounts(accounts)

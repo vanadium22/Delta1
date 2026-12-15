@@ -1,0 +1,167 @@
+"""Per-minute scheduling, shared volume and optional paired execution."""
+from collections import defaultdict
+from dataclasses import dataclass, fields
+from math import floor, isfinite
+
+import pandas as pd
+
+from .signals import ETF, TIMES
+
+MULTIPLIER = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}
+
+
+@dataclass(frozen=True)
+class Settings:
+    quota: float = 50_000_000
+    etf_limit: float = .30
+    sync: bool = False
+    fast: bool = False
+    fast_rate: float = .30
+    etf_fee: float = .00004
+    open_fee: float = .000023
+    close_fee: float = .000023
+    today_fee: float = .00023
+    etf_slip: float = .0001
+    future_slip: float = .0001
+    etf_tax: float = 0
+    future_tax: float = 0
+    share_unit: int = 1
+
+    def __post_init__(self):
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if field.name in ("fast", "sync"):
+                if type(value) is not bool:
+                    raise ValueError("开关须为布尔值")
+            elif field.name == "quota":
+                if not isfinite(value) or value <= 0:
+                    raise ValueError("融券额度须大于零")
+            elif field.name == "share_unit":
+                if type(value) is not int or value < 1:
+                    raise ValueError("ETF 拆单单位须为正整数")
+            elif not 0 <= value <= 1 or (field.name.endswith("_slip") and value == 1):
+                raise ValueError(f"{field.name} 比例超出范围")
+
+
+@dataclass
+class Order:
+    day: str
+    group: str
+    requested: str
+    side: str
+    size: int
+    start: str
+    end: str
+    algo: str
+    rate: float
+    code: str
+    unit: int
+    filled: int = 0
+    fast_filled: int = 0
+    reason: str = ""
+
+    @property
+    def key(self):
+        return f"{self.day}/{self.group}"
+
+    @property
+    def sign(self):
+        return 1 if self.side.startswith("买") else -1
+
+    def plan(self, t, bar, used, cfg):
+        fast = t > self.end
+        if self.filled == self.size or t < self.start or (fast and (not cfg.fast or t > "14:57")):
+            return 0
+        if not bar or not pd.notna(bar[0]) or not 0 < bar[0] < float("inf"):
+            self.reason = "缺价"
+            return 0
+        remaining = self.size - self.filled
+        if not fast and self.algo == "TWAP":
+            n = TIMES.index(self.end) - TIMES.index(self.start) + 1
+            elapsed = TIMES.index(t) - TIMES.index(self.start) + 1
+            target = (self.size // self.unit * elapsed // n) * self.unit
+            remaining = max(0, target - self.filled)
+            if self.code not in ETF:
+                return remaining
+            rate = cfg.etf_limit
+        else:
+            rate = cfg.fast_rate if fast else self.rate
+        volume = bar[1]
+        if pd.isna(volume) or not 0 <= volume < float("inf"):
+            self.reason = "缺量"
+            return 0
+        cap = max(0, floor(float(volume) * rate + 1e-9) - used)
+        if cap < remaining:
+            self.reason = "成交量限制"
+        return min(remaining, cap // self.unit * self.unit)
+
+    def record(self):
+        return {"日期": self.day, "交易组": self.group, "组键": self.key, "标的": self.requested,
+                "实际标的": self.code, "方向": self.side, "数量": self.size, "开始": self.start,
+                "结束": self.end, "算法": self.algo, "参与率": self.rate, "成交": self.filled,
+                "快速成交": self.fast_filled, "撤销": self.size-self.filled, "成交率": self.filled/self.size,
+                "状态": "全成" if self.filled == self.size else "部成撤余" if self.filled else "未成撤单",
+                "末次限制": self.reason if self.filled < self.size else ""}
+
+
+def schedule(frame, mapping, cfg):
+    groups = defaultdict(list)
+    seen = set()
+    for row in frame.itertuples(index=False, name=None):
+        code = mapping.get(row[2], row[2])
+        if code not in ETF and code not in mapping.values():
+            raise ValueError(f"{row[0]} 无实际合约 {code}，请核对映射")
+        unit = cfg.share_unit if code in ETF else 1
+        order = Order(*row, code, unit)
+        if order.size % unit:
+            raise ValueError(f"{order.key} 数量须为拆单单位的整数倍")
+        if (order.key, code) in seen:
+            raise ValueError(f"{order.key} 同组存在重复实际标的 {code}")
+        seen.add((order.key, code))
+        groups[order.key].append(order)
+    batches = []
+    for key, orders in groups.items():
+        etfs = [o for o in orders if o.code in ETF]
+        futures = [o for o in orders if o.code not in ETF]
+        if cfg.sync and etfs and futures:
+            if len(orders) != 2 or ETF[etfs[0].code] != futures[0].code[:2]:
+                raise ValueError(f"{key} 同步组须由同品种的一条期货与一条 ETF 指令组成")
+            batches.append(futures + etfs)
+        else:
+            batches.extend([o] for o in orders)
+    return batches
+
+
+def execute(batches, book, t, bars, cfg):
+    used = defaultdict(int)
+    for orders in batches:
+        amounts = []
+        for order in orders:
+            qty = order.plan(t, bars.get(order.code), used[order.code], cfg)
+            if order.side.endswith("平"):
+                available = book.available(order)
+                if available < qty:
+                    order.reason = "可平持仓不足"
+                    qty = available
+            amounts.append(qty)
+        if len(orders) == 2:
+            future, etf = orders
+            # Largest cumulative whole-lot target supported by both legs.
+            lots = min(future.filled + amounts[0], (etf.filled + amounts[1]) * future.size // etf.size)
+            units = etf.size // etf.unit
+            shares = ((lots * units + future.size - 1) // future.size) * etf.unit
+            paired = [lots - future.filled, shares - etf.filled]
+            if min(paired) <= 0:
+                paired = [0, 0]
+            for order, planned, actual in zip(orders, amounts, paired):
+                if planned > actual:
+                    order.reason = "同步进度限制"
+            amounts = paired
+        for order, qty in zip(orders, amounts):
+            if qty:
+                book.fill(order, t, bars[order.code][0], qty)
+                book.capture_peak(bars)
+                order.filled += qty
+                if t > order.end:
+                    order.fast_filled += qty
+                used[order.code] += qty

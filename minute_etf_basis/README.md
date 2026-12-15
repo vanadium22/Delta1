@@ -22,7 +22,30 @@
 
 ## 策略与回测输入
 
-撮合及双边名义本金见 [回测设计](BACKTEST_DESIGN.md)。本版只提供设计和输入。
+### 每日指令与回测
+
+以后默认按 [每日交易指令 v1](SIGNALS.md) 输出。复制 [九列模板](signals_v1.csv)，以日期和三位交易组号共同区分组。策略提供两腿明确数量。换月和跨日持仓按实际合约核算。执行规则和示例见 [回测说明](BACKTEST_DESIGN.md)。
+
+1. 在下载页选择本地行情目录。回测读取既有月度 Parquet，仅有每日 CSV 时先在下载页处理原范围。
+2. 切换「策略回测」，点击「保存模板」，替换示例行后「导入指令」。支持多选 UTF-8 CSV 或 Excel .xlsx 首张表。Excel 读取需要同一 Python 环境安装 openpyxl。仅使用 CSV 不增加依赖。
+3. 核对指令预览，切换「参数」设置费用、滑点、额度、同步与快速补单。可填「估值至」延长持仓观察日期。点击「运行回测」，查看两条净值、绩效、每日损益、订单、成交、持仓和已平周期。
+4. 「导出结果」在行情根目录的 backtests 下生成独立批次。八张 UTF-8 CSV 包含全部记录、原规范指令和执行参数。界面每表预览前 2,000 行。信号文件和结果留在本地。
+
+独立 Python 接口示例使用合成模板，请选择含对应日期的行情目录，实际研究时替换为策略指令。
+
+```python
+from minute_etf_basis.app_settings import DEFAULT_OUTPUT
+from minute_etf_basis.signals import EXAMPLE, normalize_signals, write_signals
+from minute_etf_basis.backtest import Settings, run_backtest, export_results
+
+instructions = normalize_signals(EXAMPLE)  # 也可直接传入策略 DataFrame 或 xlsx 绝对路径
+cfg = Settings(quota=50_000_000, sync=False, fast=False, fast_rate=0.30)
+result = run_backtest(instructions, DEFAULT_OUTPUT, cfg)
+print(result["绩效"])
+folder = export_results(result, DEFAULT_OUTPUT)
+```
+
+### 分钟数据接口
 
 从仓库根目录按保存目录、品种、起止日期（含两端）和可选档位读取。示例使用默认目录。
 

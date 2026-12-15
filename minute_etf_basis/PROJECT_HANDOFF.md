@@ -1,6 +1,13 @@
 # ETF 与期指分钟基差交接
 
-公司在统一分支更新后先运行 `minute_etf_basis\start.cmd --check`，再双击 `start.cmd`。配置和公式见 [README](README.md)。[回测设计](BACKTEST_DESIGN.md) 只约定下一阶段的输入、配对和账务。
+公司在统一分支更新后先运行 `minute_etf_basis\start.cmd --check`，再双击 `start.cmd`。配置和公式见 [README](README.md)。[回测规则](BACKTEST_DESIGN.md) 说明当前实际撮合与记账。
+
+## 2026-12-15 策略回测与后续信号交接
+
+- 后续信号一律以 [每日交易指令 v1](SIGNALS.md) 和 [两日模板](signals_v1.csv) 为准。Python 调用 normalize_signals 校验、write_signals 输出。约定固定九列，每条指令单独指定数量，按日期和组号关联。组号 001 可逐日复用。分文件导入也按同一规则合并，持仓以实际合约延续。
+- App「策略回测」与 Python run_backtest 共用本地行情和撮合器。按窗口内当分钟 Close 加不利滑点成交。TWAP 的 ETF 上限独立于 GPercent。同步及 14:57 快速补单默认关闭。额度仅作收益分母，不计利息。公司账户费用请在参数页核对。
+- 公司验收先下载示例两日数据，导入 CSV 和同内容 Excel，确认两个独立组、四条订单。核对平昨、撤余和两套净值。切换同步与快速补单，抽查 14:57 截止、逐腿分钟量，导出核对八张表及实际费率。确认同日同组重复标的被拒绝。
+- 离线测试覆盖模拟行情、跨日同号、换月、缺日、费用、同步与补单。公司桌面与实际业务文件待验。
 
 ## 2026-12-14 月度下载与离线查看
 
