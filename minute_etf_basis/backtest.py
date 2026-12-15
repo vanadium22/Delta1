@@ -108,7 +108,11 @@ class Book:
             self.cycle_start = None
         return gross, exposure, marked
 
-    def session(self, day, stream, batches):
+    def net(self, code):
+        return sum(sign * sum(lot[1] for lot in lots)
+                   for (symbol, sign), lots in self.lots.items() if symbol == code)
+
+    def session(self, day, stream, batches, after_minute=None):
         fees, tax, slip = self.fees, self.tax, self.slippage
         self.peak = self.last_gross
         for t in TIMES:
@@ -116,6 +120,8 @@ class Book:
             execute(batches, self, t, bars, self.cfg)
             gross, exposure, marked = self.mark(day, t, bars)
             self.peak = max(self.peak, gross)
+            if after_minute:
+                after_minute(t)
         peak = self.peak
         future, etf = [v-old for v, old in zip(marked, self.marked)]
         self.marked, self.last_gross = marked, gross
@@ -199,6 +205,11 @@ def run_backtest(source, root, settings=None, *, through=None, progress=None):
         raise ValueError("以下指令日缺行情 " + ", ".join(instructions))
     if book.daily[-1]["日期"] != last:
         raise ValueError("估值结束日缺行情，请指定已下载交易日")
+    return results(book, orders, signals)
+
+
+def results(book, orders, signals):
+    cfg = book.cfg
     daily = pd.DataFrame(book.daily)
     stats = {"净损益": daily.净损益.sum(), "手续费": book.fees, "印花税": book.tax,
              "滑点成本": book.slippage, "已平周期": len(book.cycles),
@@ -209,7 +220,9 @@ def run_backtest(source, root, settings=None, *, through=None, progress=None):
         drawdown = daily[prefix+"回撤"] = 1-nav/nav.cummax().clip(lower=1)
         stats[prefix+"累计收益率"] = nav.iloc[-1]-1
         stats[prefix+"最大回撤"] = drawdown.max()
-    order_table = pd.DataFrame(orders)
+    order_table = pd.DataFrame(orders, columns=(
+        "日期 交易组 组键 标的 实际标的 方向 数量 开始 结束 算法 参与率 成交 快速成交 撤销 成交率 状态 末次限制"
+    ).split())
     stats["撤余订单数"] = int(order_table.撤销.gt(0).sum())
     return {"绩效": pd.DataFrame([stats]), "每日": daily, "订单": order_table,
             "成交": pd.DataFrame(book.fills, columns=FILL_COLUMNS),
@@ -226,6 +239,10 @@ def export_results(result, root):
         folder = Path(temp)/"result"
         folder.mkdir()
         for key, frame in result.items():
+            if key == "指令" and not frame.empty:
+                from .signals import write_signals
+                write_signals(frame, folder/"指令.csv")
+                continue
             frame.to_csv(folder/(key+".csv"), index=False, encoding="utf-8-sig")
         folder.rename(target)
     return target

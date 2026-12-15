@@ -9,6 +9,8 @@ import pandas as pd
 
 from .app_settings import output_directory
 from .backtest import Settings, export_results, run_backtest
+from .strategy import run_strategy
+from .strategy_ui import StrategyForm
 from .signals import EXAMPLE, normalize_signals, write_signals
 
 
@@ -37,21 +39,22 @@ class BacktestPanel(ttk.Frame):
         super().__init__(parent, padding=10)
         self.directory, self.events = directory, Queue()
         self.result, self.inputs = {}, {}
-        self.notice = tk.StringVar(value="选择一个或多个 CSV / Excel 文件。每行一腿，日期与交易组共同识别一组。")
+        self.notice = tk.StringVar(value="可在「00 策略」选择组合生成指令并回测，或导入 CSV / Excel 回放已有指令。")
         self.sync, self.fast = tk.BooleanVar(), tk.BooleanVar()
         self.end = tk.StringVar()
         bar = ttk.Frame(self)
         bar.pack(fill="x", pady=(0, 6))
         self.buttons = []
         for label, command in (("保存模板", self.template), ("导入指令", self.load),
-                               ("运行回测", self.run), ("导出结果", self.export)):
+                               ("回放指令", self.run), ("导出结果", self.export)):
             button = ttk.Button(bar, text=label, command=command)
             button.pack(side="left", padx=3)
             self.buttons.append(button)
         ttk.Label(bar, text="估值至（可选）").pack(side="left", padx=(12, 3))
         ttk.Entry(bar, width=12, textvariable=self.end).pack(side="left")
         ttk.Label(self, textvariable=self.notice, wraplength=750).pack(anchor="w", pady=4)
-        self.tabs = ttk.Notebook(self)
+        ttk.Style(self).configure("Results.TNotebook.Tab", padding=(7, 6))
+        self.tabs = ttk.Notebook(self, style="Results.TNotebook")
         self.tabs.pack(fill="both", expand=True)
         params = ttk.Frame(self.tabs, padding=14)
         self.tabs.add(params, text="参数")
@@ -74,8 +77,12 @@ class BacktestPanel(ttk.Frame):
         self.canvas = tk.Canvas(plot, background="white", height=220, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.draw)
+        self.form = StrategyForm(self.tabs, lambda: self.run(True))
+        self.tabs.add(self.form, text="00 策略")
+        self.buttons.append(self.form.button)
+        self.tabs.select(self.form)
         self.tables = {}
-        for name in ("指令", "绩效", "每日", "订单", "成交", "持仓", "周期"):
+        for name in ("指令", "绩效", "每日", "订单", "成交", "持仓", "周期", "组合", "分位", "初步信号", "决策"):
             tab = ttk.Frame(self.tabs)
             self.tabs.add(tab, text=name)
             tree = ttk.Treeview(tab, show="headings", height=8)
@@ -107,16 +114,20 @@ class BacktestPanel(ttk.Frame):
             return
         self.result = {"指令": data}
         self.refresh()
-        self.tabs.select(2)
+        self.tabs.select(3)
         self.notice.set(f"已加载 {len(data)} 条指令，{data.日期.min()} 至 {data.日期.max()}。请核对参数后运行。")
 
-    def run(self):
-        if "指令" not in self.result:
+    def run(self, automatic=False):
+        if not automatic and ("指令" not in self.result or self.result["指令"].empty):
             self.notice.set("请先导入指令。")
             return
         try:
             options = {k: int(self.inputs[k].get()) if scale == 1 else float(self.inputs[k].get())/scale
                        for k, _, scale in PARAMETERS}
+            plan = None
+            if automatic:
+                plan, limit = self.form.values()
+                options.update(quota=plan[3].initial_cash, etf_limit=limit, share_unit=100)
             cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get())
             root = output_directory(self.directory().strip())
         except (ValueError, OSError) as exc:
@@ -125,15 +136,20 @@ class BacktestPanel(ttk.Frame):
         for button in self.buttons:
             button.configure(state="disabled")
         self.notice.set("正在读取本地行情…")
-        self.result = {"指令": self.result["指令"]}
+        self.result = {} if automatic else {"指令": self.result["指令"]}
         self.refresh()
-        Thread(target=self.worker, args=(root, cfg, self.end.get().strip()), daemon=True).start()
+        Thread(target=self.worker, args=(root, cfg, self.end.get().strip(), plan), daemon=True).start()
         self.after(100, self.poll)
 
-    def worker(self, root, cfg, end):
+    def worker(self, root, cfg, end, plan):
+        def report(day):
+            self.events.put(("day", day))
+
         try:
-            result = run_backtest(self.result["指令"], root, cfg, through=end,
-                                  progress=lambda d: self.events.put(("day", d)))
+            if plan:
+                result = run_strategy(root, *plan, settings=cfg, progress=report)
+            else:
+                result = run_backtest(self.result["指令"], root, cfg, through=end, progress=report)
         except Exception as exc:
             self.events.put(("error", str(exc)))
         else:
@@ -147,7 +163,7 @@ class BacktestPanel(ttk.Frame):
                 self.after(100, self.poll)
                 return
             if kind == "day":
-                self.notice.set(f"正在撮合 {value}")
+                self.notice.set(f"回测进度 · {value}")
                 continue
             for button in self.buttons:
                 button.configure(state="normal")
@@ -157,7 +173,19 @@ class BacktestPanel(ttk.Frame):
                 self.root_path, self.result = value
                 self.refresh()
                 self.tabs.select(1)
-                self.notice.set("回测完成。各表预览前 2,000 行，导出包含全部记录及本次参数。")
+                warning = ""
+                if "组合" in self.result:
+                    params = self.result["参数"].iloc[0]
+                    for k, _, scale in PARAMETERS:
+                        if k in ("quota", "etf_limit", "share_unit"):
+                            self.inputs[k].set(f"{params[k]*scale:g}")
+                    if self.result["组合"]["临期未清"].any():
+                        warning = "有临期剩余仓位，请核对组合及订单。"
+                    elif self.result["分位"]["样本数"].eq(0).all():
+                        warning = "历史样本不足，未计算阈值。"
+                    elif self.result["指令"].empty:
+                        warning = "没有生成交易指令。"
+                self.notice.set(f"回测完成。{warning}初步信号只预览触发项，各表最多 2,000 行。导出包含全部记录。")
             return
 
     def export(self):
@@ -180,6 +208,8 @@ class BacktestPanel(ttk.Frame):
             for col in data:
                 tree.heading(col, text=col)
                 tree.column(col, width=max(105, len(col)*18), stretch=False)
+            if key == "初步信号" and not data.empty:
+                data = data.dropna(subset=["信号"])
             for row in data.head(2000).itertuples(index=False, name=None):
                 tree.insert("", "end", values=[display(k, v) for k, v in zip(data.columns, row)])
         if "绩效" in self.result:

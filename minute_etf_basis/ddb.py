@@ -33,22 +33,27 @@ def calendar_days(session, first, last):
     return sorted({pd.Timestamp(d).date() for d in rows.TRADE_DAYS.dropna()})
 
 
-def dates(session, now, requested=None):
+def dates(session, now, requested=None, *, calendar=None):
     latest = last_closed_date(now)
     end = requested or latest
     if end > latest:
         raise ValueError("请求日期尚未收盘")
-    available = calendar_days(session, end, end)
+    available = calendar_days(session, end, end if calendar is None else end + timedelta(days=35))
+    if calendar is not None:
+        calendar.update({str(a): str(b) for a, b in zip(available, available[1:])})
+        available = [d for d in available if d <= end]
     if len(available) < 2 or (requested and available[-1] != requested):
         raise ValueError("中金所交易日历缺少样本日或上一交易日")
     return available[-1], available[-2]
 
 
-def date_pairs(session, now, start, end):
+def date_pairs(session, now, start, end, *, calendar=None):
     latest = last_closed_date(now)
     if end > latest:
         raise ValueError("请求日期尚未收盘")
-    available = calendar_days(session, start, end)
+    available = calendar_days(session, start, end if calendar is None else end + timedelta(days=35))
+    if calendar is not None:
+        calendar.update({str(a): str(b) for a, b in zip(available, available[1:])})
     selected = [(day, available[i-1]) for i, day in enumerate(available) if i and start <= day <= end]
     if not selected:
         raise ValueError("所选范围没有已收盘交易日")

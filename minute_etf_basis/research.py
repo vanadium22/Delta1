@@ -57,7 +57,15 @@ def save_month(root, parts):
             temp.replace(path)
 
 
-def read_minutes(root, product, first, last, slot=None):
+def volume_columns(frame):
+    """Minute volume is already ETF shares or futures lots. No lot-size scaling."""
+    for col in ("future_volume", "etf_volume_shares"):
+        if col not in frame:
+            frame[col] = float("nan")
+    return frame
+
+
+def read_minutes(root, product, first, last, slot=None, *, columns=None):
     """Read local sessions inclusively, with Shanghai timestamps and unadjusted contracts."""
     root = output_directory(root)
     first, last = date.fromisoformat(str(first)), date.fromisoformat(str(last))
@@ -70,7 +78,8 @@ def read_minutes(root, product, first, last, slot=None):
     for period in pd.period_range(first, last, freq="M"):
         path = _path(root, product, str(period))
         if path.is_file():
-            parts.append(pd.read_parquet(path, engine="pyarrow", filters=filters))
+            part = pd.read_parquet(path, engine="pyarrow", filters=filters, columns=columns)
+            parts.append(volume_columns(part) if columns is None else part)
     if not parts:
         raise FileNotFoundError("所选范围没有本地分区，请先在 App 下载并处理")
     return pd.concat(parts, ignore_index=True)

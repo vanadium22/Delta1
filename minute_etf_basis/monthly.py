@@ -97,7 +97,7 @@ def query(client, key, symbols):
     return result
 
 
-def plan(records, pairs, client, progress):
+def plan(records, pairs, session, progress):
     states, missing = {}, []
     for day, previous in pairs:
         progress(f"核对 {day} 缺项")
@@ -117,7 +117,7 @@ def plan(records, pairs, client, progress):
             missing.append(day)
     if missing:
         progress("查询挂牌合约")
-        for day, mapping in listings(client.session, missing).items():
+        for day, mapping in listings(session().session, missing).items():
             quotes, _, reference = states[day]
             states[day] = quotes, mapping, reference
     requests, needs, closes = {}, {}, {}
@@ -151,17 +151,17 @@ def plan(records, pairs, client, progress):
     return states, requests, needs, closes
 
 
-def collect(client, pairs, records, progress):
-    states, requests, needs, closes = plan(records, pairs, client, progress)
+def collect(session, pairs, records, progress):
+    states, requests, needs, closes = plan(records, pairs, session, progress)
     progress("核对前收与净值")
-    nav = navs(client.session, needs, progress)
+    nav = navs(session().session, needs, progress) if any(needs.values()) else defaultdict(dict)
     groups = batches(requests)
     received = {}
     failure = None
     for i, (key, symbols) in enumerate(groups.items(), 1):
         try:
             progress(f"查询行情 {i}/{len(groups)}，{len(symbols)} 个标的")
-            received.update(query(client, key, symbols))
+            received.update(query(session(), key, symbols))
         except Exception as error:
             if not received:
                 raise
@@ -197,7 +197,7 @@ def collect(client, pairs, records, progress):
                     closes[previous][code] = (close.close.iloc[0], meta["source"])
         if failure and not any(a["downloaded_rows"] for a in audit.values()):
             continue
-        anchor = anchors(client, previous, day, reference, closes[previous], prefetched=nav[day])
+        anchor = anchors(None, previous, day, reference, closes[previous], prefetched=nav[day])
         basis = calculate(day, aligned, contracts, anchor)
         yield day, previous, pd.concat(raw, ignore_index=True), audit, basis, anchor
     if failure:

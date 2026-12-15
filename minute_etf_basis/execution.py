@@ -13,7 +13,7 @@ MULTIPLIER = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}
 @dataclass(frozen=True)
 class Settings:
     quota: float = 50_000_000
-    etf_limit: float = .30
+    etf_limit: float = .33
     sync: bool = False
     fast: bool = False
     fast_rate: float = .30

@@ -9,7 +9,7 @@ import pandas as pd
 
 from .app_settings import output_directory
 from .basis import PRODUCTS, TIMEZONE
-from .range_history import select_series
+from .liquidity import chart_data
 
 
 class BasisChart(ttk.Frame):
@@ -19,7 +19,7 @@ class BasisChart(ttk.Frame):
         self.events = Queue()
         self.points = None
         self.chart_title = ""
-        self.series = tk.StringVar(value="IF")
+        self.series = tk.StringVar(value="IF–510300")
         self.slot = tk.StringVar(value="00")
         self.spot = tk.StringVar(value="ETF 折算")
         self.units = tk.StringVar(value="点数")
@@ -29,7 +29,7 @@ class BasisChart(ttk.Frame):
         bar = ttk.Frame(self, style="Panel.TFrame")
         bar.pack(fill="x")
         for title, var, values, width in (
-            ("品种", self.series, tuple(PRODUCTS), 5),
+            ("组合", self.series, tuple(root+"–"+pair[1][:6] for root, pair in PRODUCTS.items()), 11),
             ("档位", self.slot, ("00", "01", "02", "03"), 5),
             ("基差", self.spot, ("ETF 折算", "现货指数"), 10),
             ("单位", self.units, ("点数", "年化 %"), 8),
@@ -45,6 +45,9 @@ class BasisChart(ttk.Frame):
         self.canvas = tk.Canvas(self, bg="white", highlightthickness=0, width=720, height=405)
         self.canvas.pack(fill="both", expand=True, pady=(14, 7))
         self.canvas.bind("<Configure>", self.draw)
+        self.canvas.bind("<Motion>", self.hover)
+        self.canvas.bind("<Leave>", self.clear_cursor)
+        self.caption = ""
         ttk.Label(self, textvariable=self.notice, style="Hint.TLabel", wraplength=760).pack(fill="x")
 
     def set_range(self, first, last):
@@ -66,7 +69,7 @@ class BasisChart(ttk.Frame):
         except (OSError, ValueError):
             self.notice.set("请先在下载页选择已有行情的本机保存目录。")
             return
-        name = self.series.get() + self.slot.get()
+        name = self.series.get()[:2] + self.slot.get()
         spot = "etf" if self.spot.get() == "ETF 折算" else "index"
         field = f"{spot}_annualized_pct" if self.units.get() == "年化 %" else f"{spot}_basis_points"
         label = f"{name}  {self.spot.get()}基差（{self.units.get()}）"
@@ -77,7 +80,7 @@ class BasisChart(ttk.Frame):
 
     def read(self, output, first, last, name, field, label):
         try:
-            frame = select_series(output, first, last, name, field)
+            frame = chart_data(output, first, last, name, field)
             frame["minute_end"] = pd.to_datetime(frame.minute_end, utc=True).dt.tz_convert(TIMEZONE)
             frame = frame.rename(columns={field: "value"}).sort_values("minute_end").reset_index(drop=True)
             frame["value"] = pd.to_numeric(frame.value, errors="coerce").replace(
@@ -103,7 +106,37 @@ class BasisChart(ttk.Frame):
         else:
             valid = frame.value.notna().sum()
             rolls = max(0, frame.contract.ne(frame.contract.shift()).sum() - 1)
-            self.notice.set(f"{valid:,} / {len(frame):,} 个有效分钟  ·  {rolls} 次换月  ·  末日合约 {frame.contract.iloc[-1]}")
+            self.caption = (f"{valid:,} / {len(frame):,} 个有效分钟  ·  {rolls} 次换月  ·  "
+                            f"末日合约 {frame.contract.iloc[-1]}  ·  移动鼠标核对价格与成交量")
+            self.notice.set(self.caption)
+
+    def clear_cursor(self, _event):
+        self.canvas.delete("cursor")
+        if self.points is not None and not self.points.empty:
+            self.notice.set(self.caption)
+
+    def hover(self, event):
+        self.canvas.delete("cursor")
+        frame = self.points
+        if frame is None or frame.empty:
+            return
+        width = self.canvas.winfo_width()-124
+        if width <= 0:
+            return
+        ratio = min(1, max(0, (event.x-72)/width))
+        i = round(ratio*(len(frame)-1))
+        x = 72 + i*width/max(1, len(frame)-1)
+        self.canvas.create_line(x, 24, x, self.canvas.winfo_height()-28,
+                                fill="#475569", dash=(3, 2), tags="cursor")
+        r = frame.iloc[i]
+
+        def fmt(value, digits=0):
+            return "—" if pd.isna(value) else f"{value:,.{digits}f}"
+
+        self.notice.set(f"{r.minute_end:%Y-%m-%d %H:%M}  {r.contract}  期货 {fmt(r.future_close, 2)}"
+                        f"  指数 {fmt(r.index_close, 2)}  ETF {fmt(r.etf_close, 3)}  基差 {fmt(r.value, 4)}"
+                        f"  |  ETF {fmt(r.etf_volume_shares)} 份  3日 {fmt(r.mean3, 1)}  30日 {fmt(r.mean30, 1)}"
+                        f"  期货 {fmt(r.future_volume)} 手")
 
     def draw(self, _event=None):
         canvas = self.canvas
@@ -113,49 +146,54 @@ class BasisChart(ttk.Frame):
         if frame is None or frame.empty or width < 160 or height < 120:
             canvas.create_text(width / 2, height / 2, text="选择范围后绘制本地分钟基差", fill="#506777")
             return
-        values = frame.value
-        if not values.notna().any():
-            canvas.create_text(width / 2, height / 2, text="所选范围内该口径暂无有效基差", fill="#506777")
-            return
-        x0, x1, y0, y1 = 62, width - 24, 36, height - 42
-        lower, upper = values.min(), values.max()
-        padding = (upper - lower) * 0.08 if upper > lower else max(abs(lower) * 0.05, 0.01)
-        lower, upper = lower - padding, upper + padding
+        left, right, bottom = 72, width-52, height-30
 
-        def x(position):
-            return x0 + position / max(1, len(frame) - 1) * (x1 - x0)
+        def x(index):
+            return left + index/max(1, len(frame)-1)*(right-left)
 
-        def y(value):
-            return y1 - (value - lower) / (upper - lower) * (y1 - y0)
-
-        canvas.create_text(x0, 12, text=self.chart_title, anchor="nw", fill="#182a3b")
-        for tick in range(5):
-            value = lower + (upper - lower) * tick / 4
-            yy = y(value)
-            canvas.create_line(x0, yy, x1, yy, fill="#e5ecf3")
-            canvas.create_text(x0 - 7, yy, text=f"{value:.3g}", anchor="e", fill="#506777")
-        if lower < 0 < upper:
-            canvas.create_line(x0, y(0), x1, y(0), fill="#a4b6c8", dash=(3, 3))
+        breaks = (frame.minute_end.diff().ne(pd.Timedelta(minutes=1))
+                  | frame.contract.ne(frame.contract.shift()))
+        panels = [(self.chart_title, [("value", "#205d9c")]),
+                  ("ETF 分钟量（份）", [("etf_volume_shares", "#18796b"), ("mean3", "#b95e16"),
+                                    ("mean30", "#7354ac")]),
+                  ("期货分钟量（手）", [("future_volume", "#396997")])]
+        for n, (title, lines) in enumerate(panels):
+            top, base = int(n*bottom/3)+22, int((n+1)*bottom/3)-5
+            canvas.create_text(left, top-12, text=title, anchor="w", fill=lines[0][1])
+            if n == 1:
+                for j, text in enumerate(("3 日同期均量", "30 日同期均量")):
+                    canvas.create_text(left+160+j*145, top-12, text=text, anchor="w", fill=lines[j+1][1])
+            block = frame[[key for key, _ in lines]]
+            lo, hi = (0 if n else block.min().min()), block.max().max()
+            if pd.isna(hi):
+                canvas.create_text(width/2, (top+base)/2, text="暂无有效数据", fill="#506777")
+                continue
+            if hi == lo:
+                hi += 1 if n else .01
+            def y(v):
+                return base - (v-lo)/(hi-lo)*(base-top)
+            for v in (lo, (lo+hi)/2, hi):
+                canvas.create_line(left, y(v), right, y(v), fill="#e5ecf3")
+                canvas.create_text(left-6, y(v), text=f"{v:.4g}", anchor="e", fill="#506777")
+            if lo < 0 < hi:
+                canvas.create_line(left, y(0), right, y(0), fill="#94a3b8", dash=(3, 3))
+            for key, color in lines:
+                values = frame[key]
+                valid = values.dropna()
+                for _, run in valid.groupby((breaks | values.shift().isna()).cumsum()):
+                    indices = downsample(run, max(4, round(len(run)/len(frame)*(right-left)*3)))
+                    coords = [(x(i), y(values.iloc[i])) for i in indices]
+                    if len(coords) == 1:
+                        px, py = coords[0]
+                        canvas.create_oval(px-1, py-1, px+1, py+1, fill=color, outline="")
+                    else:
+                        canvas.create_line(*coords, fill=color, width=1.3, tags="curve")
         one_day = frame.minute_end.dt.date.nunique() == 1
-        ticks = sorted({round(i * (len(frame) - 1) / 4) for i in range(5)})
-        for position in ticks:
-            xx = x(position)
-            timestamp = frame.minute_end.iloc[position]
-            label = timestamp.strftime("%H:%M" if one_day else "%m-%d %H:%M")
-            canvas.create_text(xx, y1 + 15, text=label, anchor="n", fill="#506777")
-        separated = (frame.minute_end.diff().ne(pd.Timedelta(minutes=1))
-                     | frame.contract.ne(frame.contract.shift()) | values.shift().isna())
-        for _, run in frame.loc[values.notna()].groupby(separated.cumsum()):
-            indices = downsample(run.value, max(4, round(len(run) / len(frame) * (x1 - x0) * 3)))
-            xy = [coordinate for i in indices for coordinate in (x(i), y(values.iloc[i]))]
-            if len(xy) == 2:
-                px, py = xy
-                canvas.create_oval(px - 2, py - 2, px + 2, py + 2, fill="#205d9c", outline="", tags="curve")
-            else:
-                canvas.create_line(*xy, width=1.6, fill="#205d9c", tags="curve")
-        for position in frame.index[frame.contract.ne(frame.contract.shift())][1:]:
-            xx = x(position)
-            canvas.create_line(xx, y0, xx, y1, fill="#9a6f36", dash=(3, 3), tags="roll")
+        for i in sorted({round(j*(len(frame)-1)/4) for j in range(5)}):
+            stamp = frame.minute_end.iloc[i].strftime("%H:%M" if one_day else "%m-%d %H:%M")
+            canvas.create_text(x(i), bottom+12, text=stamp, fill="#506777")
+        for i in frame.index[frame.contract.ne(frame.contract.shift())][1:]:
+            canvas.create_line(x(i), 22, x(i), bottom, fill="#9a6f36", dash=(3, 3), tags="roll")
 
 
 def downsample(values, cap):

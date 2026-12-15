@@ -83,14 +83,12 @@ def local_result(destination):
 
 def calendar_pairs(output, records, requested, session, now):
     first, last = requested
-    if not first:
-        return [dates(session().session, now)]
-    pairs = known_pairs(records, first, last)
+    pairs = known_pairs(records, first, last) if first else None
     if pairs:
         return pairs
     path = local_path(output / ".minute_etf_basis" / "calendar.json")
     windows = []
-    if path.is_file():
+    if first and path.is_file():
         try:
             windows = json.loads(path.read_text(encoding="utf8"))
             for start, end, saved in windows:
@@ -101,7 +99,17 @@ def calendar_pairs(output, records, requested, session, now):
                         return pairs
         except (ValueError, TypeError):
             windows = []
-    pairs = date_pairs(session().session, now, first, last)
+    schedule_path = local_path(path.with_name("next_session.json"))
+    try:
+        schedule = json.loads(schedule_path.read_text(encoding="utf8"))
+    except (FileNotFoundError, ValueError):
+        schedule = {}
+    if not first:
+        pairs = [dates(session().session, now, calendar=schedule)]
+        _atomic_bytes(schedule_path, json.dumps(schedule).encode())
+        return pairs
+    pairs = date_pairs(session().session, now, first, last, calendar=schedule)
+    _atomic_bytes(schedule_path, json.dumps(schedule).encode())
     retained = [w for w in windows if w[0] < str(first) or w[1] > str(last)]
     _atomic_bytes(path, json.dumps([[first, last, pairs], *retained], default=str).encode())
     return pairs
@@ -163,7 +171,7 @@ def run(settings, destination, requested, report, stopped):
                     reused += 1
                     done += 1
                 if pending:
-                    for sample in collect(session(), pending, records, stage):
+                    for sample in collect(session, pending, records, stage):
                         frame = sample[4]
                         validate_day(frame, sample[0], Daily.parse_contracts(contract_map(frame), sample[0]))
                         updates.append((frame, describe(sample)))

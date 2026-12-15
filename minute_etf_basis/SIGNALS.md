@@ -1,6 +1,6 @@
 # 每日交易指令 v1
 
-后续策略统一交付这套指令。每行是一条有明确数量的单腿订单。标准文件名为 `signals_YYYY-MM-DD.csv`，也可合并多个交易日。UTF-8 带 BOM，首行固定九列，无行号。App 可多选 CSV 或 XLSX，Python 也接受同列 DataFrame。Excel 使用首个工作表，首行就是字段名。可复制 [两日示例](signals_v1.csv) 后替换所有示例行。
+后续策略统一交付这套指令。[初步信号](FRONT_STRATEGY.md) 的日期、时间、期货、ETF、信号五列由策略生成。1、0、-1、NaN 分别代表多、减仓或平仓、空和不触发。交易决策负责由初步信号生成下列九列，禁止把 NaN 填为 0。每行是一条有明确数量的单腿订单。标准文件名为 `signals_YYYY-MM-DD.csv`，也可合并多个交易日。UTF-8 带 BOM，首行固定九列，无行号。App 可多选 CSV 或 XLSX，Python 也接受同列 DataFrame。Excel 使用首个工作表，首行就是字段名。可复制 [两日示例](signals_v1.csv) 后替换所有示例行。
 
 | 顺序 | 列名 | 约束 |
 |---|---|---|

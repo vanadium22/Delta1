@@ -74,7 +74,7 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(len(normalize_signals(path/"指令.csv")), 4)
 
     def test_speed_limit_and_cutoff(self):
-        result = self.simulate(leg("510300", "买入", 400, "14:55"), fast=True)
+        result = self.simulate(leg("510300", "买入", 400, "14:55"), fast=True, etf_limit=.30)
         fills = result["成交"]
         self.assertEqual(fills.分钟.tolist(), ["14:55", "14:56", "14:57"])
         self.assertEqual(result["订单"].快速成交.iloc[0], 60)
@@ -90,7 +90,7 @@ class BacktestTests(unittest.TestCase):
 
     def test_lunch_rounding_and_shared_volume(self):
         result = self.simulate(leg(size=5, start="11:30", end="13:01"),
-                               leg("510300", "买入", 20), leg("510300", "买入", 30, group="002"))
+                               leg("510300", "买入", 20), leg("510300", "买入", 30, group="002"), etf_limit=.30)
         self.assertEqual(result["成交"].数量.tolist(), [20, 10, 2, 3])
         self.assertEqual(result["成交"].分钟.tolist()[-2:], ["11:30", "13:01"])
 

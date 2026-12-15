@@ -248,9 +248,12 @@ def export_range(root, days, requested, reused, now, report):
     return destination, summary
 
 
-def select_series(root, first, last, series, field):
+def select_series(root, first, last, series, field, *, details=False):
     parts, covered = [], set()
     columns = ["minute_end", "contract", field]
+    if details:
+        columns += ["trade_date", "anchor_date", "etf_close", "future_close", "index_close",
+                    "etf_volume_shares", "future_volume"]
     try:
         cached = read_minutes(root, series[:2], first, last, series[2:])
     except FileNotFoundError:
@@ -264,10 +267,8 @@ def select_series(root, first, last, series, field):
         candidates = sorted(records, key=lambda record: bool(record.summary.get("complete")), reverse=True)
         for record in candidates:
             try:
-                frame = pd.read_csv(local_path(record.path / "minute_basis.csv"), dtype={"slot": str},
-                                    usecols=["minute_end", "trade_date", "product", "slot", "contract", field])
-                mask = frame.trade_date.eq(day.isoformat()) & (frame["product"] + frame.slot.str.zfill(2)).eq(series)
-                selected = frame.loc[mask, ["minute_end", "contract", field]]
+                frame = record.basis()
+                selected = frame.loc[frame.series.eq(series), columns]
             except (OSError, KeyError, AttributeError, TypeError, ValueError):
                 continue
             if not selected.empty:

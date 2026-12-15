@@ -103,6 +103,22 @@ class MonthlyTests(TestCase):
         self.assertEqual(local.summary["incomplete_sessions"], [])
         self.assertEqual(len(select_series(self.root, self.first, end, "IF00", "index_basis_points")), 960)
 
+    def test_legacy_etf_volume_missing_column_and_shared_slot_repair(self):
+        self.download(self.first, self.first)
+        path = self.root / "parquet/IF/2026/12/minutes.parquet"
+        frame = pd.read_parquet(path)
+        self.assertTrue(frame.etf_volume_shares.eq(100).all())
+        frame.loc[0, "etf_volume_shares"] = float("nan")
+        frame.to_parquet(path)
+        with patch("minute_etf_basis.app_download.connect", side_effect=AssertionError):
+            run(None, self.root, (self.first, self.first), Mock(), lambda: False)
+        self.assertTrue(pd.read_parquet(path).etf_volume_shares.eq(100).all())
+        self.market.queries.clear()
+        frame.drop(columns="etf_volume_shares").to_parquet(path)
+        self.download(self.first, self.first)
+        self.assertEqual([q[1] for q in self.market.queries], [["510300"]])
+        self.assertTrue(pd.read_parquet(path).etf_volume_shares.eq(100).all())
+
     def test_stop_after_spot_then_resume_only_missing(self):
         self.market.stop_after = 1
         with self.assertRaises(VPNCancelled):

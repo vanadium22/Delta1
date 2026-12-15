@@ -1,0 +1,153 @@
+"""Pure portfolio decision logic. No account, broker, file or GUI dependencies."""
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING
+from math import floor, isfinite
+
+import pandas as pd
+
+from .basis import PRODUCTS
+from .execution import MULTIPLIER
+from .liquidity import estimate
+from .signals import COLUMNS, TIMES, normalize_signals
+
+
+@dataclass(frozen=True)
+class Policy:
+    initial_cash: float = 100_000_000
+    initial_shares: int | None = None
+    order_cash: float = 100_000_000
+    lots: int | None = None
+    fraction: float = 1.
+    reduce: float = 1.
+    add: bool = False
+    forecast_rate: float = .33
+    open_algo: str = "TWAP"
+    close_algo: str = "TWAP"
+    open_rate: float = .10
+    close_rate: float = .10
+    open_minutes: int = 10
+    close_minutes: int = 10
+
+    def __post_init__(self):
+        if any(not isfinite(x) or x <= 0 for x in (self.initial_cash, self.order_cash)):
+            raise ValueError("底仓和单次金额须大于零")
+        if self.initial_shares is not None and (type(self.initial_shares) is not int
+                or self.initial_shares <= 0 or self.initial_shares % 100):
+            raise ValueError("底仓份额须为 100 的正整数倍")
+        if self.lots is not None and (type(self.lots) is not int or self.lots < 1):
+            raise ValueError("固定手数须为正整数")
+        if any(not 0 < n <= 1 for n in (self.fraction, self.reduce, self.forecast_rate)):
+            raise ValueError("信号比例、减仓比例、预计参与率须大于 0 且不超过 100%")
+        if not all(0 <= r <= 1 for r in (self.open_rate, self.close_rate)):
+            raise ValueError("GPercent 参与率须为 0% 至 100%")
+        if any(a not in ("TWAP", "GPercent") for a in (self.open_algo, self.close_algo)):
+            raise ValueError("执行算法无效")
+        if any(type(n) is not int or not 1 <= n <= 240 for n in (self.open_minutes, self.close_minutes)):
+            raise ValueError("交易分钟数须在 1 至 240 之间")
+
+    def base(self, price):
+        if self.initial_shares is not None:
+            return self.initial_shares
+        shares = round_shares(Decimal(str(self.initial_cash)) / Decimal(str(price)))
+        if shares <= 0:
+            raise ValueError("底仓金额不足 100 份")
+        return shares
+
+
+def round_shares(quantity):
+    return int((Decimal(str(quantity)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))*100
+
+
+@dataclass(frozen=True)
+class Position:
+    base: int
+    shares: int  # Actual ETF inventory, including the original holding.
+    futures: int  # Signed lots in the specified actual contract.
+    traded: int = 0  # ETF direction today: +1 bought, -1 sold, 0 neither.
+    pending: bool = False
+
+
+@dataclass(frozen=True)
+class Decision:
+    rows: tuple = ()
+    reason: str = ""
+
+    def orders(self):
+        data = pd.DataFrame(self.rows, columns=COLUMNS)
+        return normalize_signals(data) if self.rows else data
+
+
+def decide(policy, position, *, day, minute, contract, signal, index_price, etf_price,
+           profile, group, restricted=False, force=False):
+    """Evaluate after minute close. Supply a snapshot of confirmed fills and open orders."""
+    p = position
+    root = contract[:2]
+    etf = PRODUCTS[root][1][:6]
+    if not (0 <= p.shares <= 2*p.base and p.base > 0 and p.traded in (-1, 0, 1)
+            and p.base % 100 == 0 and p.shares % 100 == 0):
+        raise ValueError("ETF 实际持仓或日内方向异常")
+    if force:
+        signal = 0
+    if pd.isna(signal):
+        return Decision(reason="无信号")
+    if signal not in (-1, 0, 1):
+        raise ValueError("未知初步信号")
+    start = TIMES.index(minute)+1
+    if start >= len(TIMES):
+        return Decision(reason="当日已收盘")
+    if p.pending:
+        return Decision(reason="已有在途订单")
+    deviation = p.shares-p.base
+    direction = (1 if p.futures > 0 else -1) if p.futures else (
+        -1 if deviation > 0 else 1 if deviation < 0 else 0)
+    closing = signal == 0 or signal*direction < 0
+    if closing:
+        if not direction:
+            return Decision(reason="已回到底仓")
+        # A reverse signal can at most return to neutral, never cross it in one step.
+        ratio = 1. if force else policy.reduce if signal == 0 else policy.fraction
+        lots = min(abs(p.futures), max(1, floor(abs(p.futures)*ratio + .5))) if p.futures else 0
+        fraction = lots/abs(p.futures) if p.futures else ratio
+        qty = min(abs(deviation), max(100, round_shares(abs(deviation)*fraction))) if deviation else 0
+        side = "卖平" if p.futures > 0 else "买平"
+        move = -1 if deviation > 0 else 1 if deviation < 0 else direction
+        algo, rate, minutes = policy.close_algo, policy.close_rate, policy.close_minutes
+    else:
+        if restricted:
+            return Decision(reason="临期禁止开仓或加仓")
+        if direction and not policy.add:
+            return Decision(reason="已有同向仓位")
+        if any(pd.isna(v) or not 0 < v < float("inf") for v in (index_price, etf_price)):
+            return Decision(reason="缺指数或 ETF 价格")
+        move = -int(signal)
+        room = p.shares if move < 0 else 2*p.base-p.shares
+        nominal = Decimal(str(index_price)) * MULTIPLIER[root]
+        per_lot = nominal / Decimal(str(etf_price))
+        target = policy.lots or Decimal(str(policy.order_cash))/nominal
+        lots = int(Decimal(target)*Decimal(str(policy.fraction)))
+        # Both limits matter after independent partial fills.
+        def capacity(shares):
+            # Exactly halfway rounds upward and would exceed available shares.
+            return int(((shares+50)/per_lot).to_integral_value(rounding=ROUND_CEILING))-1
+
+        lots = min(lots, capacity(room), capacity(p.base)-abs(p.futures))
+        if lots < 1:
+            return Decision(reason="额度或可用底仓不足一手")
+        qty = round_shares(per_lot*lots)
+        if not 0 < qty <= room:
+            return Decision(reason="ETF 可用份额不足")
+        side = "买开" if signal == 1 else "卖开"
+        algo, rate, minutes = policy.open_algo, policy.open_rate, policy.open_minutes
+    if p.traded and move != p.traded:
+        return Decision(reason="ETF 日内反向，两腿作废")
+    if algo == "TWAP":
+        end, reason = estimate(profile, start, qty, policy.forecast_rate, minutes)
+        rate = None
+    else:
+        end, reason = min(len(TIMES)-1, start+minutes-1), "GPercent"
+    rows = []
+    for code, action, size in ((contract.removesuffix(".CFE"), side, lots),
+                               (etf, "买入" if move > 0 else "卖出", qty)):
+        if size:
+            rows.append((day, group, code, action, size, TIMES[start], TIMES[end], algo, rate))
+    return Decision(tuple(rows), reason)

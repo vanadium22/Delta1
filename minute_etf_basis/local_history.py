@@ -8,7 +8,7 @@ from dashboard.marketdata.bars import _atomic_bytes
 from .app_settings import local_path
 from .basis import PRODUCTS, align, minute_labels
 from .range_history import Daily, catalog
-from .research import _path, save_month, validate_day
+from .research import _path, save_month, validate_day, volume_columns
 from .sample import contract_map, summarize
 
 
@@ -22,7 +22,11 @@ def sources(frame, audit):
     quotes = {}
     for product, rows in frame.groupby("product"):
         index, etf = PRODUCTS[product]
-        spot = rows.sort_values("slot").drop_duplicates("minute_end")
+        shared = rows.groupby("minute_end", sort=False)
+        for col in ("index_close", "etf_close", "etf_volume_shares"):
+            if shared[col].nunique().gt(1).any():
+                raise ValueError(f"{product} 同一分钟四档的 {col} 数据冲突")
+        spot = shared[["trade_date", "index_close", "etf_close", "etf_volume_shares"]].first().reset_index()
         legs = [(index, spot, "index_close", None), (etf, spot, "etf_close", "etf_volume_shares")]
         legs.extend((code, group, "future_close", "future_volume") for code, group in rows.groupby("contract"))
         for code, group, price, volume in legs:
@@ -42,7 +46,7 @@ def sources(frame, audit):
 
 class Partition(Daily):
     def basis(self):
-        return pd.concat([pd.read_parquet(path, filters=[("trade_date", "=", str(self.day))])
+        return pd.concat([volume_columns(pd.read_parquet(path, filters=[("trade_date", "=", str(self.day))]))
                           for path in files(self.path, str(self.day)[:7])], ignore_index=True)
 
     def complete(self):
@@ -83,7 +87,7 @@ def describe(sample):
 
 
 def rebuild(root, month):
-    parts = [pd.read_parquet(p) for p in files(root, month)]
+    parts = [volume_columns(pd.read_parquet(p)) for p in files(root, month)]
     entries = {}
     for key, frame in pd.concat(parts, ignore_index=True).groupby("trade_date"):
         day = date.fromisoformat(key)
@@ -94,6 +98,8 @@ def rebuild(root, month):
         reference = frame.drop_duplicates("product").set_index("product")[
             ["anchor_date", "index_anchor_close", "etf_unit_nav", "etf_scale"]].to_dict("index")
         summary = describe((day, previous, pd.concat(quotes.values()), audit, frame, reference))
+        if frame[["future_volume", "etf_volume_shares", "index_close", "etf_close"]].isna().any().any():
+            summary["complete"] = False
         try:
             validate_day(frame, day, Daily.parse_contracts(contract_map(frame), day))
         except ValueError:
