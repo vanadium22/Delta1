@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="106" viewBox="0 0 980 106" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<title>ETF 与股指期货基差策略流程</title>
+<rect width="980" height="106" rx="10" fill="#f1f5f9"/>
+<text x="16" y="29" font-size="20" font-weight="bold" fill="#163451">ETF 与股指期货基差策略</text>
+<rect x="16" y="43" width="164" height="47" rx="8" fill="#214569"/>
+<text x="98" y="73" text-anchor="middle" fill="white" font-size="18">分钟行情规整</text>
+<path d="M186 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
+<rect x="212" y="43" width="164" height="47" rx="8" fill="#235581"/>
+<text x="294" y="73" text-anchor="middle" fill="white" font-size="18">基差分位信号</text>
+<path d="M382 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
+<rect x="408" y="43" width="164" height="47" rx="8" fill="#236782"/>
+<text x="490" y="73" text-anchor="middle" fill="white" font-size="18">底仓与下单决策</text>
+<path d="M578 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
+<rect x="604" y="43" width="164" height="47" rx="8" fill="#197473"/>
+<text x="686" y="73" text-anchor="middle" fill="white" font-size="18">双腿分时成交</text>
+<path d="M774 66h19m-7 -7 7 7 -7 7" fill="none" stroke="#476580" stroke-width="2.5"/>
+<rect x="800" y="43" width="164" height="47" rx="8" fill="#10665E"/>
+<text x="882" y="73" text-anchor="middle" fill="white" font-size="18">回测收益评价</text>
+</svg>
