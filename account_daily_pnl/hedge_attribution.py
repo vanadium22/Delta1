@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import date
 from decimal import Decimal
 import json
+import re
 
 from shared_data.io import atomic_json
 
@@ -12,13 +13,14 @@ from .index_positions import decimal_value
 from .ledger import Ledger, NO_POSITION, POSITIONS, STRATEGY_ACCOUNT, ZERO, net, position_value, total
 from .sources import read_source
 from .supplemental import ETF_CANDIDATE, classifications
-from .swap_business import METRICS
+from .swap_business import METRICS, historical_cover
 
 
 PENDING = "unassigned"
 BUCKETS = (*METRICS, PENDING)
 NAMES = {**METRICS, PENDING: "待归属"}
 CENT = Decimal("0.01")
+STOCK = re.compile(r"(?:6\d{5}\.SH|[03]\d{5}\.SZ|(?:[48]\d{5}|92\d{4})\.BJ)")
 
 
 def eligible_events(root, entry, day):
@@ -57,15 +59,20 @@ def cash_days(root, days, facts, entries, config, no_wind):
             account, code, ol, os, cl, cs, prior, close, factor = (row[i] for i in columns)
             if account != STRATEGY_ACCOUNT:
                 continue
-            opening = ol - os - net(frame["legacy_before"].get(code, NO_POSITION))
-            closing = cl - cs - net(frame["legacy_after"].get(code, NO_POSITION))
-            if not (opening or closing or code in events or code in reference):
+            bottom = net(frame["legacy_before"].get(code, NO_POSITION))
+            remaining = net(frame["legacy_after"].get(code, NO_POSITION))
+            opening, closing = ol - os - bottom, cl - cs - remaining
+            stock = STOCK.fullmatch(code) and (bottom or remaining)
+            if not (opening or closing or stock or code in events or code in reference):
                 continue
             if ETF_CANDIDATE.fullmatch(code):
                 candidates.add(code)
             info[code] = {"open": opening * factor, "close": closing * factor, "prior": prior, "price": close,
                           "pnl": reference.get(code, ZERO),
                           "events": [{**event, "quantity": event["quantity"] * factor} for event in events.get(code, [])]}
+            if stock:
+                info[code].update(legacy_open=bottom * factor, legacy_close=remaining * factor,
+                                  legacy_cash=frame["legacy_cash"].get(code, ZERO))
     classified = classifications(root, candidates, config, no_wind)
     for day, codes in result.items():
         for code in codes.keys() & candidates:
@@ -134,10 +141,27 @@ def exposure_units(snapshot, code):
     return {g: decimal_value(v) for g, v in snapshot.get(code, {}).get("units", {}).items()}
 
 
+def historical_allocations(otc, active, legacy):
+    # Pending lots limit physical availability but never receive business P&L.
+    net_otc = sum(otc.values(), ZERO)
+    cover = historical_cover(net_otc, sum(active.values(), ZERO), legacy)
+    if not cover:
+        return {}
+    gaps = {g: otc.get(g, ZERO) + active.get(g, ZERO) for g in METRICS}
+    business_gap = sum(gaps.values(), ZERO)
+    if business_gap * cover >= ZERO:
+        return {}
+    if abs(cover) > abs(business_gap):
+        cover = -business_gap
+    return split(cover, {g: q for g, q in gaps.items() if q * cover < ZERO})
+
+
 def attribution_day(day, before, after, account, state, rebase):
     symbols, fills, next_state = [], [], {}
     by_group = dict.fromkeys(BUCKETS, ZERO)
     overnight = dict.fromkeys(BUCKETS, ZERO)
+    historical = dict.fromkeys(BUCKETS, ZERO)
+    audit = {}
     control = ZERO
     for code in sorted(before.keys() | after.keys() | account.keys() | state.keys()):
         old_otc, otc = exposure_units(before, code), exposure_units(after, code)
@@ -192,25 +216,43 @@ def attribution_day(day, before, after, account, state, rebase):
                               event.get("raw_qty")))
         if abs(sum(owned.values(), ZERO) - qty) > Decimal("0.000001"):
             raise ValueError(f"{code} 逐笔归属数量与 2602 收盘数量不符")
+        bottom, remaining = cash.get("legacy_open", ZERO), cash.get("legacy_close", ZERO)
+        carried = historical_allocations(old_otc, start, bottom)
+        matched = historical_allocations(otc, owned, remaining)
+        excluded = remaining - sum(matched.values(), ZERO)
+        legacy_cash = cash.get("legacy_cash", ZERO)
+        if carried and (previous is None or (remaining and close is None)):
+            raise ValueError(f"{code} 历史对冲仓缺价，待补场内或互换估值")
         symbol_pnl = ZERO
         for g in BUCKETS:
             op, end = start.get(g, ZERO), owned[g]
-            old_exposure, exposure = old_otc.get(g, ZERO) + op, otc.get(g, ZERO) + end
+            h0, h1 = carried.get(g, ZERO), matched.get(g, ZERO)
+            old_exposure, exposure = old_otc.get(g, ZERO) + op + h0, otc.get(g, ZERO) + end + h1
             if abs(old_exposure) < Decimal("0.000001"):
                 old_exposure = ZERO
             if abs(exposure) < Decimal("0.000001"):
                 exposure = ZERO
-            if not (op or end or g in movements or g in old_otc or g in otc):
+            if not (op or end or h0 or h1 or g in movements or g in old_otc or g in otc):
                 continue
             opening, closing = position_value(op, previous, 1), position_value(end, close, 1)
             pnl = None if opening is None or closing is None else closing - opening + movements[g]
             exposure_pnl = ZERO if not old_exposure else (
                 old_exposure * (close - previous) if close is not None and previous is not None else None)
             symbol_pnl = total([symbol_pnl, pnl])
+            # Only opening ownership earns today's return. Changes of use at the
+            # close have no execution cash and cannot create retroactive profit.
+            paid = legacy_cash * h0 / bottom if h0 else ZERO
+            held = remaining * h0 / bottom if h0 else ZERO
+            history = held * (close or ZERO) - h0 * (previous or ZERO) + paid
+            historical[g] += history
+            if bottom or remaining or qty:
+                audit.setdefault(code, {})[g] = (qty + remaining, remaining, excluded, h0, h1,
+                                                 held - h1, paid, history)
+            pnl = total([pnl, history])
             by_group[g] = total([by_group[g], pnl])
             overnight[g] = total([overnight[g], exposure_pnl])
-            symbols.append((day, code, NAMES[g], old_otc.get(g, ZERO), otc.get(g, ZERO), op, end,
-                            old_exposure, exposure, previous, close, movements[g], pnl, exposure_pnl,
+            symbols.append((day, code, NAMES[g], old_otc.get(g, ZERO), otc.get(g, ZERO), op + h0, end + h1,
+                            old_exposure, exposure, previous, close, movements[g] + paid, pnl, exposure_pnl,
                             estimates.get(g, ZERO)))
         expected = cash.get("pnl", ZERO)
         if symbol_pnl is None or expected is None or abs(symbol_pnl - expected) >= CENT / 2:
@@ -218,10 +260,10 @@ def attribution_day(day, before, after, account, state, rebase):
         control += expected
         if any(owned.values()):
             next_state[code] = [{g: q for g, q in owned.items() if q}, {g: q for g, q in estimates.items() if q}]
-    if abs(sum(by_group.values(), ZERO) - control) >= CENT / 2:
-        raise ValueError("三组归属的合计收益与 2602 当日净收益不符")
+    if abs(sum(by_group.values(), ZERO) - sum(historical.values(), ZERO) - control) >= CENT / 2:
+        raise ValueError("三组归属扣除历史对冲收益后与 2602 当日净收益不符")
     return {"state": next_state, "symbols": symbols, "fills": fills, "cash": by_group,
-            "exposure_pnl": overnight, "control": control}
+            "exposure_pnl": overnight, "control": control, "historical": historical, "audit": audit}
 
 
 PRICE_COLUMNS = ("业务间对冲补回", "剩余敞口损益划转", "其中剩余敞口损益（多头业务）")
@@ -311,7 +353,7 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
             status = "此前有未归属的流水，待补档后从原归属续算"
         elif old is not None and current is not None and cash is not None:
             fresh = state is None
-            fingerprint = digest([4, prev, day, old, current, cash, state])
+            fingerprint = digest([5, prev, day, old, current, cash, state])
             path = cache_root / f"{day}.json"
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"), object_hook=decode)
@@ -338,7 +380,9 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                     if pnl:
                         contributions[g].append((row[1], pnl))
                     if show:
-                        symbols.append((*row, asset, pnl, *adj, *closing_detail(row, offsets, pending)))
+                        details = result["audit"].get(row[1], {}).get(g, (ZERO,) * 8)
+                        symbols.append((*row, asset, pnl, *adj, *details,
+                                        *closing_detail(row, offsets, pending)))
                 if show:
                     fills.extend(result["fills"])
                 status = "期初按前收敞口估算" if fresh and any(row[5] for row in result["symbols"]) else ""
@@ -378,14 +422,17 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                           result["control"] if result and g == PENDING else None,
                           " ".join(filter(None, (issue, status.strip(), trace[day]["notes"].get(g)))),
                           asset, interest, total([asset, cash_value, *adj[:2]]), *shown_adj,
-                          top_moves(contributions[g]), top_moves(drivers)))
+                          top_moves(contributions[g]), top_moves(drivers),
+                          result["historical"][g] if result else None))
     table_data = [
         ("业务归属日汇总", ("交易日", "业务", "场外四项收益", "2602归属收益", "合计实际收益",
          "其中隔夜敞口价格收益", "2602账户对照总收益", "状态", "场外资产收益", "场外利率收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS,
-         "标的净收益前三（万元）", "对冲补回前三（万元）"), daily),
+         "标的净收益前三（万元）", "对冲补回前三（万元）", "其中历史对冲仓收益"), daily),
         ("业务敞口明细", ("交易日", "标的", "业务", "期初场外净数量", "期末场外净数量", "2602期初数量", "2602期末数量",
          "期初净敞口", "期末原始净敞口", "昨收", "收盘", "实际净现金流", "2602归属收益", "其中隔夜敞口价格收益", "剩余期初估算数量",
-         "场外资产收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS, *CLOSING_COLUMNS), symbols),
+         "场外资产收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS,
+         "2602期末纳入实仓（标的）", "期末剩余底仓（标的）", "期末未匹配底仓（标的）", "期初历史对冲仓",
+         "期末历史对冲仓", "收盘转出历史仓净数量", "其中历史仓净现金流", "其中历史对冲仓收益", *CLOSING_COLUMNS), symbols),
         ("2602逐笔归属", ("交易日", "标的", "流水ID", "成交时间", "类型", "业务", "归属数量", "成交价", "含费净现金流",
          "场外收盘对应目标", "分配前归属数量", "分配后归属数量", "分配前尚需对冲", "原成交方向", "原开平", "原流水数量"), fills)]
     tables = [(name, columns, [(date.fromisoformat(day), *row) for day, *row in rows]) for name, columns, rows in table_data]

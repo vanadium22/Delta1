@@ -31,6 +31,84 @@ def cash(opening, closing, previous, close, events):
 
 
 class HedgeAttributionTests(unittest.TestCase):
+    def test_legacy_coverage_before_transfers_and_account_control(self):
+        prev, day = days = ["2026-11-30", "2026-12-01"]
+        account = cash(0, 0, 10, 12, [])
+        account[CODE].update(legacy_open=D(50), legacy_close=D(50))
+        trace = {d: {"exposure": snap(-130, 100, price), "notes": {},
+                     "asset_pnl": {CODE: {LEND: "-260", CLIENT: "200"}}}
+                 for d, price in zip(days, [10, 12])}
+        amounts = {LEND: {day: D(-257)}, CLIENT: {day: D(205)}}
+        with TemporaryDirectory() as temp:
+            args = (days, day, trace, amounts, {day: account}, Path(temp))
+            combined, tables = attribute(*args)
+            self.assertEqual([combined[g][day] for g in (LEND, CLIENT)], [3, 5])
+            daily = tables[0][2]
+            self.assertEqual(sum(r[3] - r[-1] for r in daily), daily[-1][6])
+            self.assertEqual(daily[0][-1], 60)
+            _, cols, rows = tables[1]
+            self.assertEqual([r[cols.index("对冲后剩余敞口数量")] for r in rows], [0, 0])
+            self.assertEqual(rows[0][cols.index("期末未匹配底仓（标的）")], 20)
+            account[CODE].update(legacy_open=D(20), legacy_close=D(20))
+            revised, _ = attribute(*args)
+            self.assertEqual(revised[CLIENT][day], -15)
+
+    def test_legacy_match_changes_at_close_and_carries_without_lookahead(self):
+        account = cash(0, 0, 10, 12, [])
+        account[CODE].update(legacy_open=D(100), legacy_close=D(100))
+        a = attribution_day("2026-12-01", snap(40, 0, 10), snap(-60, -20, 12), account, {}, True)
+        self.assertEqual(a["historical"][LEND], 0)
+        self.assertEqual([r[6] for r in a["symbols"]], [60, 20])
+        account[CODE].update(prior=D(12), price=D(13))
+        b = attribution_day("2026-12-02", snap(-60, -20, 12), {}, account, a["state"], False)
+        self.assertEqual(b["historical"], {LEND: 60, CLIENT: 20, PENDING: 0})
+        self.assertTrue(all(r[6] == r[7] == 0 for r in b["symbols"]))
+
+    def test_legacy_partial_sale_bonus_dividend_and_fees(self):
+        # Half of the opening lot hedges swaps. Sell 20 at 11, fee 2,
+        # receive 8 bonus shares and 10 cash. Re-match 30 at the close.
+        account = cash(0, 0, 10, 12, [])
+        account[CODE].update(legacy_open=D(100), legacy_close=D(88), legacy_cash=D(228))
+        result = attribution_day("2026-12-01", snap(-50, 0, 10), snap(-30, 0, 12), account, {}, True)
+        self.assertEqual(result["audit"][CODE][LEND], (88, 88, 58, 50, 30, 14, 114, 142))
+        self.assertEqual(result["cash"][LEND], 142)
+        self.assertEqual(result["control"], 0)
+
+    def test_existing_holdings_limit_legacy_and_missing_price_is_flagged(self):
+        account = cash(30, 30, 10, 12, [])
+        account[CODE].update(legacy_open=D(100), legacy_close=D(100))
+        result = attribution_day("2026-12-01", snap(-50, 0, 10), snap(-50, 0, 12), account, {}, True)
+        self.assertEqual((result["control"], result["historical"][LEND], result["cash"][LEND]), (60, 40, 100))
+        self.assertEqual(result["state"][CODE][0], {LEND: 30})
+        account[CODE]["price"] = None
+        with self.assertRaisesRegex(ValueError, "历史对冲仓缺价"):
+            attribution_day("2026-12-01", snap(-50, 0, 10), {}, account, {}, True)
+
+    def test_legacy_only_stock_survives_cash_days_but_not_funds(self):
+        prev, day = "2025-12-31", "2026-01-05"
+        baseline = {"day": prev, "positions": [{"account": "2602", "code": code, "side": "long",
+                    "quantity": 20, "price": 10} for code in (CODE, "510300.SH")], "equity_candidates": {}}
+        ledger = Ledger(baseline)
+        frame = ledger.advance(day, prev, [])
+        funding = {key: {} for key in ("opening", "equity", "movements", "confirmed_through", "weighted")}
+        prices = {(day, code): (D(12), "sample") for code in (CODE, "510300.SH")}
+        overview, detail, _ = report(frame, ledger, baseline, prices, funding)
+        with TemporaryDirectory() as temp:
+            data = cash_days(Path(temp), [day], {day: {"rows": overview, "detail": detail}},
+                             {day: {"frame": pack_day(frame)}}, {}, True)[day]
+        self.assertEqual(set(data), {CODE})
+        result = attribution_day(day, snap(-20, 0, 10), snap(-20, 0, 12), data, {}, True)
+        self.assertEqual(result["cash"][LEND], 40)
+        self.assertEqual(result["control"], 0)
+
+    def test_legacy_short_closed_today_preserves_execution_cash(self):
+        account = cash(0, 0, 10, 12, [])
+        account[CODE].update(legacy_open=D(-100), legacy_close=D(0), legacy_cash=D(-1102))
+        result = attribution_day("2026-12-01", snap(100, 0, 10), {}, account, {}, True)
+        self.assertEqual(result["cash"][LEND], -102)
+        self.assertEqual(result["symbols"][0][5:9], (-100, 0, 0, 0))
+        self.assertEqual(result["symbols"][0][11], -1102)
+
     def test_opening_buy_does_not_unwind_another_business_short(self):
         before, after = snap(100, 0, 10), snap(0, -100, 12)
         state = {CODE: [{LEND: D(-100)}, {}]}

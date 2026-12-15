@@ -235,7 +235,7 @@ class ContractAudit:
                             computed.append(self.contract_row(date_cell, previous_day, business, part, line, meta, note))
                     for code, quantity, pnl in self.cash_hedges[day, group]:
                         computed.append((date_cell, business, "2602场内对冲", None, code, None, None, None, quantity,
-                                         pnl, *(None,) * 9, "按标的归属，详见2602逐笔归属", None))
+                                         pnl, *(None,) * 9, "含历史对冲仓，见业务敞口明细及2602逐笔归属", None))
                     for code, field, amount in self.transfers[group]:
                         computed.append((date_cell, business, field, None, code, *(None,) * 4, amount,
                                          *(None,) * 9, "缺价待核" if amount is None else "见业务敞口明细", None))

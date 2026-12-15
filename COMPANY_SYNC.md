@@ -23,6 +23,8 @@
 
 ## 最近发布
 
+- 2026-12-15 账户收益统计按净缺口恢复年末股票历史对冲，账户对照保留扣底仓。更新后运行「收益统计.cmd」，核对历史仓收益和剩余敞口。[收益统计交接](account_daily_pnl/PROJECT_HANDOFF.md)
+
 - 2026-12-15 分钟基差增加[连续 00 组合策略](minute_etf_basis/FRONT_STRATEGY.md)，走势显示原始成交量及历史均量，按实际底仓生成标准指令。
 
 - 2026-12-15 分钟基差增加 Python 与 App 回测，交易组按日期区分，后续信号统一使用[每日指令 v1](minute_etf_basis/SIGNALS.md)。

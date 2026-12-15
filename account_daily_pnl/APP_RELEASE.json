@@ -1,6 +1,7 @@
 {
   "module": "account_daily_pnl",
-  "release_date": "2026-12-14",
+  "release_date": "2026-12-15",
+  "historical_stock_hedge": {"account": "2602", "match": "opposite_residual_capped", "pnl": "opening_share", "attribution_cache_version": 5},
   "release_stage": "company-acceptance",
   "performance_outputs": ["逐交易日统计.xlsx", "历史至今_账户收益.png", "目标年_账户收益.png"],
   "baseline": "2025-12-29",

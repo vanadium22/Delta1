@@ -221,6 +221,15 @@ def cached_snapshot(source, target):
     return records, issues, counts, exposure, moved, legs
 
 
+def historical_cover(otc, active, legacy):
+    """Signed stock cover, limited by both the OTC side and the remaining net gap."""
+    gap = otc + active
+    if legacy * otc >= ZERO or legacy * gap >= ZERO:
+        return ZERO
+    size = min(abs(legacy), abs(otc), abs(gap))
+    return size if legacy > ZERO else -size
+
+
 def restore_fof(records, legs, exposure, counts, cash, side, prior):
     """Match whole contracts without changing the archived exposure or the 2602 ledger."""
     matched, pending = {}, []
@@ -277,11 +286,14 @@ def restore_fof(records, legs, exposure, counts, cash, side, prior):
         # Across dates require the entire unmatched block to cancel the account-inclusive gap.
         account = cash.get(code, {}) if cash is not None else {}
         hedge = decimal_value(account.get(side, ZERO))
+        net_otc = sum(map(decimal_value, positions.values()), ZERO)
+        if hedge is not None:
+            hedge += historical_cover(net_otc, hedge, account.get("legacy_" + side, ZERO))
         qty = sum(n for _, n in remaining)
         owners = [g for g, n in positions.items() if decimal_value(n) * qty < 0]
         if (cash is not None and not account.get("issue") and hedge is not None and len(owners) == 1
                 and all(n * qty > 0 for _, n in remaining)
-                and sum(map(decimal_value, positions.values()), ZERO) + hedge + qty == ZERO):
+                and net_otc + hedge + qty == ZERO):
             for key, units in remaining:
                 include(key, owners[0], units, "财通跨日整笔补足含2602净缺口")
         else:

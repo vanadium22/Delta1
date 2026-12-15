@@ -90,6 +90,12 @@ class SwapBusinessTests(unittest.TestCase):
         values, trace = daily_changes(days, day, sources, self.cache, accounts=accounts)
         self.assertEqual(values["lending"][day], 3)
         self.assertEqual(trace[day]["fof_pending"], ["600002.SH"])
+        accounts[day]["600002.SH"]["legacy_close"] = Decimal(1)
+        _, trace = daily_changes(days, day, sources, self.cache, accounts=accounts)
+        self.assertEqual(trace[day]["exposure"]["600002.SH"]["units"], {"lending": "-5"})
+        accounts[day]["600002.SH"]["legacy_close"] = Decimal(11)
+        _, trace = daily_changes(days, day, sources, self.cache, accounts=accounts)
+        self.assertEqual(trace[day]["fof_pending"], ["600002.SH"])
 
     def test_fof_does_not_guess_between_two_equal_opposite_candidates(self):
         day = "2026-12-10"
