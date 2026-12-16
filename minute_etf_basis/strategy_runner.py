@@ -1,5 +1,6 @@
 """Trusted, self-contained local strategies. Only five-column intentions are cached."""
 from datetime import date
+from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -14,10 +15,11 @@ from .app_settings import local_path, output_directory
 from .liquidity import history_start
 from .research import read_minutes
 from .signals import TIMES, normalize_intents
-from .strategy import run_intents
+from .strategy import BatchStrategy, run_intents
 
 
 DIRECTORY = Path(__file__).with_name("strategy")
+BATCH = {"04_IC只卖基差_分批": "IC", "05_IM只买基差_分批": "IM"}
 
 
 def available():
@@ -70,6 +72,8 @@ def _write(data, path, checksum):
 
 def saved_intents(root, name, first, last, config):
     root = output_directory(root)
+    if name in BATCH and (not isinstance(config, BatchStrategy) or config.product != BATCH[name]):
+        raise ValueError("所选策略与分批参数不一致")
     if name not in available():
         raise ValueError("请选择 strategy 目录中的现有策略")
     path = local_path(DIRECTORY / (name+".py"))
@@ -105,7 +109,15 @@ def run_saved(root, name, first, last, config, policy, settings, through=None, p
     data, hit, key = saved_intents(root, name, first, last, config)
     if progress:
         progress("已复用初步信号" if hit else "已生成并保存初步信号")
+    if name in BATCH:
+        policy = replace(policy, add=True, batch_by_base=True, open_start=config.open_start,
+                         open_end=config.open_end, side="只卖基差" if config.product == "IC" else "只买基差")
     out = run_intents(root, data, policy, settings, through=through, progress=progress)
     out["参数"] = out["参数"].assign(策略=name, 信号缓存=key, 已复用=hit, 信号结束日=last,
-                                  窗口=config.window, 低分位=config.entry, 高分位=config.exit)
+                                  窗口=config.window, 低分位=min(config.entry, config.exit),
+                                  高分位=max(config.entry, config.exit))
+    if name in BATCH:
+        out["参数"] = out["参数"].assign(开仓分位=config.entry, 平仓分位=config.exit,
+                                      分位口径="指数减期货年化", 每批开仓占底仓=policy.fraction,
+                                      每批减仓占余仓=policy.reduce, 初始底仓份额=out["组合"].ETF底仓.iloc[0])
     return out

@@ -82,6 +82,26 @@ class PolicyForm(ttk.Frame):
         ttk.Checkbutton(self, text="允许同向加仓", variable=self.add).grid(row=8, column=2, columnspan=2)
         ttk.Label(self, wraplength=510, text="买基差＝买 ETF、卖期货（−1），卖基差＝卖 ETF、买期货（1）。"
                   "单向仅限制开仓和加仓，平仓不受方向限制。").grid(row=9, column=0, columnspan=4, sticky="w")
+        self.batch_hidden = [w for w in self.grid_slaves()
+                             if int(w.grid_info()["row"]) in (1, 2, 9)
+                             or (int(w.grid_info()["row"]) in (6, 8) and int(w.grid_info()["column"]) >= 2)]
+        self.batch_hint = ttk.Label(self, wraplength=490)
+        self.staged = False
+
+    def batch_mode(self, product=None):
+        self.staged = bool(product)
+        for w in self.batch_hidden:
+            if product:
+                w.grid_remove()
+            else:
+                w.grid()
+        if product:
+            side = "IC 只卖基差" if product == "IC" else "IM 只买基差"
+            self.batch_hint.configure(text=side + "，允许分批加仓。加减仓比例在信号导入页设置。"
+                                      "指定份额固定为初始底仓，金额仅用于额度收益。")
+            self.batch_hint.grid(row=1, column=0, columnspan=4, sticky="w")
+        else:
+            self.batch_hint.grid_remove()
 
     def switch(self, product):
         if self.product and self.product != product:
@@ -93,6 +113,8 @@ class PolicyForm(ttk.Frame):
 
     def values(self):
         v = {k: f.get().strip() for k, f in self.fields.items()}
+        if self.staged:
+            v.update(amount="", lots="", fraction="100", reduce="100", side="双向")
         return Policy(initial_cash=float(v["cash"] or 10000)*10000,
                         initial_shares=int(v["shares"]) if v["shares"] else None,
                         order_cash=float(v["amount"] or 10000)*10000, lots=int(v["lots"]) if v["lots"] else None,

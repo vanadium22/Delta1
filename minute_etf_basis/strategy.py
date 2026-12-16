@@ -32,9 +32,31 @@ class Strategy:
             raise ValueError("请输入正整数窗口及递增的 0–100 分位")
 
 
+@dataclass(frozen=True)
+class BatchStrategy:
+    product: str
+    window: int
+    entry: float
+    exit: float
+    open_start: str
+    open_end: str
+    spot: str = "index"
+
+    def __post_init__(self):
+        if self.product not in ("IC", "IM") or self.spot != "index" or type(self.window) is not int or self.window < 1:
+            raise ValueError("分批策略仅支持 IC 或 IM，窗口须为正整数")
+        if self.product == "IC" and not 0 <= self.exit < self.entry <= 100:
+            raise ValueError("IC 卖基差须满足 0 ≤ 平仓分位 < 开仓分位 ≤ 100")
+        if self.product == "IM" and not 0 <= self.entry < self.exit <= 100:
+            raise ValueError("IM 买基差须满足 0 ≤ 开仓分位 < 平仓分位 ≤ 100")
+        if self.open_start not in TIMES or self.open_end not in TIMES or self.open_end < max("09:32", self.open_start):
+            raise ValueError("开仓时段须为交易分钟，首笔最早 09:32 执行")
+
+
 def intentions(front, strategy):
     """Only one event on entering a zone. No knowledge of account size or positions."""
     s = strategy
+    staged = isinstance(s, BatchStrategy)
     if not front.series.eq(s.product+"00").all():
         raise ValueError("信号仅接受对应品种的 00 连续序列")
     history = deque(maxlen=s.window)
@@ -46,22 +68,33 @@ def intentions(front, strategy):
         if prior != rows.anchor_date.iloc[0]:
             history.clear()
         values = rows[s.spot+"_annualized_pct"].to_numpy(dtype=float, na_value=np.nan)
+        if staged:
+            values = -values  # Ledger convention: spot minus future.
         valid = np.isfinite(values)
-        low = high = np.nan
+        entry_line = exit_line = np.nan
         samples = np.concatenate(history) if len(history) == s.window else np.array([])
         if samples.size:
-            low, high = np.percentile(samples, [s.entry, s.exit])
+            entry_line, exit_line = np.percentile(samples, [s.entry, s.exit])
         flags = np.full(len(rows), np.nan)
         zone = None
         for i in np.flatnonzero(valid):
             value = values[i]
-            current = 1 if value <= low and value < high else 0 if value >= high else None
+            selling = staged and s.product == "IC"
+            opening = value >= entry_line if selling else value <= entry_line
+            closing = value <= exit_line if selling else value >= exit_line
+            if staged and (i+1 == len(TIMES) or not s.open_start <= TIMES[i+1] <= s.open_end):
+                opening = False
+            current = None
+            if closing:
+                current = 0
+            elif opening:
+                current = -1 if staged and not selling else 1
             if current is not None and zone != current:
                 flags[i] = current
             zone = current
         parts.append(pd.DataFrame({"日期": day, "时间": rows.minute_end.dt.strftime("%H:%M"),
                                    "期货": s.product+"00", "ETF": PRODUCTS[s.product][1][:6],
-                                   "信号": flags, "年化%": values, "开仓线": low, "平仓线": high,
+                                   "信号": flags, "年化%": values, "开仓线": entry_line, "平仓线": exit_line,
                                    "历史日数": len(history), "样本数": len(samples)}))
         history.append(values[valid])
         prior = day
@@ -146,7 +179,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     first, last = date.fromisoformat(str(first)), date.fromisoformat(str(last))
     if first > last:
         raise ValueError("开始日不能晚于结束日")
-    cfg = replace(settings or Settings(), quota=policy.initial_cash, share_unit=100)
+    cfg = replace(settings or Settings(), quota=policy.initial_cash, share_unit=100, open_cutoff=policy.open_end)
     product = strategy.product if imported is None else imported.期货.iloc[0][:2]
     etf = PRODUCTS[product][1][:6]
     if progress:
@@ -217,7 +250,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                               "实际合约": contract, "处理": "暂无有效 ETF 价格，无法初始化底仓"})
                 return
             pending = [o for batch in batches for o in batch if o.filled < o.size
-                       and (t < o.end or (cfg.fast and t < "14:57"))]
+                       and (t < o.end or (cfg.fast and t < o.fast_end))]
             pos = Position(base, base+book.net(etf), book.net(contract), traded, bool(pending))
             available = pos
             if force and pending:
@@ -249,7 +282,9 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         book.session(day, stream, batches, on_minute)
         if base is None:
             raise ValueError("首日无有效 ETF 价格，无法初始化底仓")
-        orders.extend(o.record() for batch in batches for o in batch)
+        day_orders = [o.record() for batch in batches for o in batch]
+        orders.extend(day_orders)
+        futures = [o for o in day_orders if o["实际标的"] == contract]
         actual = base+book.net(etf)
         if not 0 <= actual <= 2*base:
             raise ValueError("底仓越界，请检查交易决策")
@@ -265,7 +300,12 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         holdings.append({"日期": day, "组合": product+"00 / "+etf, "实际合约": contract,
                          "到期日": expiry, "临期阶段": stage,
                          "期货手数": book.net(contract), "ETF底仓": base, "ETF实仓": actual,
-                         "ETF偏离": actual-base, "临期禁开": restricted, "临期未清": pre and residual,
+                         "ETF偏离": actual-base, "零头寸": not residual,
+                         "当日开仓手数": sum(o["成交"] for o in futures if o["方向"].endswith("开")),
+                         "当日平仓手数": sum(o["成交"] for o in futures if o["方向"].endswith("平")),
+                         "当日撤余手数": sum(o["撤销"] for o in futures),
+                         "撤余原因": "、".join(dict.fromkeys(o["末次限制"] for o in day_orders if o["撤销"])),
+                         "临期禁开": restricted, "临期未清": pre and residual,
                          "下个交易日": calendar.get(day) or "无日历",
                          **{k: book.daily[-1][k] for k in ("期货损益", "ETF损益", "净损益", "收盘敞口")}})
     data = pd.DataFrame(instructions, columns=COLUMNS)

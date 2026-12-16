@@ -27,11 +27,15 @@ class Settings:
     etf_tax: float = 0
     future_tax: float = 0
     share_unit: int = 1
+    open_cutoff: str = "15:00"
 
     def __post_init__(self):
         for field in fields(self):
             value = getattr(self, field.name)
-            if field.name in ("fast", "sync"):
+            if field.name == "open_cutoff":
+                if value not in TIMES:
+                    raise ValueError("开仓截止须为交易分钟")
+            elif field.name in ("fast", "sync"):
                 if type(value) is not bool:
                     raise ValueError("开关须为布尔值")
             elif field.name == "quota":
@@ -60,6 +64,7 @@ class Order:
     filled: int = 0
     fast_filled: int = 0
     reason: str = ""
+    fast_end: str = "14:57"
 
     @property
     def key(self):
@@ -71,7 +76,7 @@ class Order:
 
     def plan(self, t, bar, used, cfg):
         fast = t > self.end
-        if self.filled == self.size or t < self.start or (fast and (not cfg.fast or t > "14:57")):
+        if self.filled == self.size or t < self.start or (fast and (not cfg.fast or t > self.fast_end)):
             return 0
         if not bar or not pd.notna(bar[0]) or not 0 < bar[0] < float("inf"):
             self.reason = "缺价"
@@ -124,6 +129,9 @@ def schedule(frame, mapping, cfg):
     for key, orders in groups.items():
         etfs = [o for o in orders if o.code in ETF]
         futures = [o for o in orders if o.code not in ETF]
+        if any(o.side.endswith("开") for o in futures):
+            for order in orders:
+                order.fast_end = min(order.fast_end, cfg.open_cutoff)
         if cfg.sync and etfs and futures:
             if len(orders) != 2 or ETF[etfs[0].code] != futures[0].code[:2]:
                 raise ValueError(f"{key} 同步组须由同品种的一条期货与一条 ETF 指令组成")

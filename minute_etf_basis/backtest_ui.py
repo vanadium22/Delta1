@@ -1,5 +1,6 @@
 """Two offline replay paths with grouped results."""
 import os
+from dataclasses import replace
 import tkinter as tk
 from tkinter import ttk, filedialog
 
@@ -7,8 +8,8 @@ import pandas as pd
 
 from .backtest import Settings, export_results, run_backtest
 from .basis import PRODUCTS
-from .strategy import Strategy, run_intents
-from .strategy_runner import available, run_saved
+from .strategy import BatchStrategy, Strategy, run_intents
+from .strategy_runner import BATCH, available, run_saved
 from .strategy_ui import Panel, PolicyForm, display, show, table
 from .signals import EXAMPLE, normalize_signals, write_signals, ratio
 
@@ -96,21 +97,48 @@ class BacktestPanel(Panel):
         self.config_anchor = box
         self.config_vars = {}
         self.controls = [self.picker]
+        self.labels = {}
         for i, (key, label, default) in enumerate((
                 ("product", "组合", "IF"), ("first", "起始日", ""), ("last", "结束日", ""),
                 ("window", "窗口（日）", "60"), ("entry", "低分位", "15"), ("exit", "高分位", "80"))):
             r, c = divmod(i, 3)
             var = self.config_vars[key] = tk.StringVar(value=default)
-            ttk.Label(self.config_box, text=label).grid(row=r, column=2*c, sticky="w")
+            self.labels[key] = ttk.Label(self.config_box, text=label)
+            self.labels[key].grid(row=r, column=2*c, sticky="w")
             field = (ttk.Combobox(self.config_box, width=8, textvariable=var, values=list(PRODUCTS),
                                   state="readonly") if key == "product"
                      else ttk.Entry(self.config_box, width=11, textvariable=var))
             field.grid(row=r, column=2*c+1, padx=(3, 8), pady=2)
             self.controls.append(field)
             var.trace_add("write", self.changed)
+        self.extra = ttk.Frame(self.config_box)
+        self.batch_vars = {}
+        for i, (key, title, default) in enumerate((
+                ("start", "开仓起始", "09:32"), ("end", "开仓截止", "15:00"),
+                ("add", "每次开/加仓占底仓 %", "25"), ("cut", "每次平仓占余仓 %", "50"))):
+            r, c = divmod(i, 2)
+            var = self.batch_vars[key] = tk.StringVar(value=default)
+            ttk.Label(self.extra, text=title).grid(row=r, column=2*c, sticky="w")
+            field = ttk.Entry(self.extra, textvariable=var, width=10)
+            field.grid(row=r, column=2*c+1, padx=(4,12), pady=2)
+            self.controls.append(field)
+            var.trace_add("write", self.changed)
+        ttk.Label(self.extra, text="按指数减期货的年化分位。开仓时段含两端，平仓不限时段。").grid(
+            row=2, column=0, columnspan=4, sticky="w")
 
     def choose(self, event=None):
         self.config_box.pack(after=self.config_anchor, fill="x")
+        product = BATCH.get(self.picker.get())
+        self.policy.batch_mode(product)
+        self.labels["entry"].configure(text="开仓分位" if product else "低分位")
+        self.labels["exit"].configure(text="平仓分位" if product else "高分位")
+        if product:
+            self.extra.grid(row=2, column=0, columnspan=6, sticky="w")
+            self.config_vars["product"].set(product)
+        else:
+            self.extra.grid_remove()
+        self.config_vars["entry"].set("85" if product == "IC" else "15")
+        self.config_vars["exit"].set("20" if product == "IC" else "80")
         self.end.set("")
         self.changed()
 
@@ -201,6 +229,8 @@ class BacktestPanel(Panel):
     def enable(self):
         for field in self.controls:
             field.state(["!disabled"])
+        if self.picker.get() in BATCH:
+            self.controls[1].state(["disabled"])
         self.direct.configure(state="normal" if self.kind == "指令" else "disabled")
         self.joint.configure(state="normal" if self.kind == "初步信号" else "disabled")
         self.export_button.configure(state="normal" if self.result else "disabled")
@@ -209,6 +239,7 @@ class BacktestPanel(Panel):
         if self.busy:
             raise ValueError("回测进行中，请稍后发送")
         self.picker.set("")
+        self.policy.batch_mode()
         self.config_box.pack_forget()
         self.kind, self.data, self.result = kind, data, {}
         if kind == "初步信号":
@@ -234,10 +265,16 @@ class BacktestPanel(Panel):
     def run(self):
         joint = self.kind == "初步信号"
         name = self.picker.get()
+        policy = self.policy.values() if joint else None
         if name:
             v = {k: field.get().strip() for k, field in self.config_vars.items()}
-            config = Strategy(v["product"], "index", int(v["window"]), float(v["entry"]), float(v["exit"]))
-        policy = self.policy.values() if joint else None
+            if name in BATCH:
+                extra = {k: field.get().strip() for k, field in self.batch_vars.items()}
+                config = BatchStrategy(BATCH[name], int(v["window"]), float(v["entry"]),
+                                       float(v["exit"]), extra["start"], extra["end"])
+                policy = replace(policy, fraction=ratio(extra["add"]+"%"), reduce=ratio(extra["cut"]+"%"))
+            else:
+                config = Strategy(v["product"], "index", int(v["window"]), float(v["entry"]), float(v["exit"]))
         options = {k: int(self.inputs[k].get()) if scale == 1 else
                    ratio(self.inputs[k].get().strip()+"%") if scale == 100 else float(self.inputs[k].get())/scale
                    for k, _, scale in PARAMETERS if not joint or k not in ("quota", "share_unit")}

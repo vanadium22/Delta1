@@ -368,3 +368,56 @@ class Audit(TestCase):
         unknown = run_intents(self.root, flags((21,"10:00",1)))
         self.assertEqual(unknown["组合"].临期阶段.iloc[0], "日历不足")
         self.assertTrue(unknown["指令"].empty)
+
+    def test_16_directional_batches_restore_exact_base(self):
+        from .strategy import BatchStrategy
+        from .strategy_runner import BATCH, run_saved
+
+        frames = [session(n, n-1) for n in (9,10,11)]
+        for frame in frames:
+            frame["etf_volume_shares"] = 10000000.
+            frame["index_annualized_pct"] = frame.minute_end.rank(method="dense")
+        for name, product in BATCH.items():
+            sign = 1 if product == "IC" else -1
+            for frame, times, extreme in [(frames[1], ["09:58","09:59","10:02","10:08"], -999*sign),
+                                          (frames[2], ["09:35","09:40","09:45"], 999*sign)]:
+                mask = frame.series.eq(product+"00")
+                frame.loc[mask, "index_annualized_pct"] = np.roll(np.arange(240), 95)
+                frame.loc[mask & frame.minute_end.dt.strftime("%H:%M").isin(times), "index_annualized_pct"] = extreme
+            save_month(self.root, frames)
+            conf = BatchStrategy(product, 1, 85 if sign==1 else 15, 20 if sign==1 else 80,
+                                 "10:00", "10:03")
+            policy = Policy(initial_shares=1600022, fraction=.25, reduce=.5, open_minutes=1,
+                            close_minutes=1, initial_cash=100000000)
+            result = run_saved(self.root, name, "2026-12-10", "2026-12-11", conf, policy, Settings())
+            orders = result["指令"]
+            futures = orders[orders.标的.str.startswith(product)]
+            self.assertEqual(futures.开始.tolist()[:2], ["10:00","10:03"])
+            self.assertEqual(futures.数量.tolist(), [2,2,2,1,1])
+            self.assertEqual(result["组合"].期货手数.tolist(), [sign*4,0])
+            self.assertEqual(result["组合"].ETF实仓.tolist(), [1600022-sign*800000,1600022])
+            self.assertEqual(result["组合"].零头寸.tolist(), [False,True])
+            self.assertEqual(result["组合"].当日开仓手数.tolist(), [4,0])
+            self.assertEqual(result["组合"].当日平仓手数.tolist(), [0,4])
+            self.assertTrue(result["参数"].batch_by_base.iloc[0])
+            self.assertEqual(result["参数"].side.iloc[0], "只卖基差" if sign==1 else "只买基差")
+
+    def test_17_no_fast_open_after_cutoff(self):
+        save_month(self.root, [session(10,9)])
+        policy = Policy(initial_shares=1200000, batch_by_base=True, fraction=.5, add=True,
+                        open_start="10:00", open_end="10:00")
+        result = run_intents(self.root, flags((10,"09:58",1),(10,"09:59",1),(10,"10:00",1)),
+                             policy, Settings(fast=True,etf_limit=.1))
+        self.assertEqual(result["成交"].分钟.unique().tolist(), ["10:00"])
+        self.assertEqual(result["订单"].撤销.tolist(), [0,500000])
+        self.assertEqual(result["组合"].ETF偏离.iloc[0], -100000)
+        self.assertEqual(result["订单"].快速成交.sum(), 0)
+
+    def test_18_batch_parameters(self):
+        from .strategy import BatchStrategy
+        with self.assertRaises(ValueError):
+            BatchStrategy("IC",60,15,80,"09:32","15:00")
+        with self.assertRaises(ValueError):
+            BatchStrategy("IM",60,15,80,"13:01","11:30")
+        with self.assertRaises(ValueError):
+            BatchStrategy("IM",60,15,80,"12:30","15:00")

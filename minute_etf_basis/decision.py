@@ -31,8 +31,13 @@ class Policy:
     force_days: int = 1
     force_time: str = "14:30"
     side: str = "双向"
+    batch_by_base: bool = False
+    open_start: str = "09:32"
+    open_end: str = "15:00"
 
     def __post_init__(self):
+        if self.open_start not in TIMES or self.open_end not in TIMES or self.open_start > self.open_end:
+            raise ValueError("开仓时段须为有序的交易分钟")
         if (type(self.no_open_days) is not int or type(self.force_days) is not int
                 or not 1 <= self.force_days <= self.no_open_days):
             raise ValueError("提前交易日须为正整数，禁开天数不能小于强平天数")
@@ -43,8 +48,8 @@ class Policy:
         if any(not isfinite(x) or x <= 0 for x in (self.initial_cash, self.order_cash)):
             raise ValueError("底仓和单次金额须大于零")
         if self.initial_shares is not None and (type(self.initial_shares) is not int
-                or self.initial_shares <= 0 or self.initial_shares % 100):
-            raise ValueError("底仓份额须为 100 的正整数倍")
+                or self.initial_shares <= 0):
+            raise ValueError("初始底仓须为正整数份")
         if self.lots is not None and (type(self.lots) is not int or self.lots < 1):
             raise ValueError("固定手数须为正整数")
         if any(not 0 < n <= 1 for n in (self.fraction, self.reduce, self.forecast_rate)):
@@ -95,7 +100,7 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
     root = contract[:2]
     etf = PRODUCTS[root][1][:6]
     if not (0 <= p.shares <= 2*p.base and p.base > 0 and p.traded in (-1, 0, 1)
-            and p.base % 100 == 0 and p.shares % 100 == 0):
+            and (p.shares-p.base) % 100 == 0):
         raise ValueError("ETF 实际持仓或日内方向异常")
     if force:
         signal = 0
@@ -126,6 +131,8 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
         move = -1 if deviation > 0 else 1 if deviation < 0 else direction
         algo, rate, minutes = policy.close_algo, policy.close_rate, policy.close_minutes
     else:
+        if not policy.open_start <= TIMES[start] <= policy.open_end:
+            return Decision(reason="不在开仓时段")
         if restricted:
             return Decision(reason="临期禁止开仓或加仓")
         if (policy.side == "只买基差" and signal == 1) or (policy.side == "只卖基差" and signal == -1):
@@ -138,14 +145,19 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
         room = p.shares if move < 0 else 2*p.base-p.shares
         nominal = Decimal(str(index_price)) * MULTIPLIER[root]
         per_lot = nominal / Decimal(str(etf_price))
-        target = policy.lots or Decimal(str(policy.order_cash))/nominal
-        lots = int(Decimal(target)*Decimal(str(policy.fraction)))
+        if policy.batch_by_base:
+            lots = int(Decimal(p.base) * Decimal(str(policy.fraction)) * Decimal(str(etf_price)) / nominal)
+            if not lots:
+                return Decision(reason="每批底仓份额不足一手")
+        else:
+            target = policy.lots or Decimal(str(policy.order_cash))/nominal
+            lots = int(Decimal(target)*Decimal(str(policy.fraction)))
         # Both limits matter after independent partial fills.
         def capacity(shares):
             # Exactly halfway rounds upward and would exceed available shares.
             return int(((shares+50)/per_lot).to_integral_value(rounding=ROUND_CEILING))-1
 
-        lots = min(lots, capacity(room), capacity(p.base)-abs(p.futures))
+        lots = min(lots, capacity(room//100*100), capacity(p.base//100*100)-abs(p.futures))
         if lots < 1:
             return Decision(reason="额度或可用底仓不足一手")
         qty = round_shares(per_lot*lots)
@@ -160,6 +172,9 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
         rate = None
     else:
         end, reason = min(len(TIMES)-1, start+minutes-1), "GPercent"
+    if not closing and TIMES[end] > policy.open_end:
+        end = TIMES.index(policy.open_end)
+        reason += "，截至开仓截止"
     rows = []
     for code, action, size in ((contract.removesuffix(".CFE"), side, lots),
                                (etf, "买入" if move > 0 else "卖出", qty)):

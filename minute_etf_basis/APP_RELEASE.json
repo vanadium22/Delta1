@@ -6,6 +6,7 @@
   "command_line_entry": "python -B -X utf8 -m minute_etf_basis",
   "strategy": "FRONT_STRATEGY.md",
   "strategy_examples": "strategy/README.md",
+  "batch_strategies": ["04_IC只卖基差_分批", "05_IM只买基差_分批"],
   "offline_validation": "VALIDATION.md",
   "expiry_defaults": {"no_open_days": 2, "force_days": 1, "force_time": "14:30"},
   "signal_spec": "SIGNALS.md",

@@ -23,6 +23,8 @@
 
 ## 最近发布
 
+- 2026-12-16 分钟基差新增 [IC 只卖、IM 只买分批策略](minute_etf_basis/strategy/README.md)，支持按初始份额分批加仓、按实际余仓减仓。组合表增加零头寸及撤余原因。
+
 - 2026-12-16 分钟基差新增按交易日倒推的临期设置、按台账方向限制开仓和到期残仓诊断。[操作口径](minute_etf_basis/FRONT_STRATEGY.md)
 
 - 2026-12-16 分钟基差拆分初步信号、交易信号和回测，支持[选择策略并复用初步信号](minute_etf_basis/strategy/README.md)及九列指令直接回放。修复减仓与参与率取整，见[独立复算和公司验收](minute_etf_basis/VALIDATION.md)。
