@@ -92,11 +92,28 @@ def session_calendar(root, front, product, last):
     return calendar
 
 
-def restrictions(calendar, day, expiry):
-    tomorrow = calendar.get(day)
-    pre = tomorrow == expiry or (date.fromisoformat(expiry)-date.fromisoformat(day)).days == 1
-    restricted = pre or day >= expiry
-    return tomorrow, pre, restricted
+def restrictions(calendar, day, expiry, policy):
+    """Walk confirmed session links only. Expiry is itself a known trading day."""
+    if day > expiry:
+        raise ValueError(f"{day} 的 00 映射已过期，到期日 {expiry}，请检查合约表")
+    cursor, distance = day, 0
+    while cursor < expiry and distance < policy.no_open_days:
+        following = calendar.get(cursor)
+        if not following:
+            if date.fromisoformat(cursor) + timedelta(days=1) != date.fromisoformat(expiry):
+                return False, True, "日历不足"
+            following = expiry
+        if not cursor < following <= expiry:
+            raise ValueError(f"{cursor} 下一交易日 {following} 与到期日 {expiry} 冲突，请检查映射和日历")
+        cursor = following
+        distance += 1
+    if cursor != expiry:
+        return False, False, "正常"
+    return 0 < distance <= policy.force_days, True, f"T-{distance}" if distance else "到期日"
+
+
+def force_minute(policy):
+    return TIMES[TIMES.index(policy.force_time)-1]
 
 
 def generate(root, first, last, strategy):
@@ -161,8 +178,17 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             progress(day)
         bars = bars_by_day[day]
         contract = mapping[product+"00"]
+        if bars.contract.str.removesuffix(".CFE").ne(contract).any() or bars.expiry.nunique() != 1:
+            raise ValueError(f"{day} {product}00 实际合约或到期日不一致，请检查行情映射")
+        if holdings and holdings[-1]["实际合约"] != contract:
+            previous = holdings[-1]
+            if previous["期货手数"] or previous["ETF偏离"]:
+                raise ValueError(f"{day} 00 已切换为 {contract}，上日 {previous['实际合约']} "
+                                 f"仍有 {previous['期货手数']} 手、ETF 偏离 {previous['ETF偏离']} 份，"
+                                 "请复核换月映射和未成交订单")
         expiry = bars.expiry.iloc[0]
-        tomorrow, pre, restricted = restrictions(calendar, day, expiry)
+        pre, restricted, stage = restrictions(calendar, day, expiry, policy)
+        trigger = force_minute(policy)
         profile = bars.expected.to_numpy()
         indices = bars.index_close.to_numpy()
         if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
@@ -182,7 +208,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                 if fill["实际标的"] == etf:
                     traded = 1 if fill["方向"] == "买入" else -1
             first_fill = len(book.fills)
-            force = pre and t == "14:29"
+            force = pre and t == trigger
             intent = events.get(t, np.nan)
             if pd.isna(intent) and not force:
                 return
@@ -206,10 +232,13 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             decision = decide(policy, available, day=day, minute=t, contract=contract, signal=intent,
                               index_price=indices[i], etf_price=price, profile=profile, group=group,
                               restricted=restricted, force=force)
+            reason = decision.reason
+            if stage == "日历不足" and reason == "临期禁止开仓或加仓":
+                reason = "日历不足，暂停开仓或加仓"
             audit.append({"日期": day, "时间": t, "信号": intent, "强平": force,
                           "实际合约": contract, "期货手数": pos.futures, "ETF实仓": pos.shares,
                           "交易组": group if decision.rows else "",
-                          "处理": ("扣除在途平仓量，" if force and pending else "") + decision.reason,
+                          "处理": ("扣除在途平仓量，" if force and pending else "") + reason,
                           "预计分钟": (TIMES.index(decision.rows[0][6])-i) if decision.rows else 0})
             if decision.rows:
                 group_number += 1
@@ -225,10 +254,19 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         if not 0 <= actual <= 2*base:
             raise ValueError("底仓越界，请检查交易决策")
         residual = bool(book.net(contract) or actual != base)
+        if day == expiry and residual:
+            code, unit = (contract, "手") if book.net(contract) else (etf, "份")
+            last_order = next((o for o in reversed(orders) if o["实际标的"] == code), None)
+            detail = (f"最近 {code} 单 {last_order['组键']} {last_order['方向']} "
+                      f"成交 {last_order['成交']}/{last_order['数量']} {unit} {last_order['末次限制']}".strip()
+                      if last_order else "无委托")
+            raise ValueError(f"{day} 15:00 {contract} 到期未清，期货 {book.net(contract)} 手，"
+                             f"ETF 偏离 {actual-base} 份。{detail}。请核对强平、同步及成交量，停止跨月估值。")
         holdings.append({"日期": day, "组合": product+"00 / "+etf, "实际合约": contract,
+                         "到期日": expiry, "临期阶段": stage,
                          "期货手数": book.net(contract), "ETF底仓": base, "ETF实仓": actual,
-                         "ETF偏离": actual-base, "临期禁开": restricted, "临期未清": restricted and residual,
-                         "下个交易日": tomorrow or "无日历，按自然日检查",
+                         "ETF偏离": actual-base, "临期禁开": restricted, "临期未清": pre and residual,
+                         "下个交易日": calendar.get(day) or "无日历",
                          **{k: book.daily[-1][k] for k in ("期货损益", "ETF损益", "净损益", "收盘敞口")}})
     data = pd.DataFrame(instructions, columns=COLUMNS)
     result = results(book, orders, normalize_signals(data) if len(data) else data)
@@ -274,8 +312,11 @@ def decide_at(root, row, policy, contract, position):
     if actual != contract or bars.contract.nunique() != 1:
         raise ValueError(f"持仓合约与当日 00 不符，请核对 {actual}")
     calendar = session_calendar(root, front, product, target)
-    _, pre, restricted = restrictions(calendar, day, bars.expiry.iloc[0])
+    pre, restricted, stage = restrictions(calendar, day, bars.expiry.iloc[0], policy)
     bar = bars.iloc[TIMES.index(t)]
-    return decide(policy, position, day=day, minute=t, contract=actual, signal=row.信号,
+    decision = decide(policy, position, day=day, minute=t, contract=actual, signal=row.信号,
                   index_price=bar.index_close, etf_price=bar.etf_close, profile=bars.expected.to_numpy(),
-                  group="001", restricted=restricted, force=pre and t == "14:29")
+                  group="001", restricted=restricted, force=pre and t == force_minute(policy))
+    if stage == "日历不足":
+        return replace(decision, reason="日历不足，暂停新增仓位，请补齐后续交易日。" + decision.reason)
+    return decision

@@ -7,6 +7,7 @@
   "strategy": "FRONT_STRATEGY.md",
   "strategy_examples": "strategy/README.md",
   "offline_validation": "VALIDATION.md",
+  "expiry_defaults": {"no_open_days": 2, "force_days": 1, "force_time": "14:30"},
   "signal_spec": "SIGNALS.md",
   "signal_template": "signals_v1.csv",
   "next_validation": "NEXT_VALIDATION.md",

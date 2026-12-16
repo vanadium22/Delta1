@@ -37,6 +37,12 @@ class Audit(TestCase):
         tmp = TemporaryDirectory(dir=parent)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        import json
+        schedule = self.root/".minute_etf_basis"/"next_session.json"
+        schedule.parent.mkdir(exist_ok=True)
+        schedule.write_text(json.dumps({f"2026-12-{d}": f"2026-12-{n}"
+                                        for d, n in [(10,11),(11,14),(14,15),(15,16),(16,17),
+                                                     (21,22),(22,23)]}), encoding="utf8")
 
     def test_01_handoff(self):
         data = session(10, 9)
@@ -170,7 +176,7 @@ class Audit(TestCase):
     def test_07_forced_exit_reserves_pending_and_calendar_gap(self):
         save_month(self.root, [session(16, 15), session(17, 16)])
         events = flags((16, "10:00", 1), (17, "14:28", 0))
-        out = run_intents(self.root, events, Policy(lots=2, reduce=.5, open_minutes=2, close_minutes=3))
+        out = run_intents(self.root, events, Policy(no_open_days=1, lots=2, reduce=.5, open_minutes=2, close_minutes=3))
         self.assertEqual(out["指令"].开始.tolist()[-4:], ["14:29"]*2 + ["14:30"]*2)
         self.assertEqual(out["指令"].数量.tolist()[-4:], [1, 300000, 1, 300000])
         self.assertIn("扣除在途", out["决策"].处理.iloc[-1])
@@ -275,17 +281,17 @@ class Audit(TestCase):
         first, last = session(14, 11), session(15, 14)
         save_month(self.root, [first, last])
         data = flags((14, "10:00", 1), (15, "15:00", np.nan))
-        unknown = run_intents(self.root, data, Policy(lots=1))
+        calendar = self.root/".minute_etf_basis"/"next_session.json"
+        calendar.write_text("{}", encoding="utf8")
+        unknown = run_intents(self.root, data, Policy(lots=1, no_open_days=1))
         self.assertIn("无日历", unknown["组合"].下个交易日.iloc[-1])
         self.assertEqual(unknown["组合"].期货手数.iloc[-1], 1)
-        calendar = self.root/".minute_etf_basis"/"next_session.json"
-        calendar.parent.mkdir(exist_ok=True)
-        calendar.write_text('{"2026-12-15": "2026-12-18"}', encoding="utf8")
-        known = run_intents(self.root, data, Policy(lots=1))
+        calendar.write_text('{"2026-12-15":"2026-12-18","2026-12-21":"2026-12-22","2026-12-22":"2026-12-23"}', encoding="utf8")
+        known = run_intents(self.root, data, Policy(lots=1, no_open_days=1))
         self.assertEqual(known["指令"].开始.tolist()[-2:], ["14:30", "14:30"])
         self.assertEqual(known["组合"].期货手数.iloc[-1], 0)
         save_month(self.root, [session(18, 15), session(21, 18)])
-        rolled = run_intents(self.root, flags((14, "10:00", 1), (21, "09:31", -1)), Policy(lots=1))
+        rolled = run_intents(self.root, flags((14, "10:00", 1), (21, "09:31", -1)), Policy(lots=1, no_open_days=1))
         self.assertEqual(rolled["组合"].期货手数.tolist(), [1, 0, 0, -1])
         self.assertEqual(rolled["组合"].ETF偏离.tolist(), [-300000, 0, 0, 300000])
         codes = rolled["成交"].实际标的
@@ -315,3 +321,50 @@ class Audit(TestCase):
                 self.assertEqual(result["参数"].已复用.iloc[0], hit)
                 self.assertTrue(result["指令"].empty)
                 self.assertEqual(result["每日"].实际净值.iloc[0], 1)
+
+    def test_13_default_expiry_and_custom_time(self):
+        from .strategy import decide_at
+        from .decision import Position
+        save_month(self.root, [session(d, d-1) for d in (15,16,17,18)])
+        data = flags((15, "10:00", 1), (16, "10:00", 1), (17, "15:00", np.nan), (18, "10:00", -1))
+        out = run_intents(self.root, data, Policy(lots=1, add=True))
+        self.assertEqual(out["组合"].临期阶段.tolist(), ["正常","T-2","T-1","到期日"])
+        self.assertEqual(out["组合"].临期禁开.tolist(), [False,True,True,True])
+        self.assertEqual(out["组合"].期货手数.tolist(), [1,1,0,0])
+        self.assertEqual(out["指令"].开始.tolist(), ["10:01"]*2+["14:30"]*2)
+        self.assertFalse(run_intents(self.root, data.iloc[1:])["指令"].shape[0])
+        custom = Policy(lots=1, force_days=2, force_time="13:01")
+        changed = run_intents(self.root, data, custom)
+        self.assertEqual(changed["指令"].开始.tolist()[-2:], ["13:01"]*2)
+        self.assertEqual(changed["组合"].期货手数.tolist(), [1,0,0,0])
+        self.assertEqual(changed["参数"].force_days.iloc[0], 2)
+        pos = Position(600000,300000,1)
+        order = decide_at(self.root, flags((16, "11:30", np.nan)).iloc[0], custom, "IF2612", pos)
+        self.assertEqual(order.orders().开始.tolist(), ["13:01"]*2)
+        for invalid in (dict(force_days=3), dict(force_time="12:30"), dict(no_open_days=0)):
+            with self.assertRaises(ValueError):
+                Policy(**invalid)
+
+    def test_14_expiry_diagnostic_and_sides(self):
+        save_month(self.root, [session(d, d-1) for d in (15,16,17,18)])
+        with self.assertRaisesRegex(ValueError, "到期未清.*1 手.*0/1"):
+            run_intents(self.root, flags((15,"10:00",1),(18,"10:00",np.nan)),
+                        Policy(lots=1, close_algo="GPercent", close_rate=0))
+        for mode, signal, side in [("只买基差",-1,"卖开"),("只卖基差",1,"买开")]:
+            events = flags((15,"09:31",-signal),(15,"10:00",signal),(16,"10:00",-signal))
+            result = run_intents(self.root, events, Policy(side=mode,lots=1))
+            self.assertEqual(result["指令"].方向.iloc[0], side)
+            self.assertEqual(result["组合"].期货手数.tolist(),[signal,0])
+            self.assertIn("拦截反向", result["决策"].处理.iloc[0])
+
+    def test_15_nonconsecutive_dates(self):
+        save_month(self.root, [session(11,10),session(14,11),session(18,14)])
+        result = run_intents(self.root, flags((11,"10:00",1),(18,"10:00",np.nan)))
+        self.assertEqual(result["组合"].临期阶段.tolist(), ["T-2","T-1","到期日"])
+        self.assertTrue(result["指令"].empty)
+        save_month(self.root, [session(21,18)])
+        calendar = self.root/".minute_etf_basis"/"next_session.json"
+        calendar.write_text("{}", encoding="utf8")
+        unknown = run_intents(self.root, flags((21,"10:00",1)))
+        self.assertEqual(unknown["组合"].临期阶段.iloc[0], "日历不足")
+        self.assertTrue(unknown["指令"].empty)

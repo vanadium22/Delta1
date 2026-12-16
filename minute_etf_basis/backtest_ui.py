@@ -279,8 +279,8 @@ class BacktestPanel(Panel):
             warning = "临期有剩余仓位，请核对组合及订单。"
         elif result["指令"].empty:
             warning = "没有生成交易指令。"
-        if "组合" in result and result["组合"].下个交易日.str.startswith("无日历").any():
-            warning += "后续日历缺失，请核对跨假期强平。"
+        if "组合" in result and result["组合"].临期阶段.eq("日历不足").any():
+            warning += "日历不足的日期已暂停新增仓位，请补齐日历核对强平。"
         self.notice.set(f"回测完成。{source}{warning}各表最多预览 2,000 行，导出包含全部记录。")
 
     def export(self):

@@ -74,12 +74,14 @@ class PolicyForm(ttk.Frame):
             (("open", "开仓算法", ["TWAP", "GPercent"]), ("close", "平仓算法", ["TWAP", "GPercent"])),
             (("op", "开仓参与 %", "10"), ("cp", "平仓参与 %", "10")),
             (("on", "开仓分钟", "10"), ("cn", "平仓分钟", "10")),
-            (("forecast", "TWAP 预计 %", "33"),),
+            (("forecast", "TWAP 预计 %", "33"), ("side", "开仓方向", ["双向", "只买基差", "只卖基差"])),
+            (("no_open", "禁开提前交易日", "2"), ("force", "强平提前交易日", "1")),
+            (("time", "强平首分钟", "14:30"),),
         ])
         self.add = tk.BooleanVar()
-        ttk.Checkbutton(self, text="允许同向加仓", variable=self.add).grid(row=6, column=2, columnspan=2)
-        ttk.Label(self, wraplength=500, text="指定份额和手数优先。联合回测按底仓金额计算额度，按 100 份拆单。"
-                  "单时点决策以持仓快照中的底仓为准。").grid(row=7, column=0, columnspan=4, sticky="w")
+        ttk.Checkbutton(self, text="允许同向加仓", variable=self.add).grid(row=8, column=2, columnspan=2)
+        ttk.Label(self, wraplength=510, text="买基差＝买 ETF、卖期货（−1），卖基差＝卖 ETF、买期货（1）。"
+                  "单向仅限制开仓和加仓，平仓不受方向限制。").grid(row=9, column=0, columnspan=4, sticky="w")
 
     def switch(self, product):
         if self.product and self.product != product:
@@ -97,7 +99,9 @@ class PolicyForm(ttk.Frame):
                         fraction=ratio(v["fraction"]+"%"), reduce=ratio(v["reduce"]+"%"), add=self.add.get(),
                         forecast_rate=ratio(v["forecast"]+"%"), open_algo=v["open"], close_algo=v["close"],
                         open_rate=ratio(v["op"]+"%"), close_rate=ratio(v["cp"]+"%"),
-                        open_minutes=int(v["on"]), close_minutes=int(v["cn"]))
+                        open_minutes=int(v["on"]), close_minutes=int(v["cn"]),
+                        no_open_days=int(v["no_open"]), force_days=int(v["force"]),
+                        force_time=v["time"], side=v["side"])
 
 
 class Panel(ttk.Frame):

@@ -27,8 +27,19 @@ class Policy:
     close_rate: float = .10
     open_minutes: int = 10
     close_minutes: int = 10
+    no_open_days: int = 2
+    force_days: int = 1
+    force_time: str = "14:30"
+    side: str = "双向"
 
     def __post_init__(self):
+        if (type(self.no_open_days) is not int or type(self.force_days) is not int
+                or not 1 <= self.force_days <= self.no_open_days):
+            raise ValueError("提前交易日须为正整数，禁开天数不能小于强平天数")
+        if self.force_time not in TIMES[1:]:
+            raise ValueError("强平起始须为 09:32 至 15:00 的交易分钟，须留出前一决策分钟")
+        if self.side not in ("双向", "只买基差", "只卖基差"):
+            raise ValueError("请选择基差交易方向")
         if any(not isfinite(x) or x <= 0 for x in (self.initial_cash, self.order_cash)):
             raise ValueError("底仓和单次金额须大于零")
         if self.initial_shares is not None and (type(self.initial_shares) is not int
@@ -117,6 +128,8 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
     else:
         if restricted:
             return Decision(reason="临期禁止开仓或加仓")
+        if (policy.side == "只买基差" and signal == 1) or (policy.side == "只卖基差" and signal == -1):
+            return Decision(reason=policy.side + "，拦截反向开仓")
         if direction and not policy.add:
             return Decision(reason="已有同向仓位")
         if any(pd.isna(v) or not 0 < v < float("inf") for v in (index_price, etf_price)):
