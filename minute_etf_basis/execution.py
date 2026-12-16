@@ -13,7 +13,7 @@ MULTIPLIER = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}
 
 @dataclass(frozen=True)
 class Settings:
-    quota: float = 50_000_000
+    quota: float = 100_000_000
     etf_limit: float = .33
     sync: bool = False
     fast: bool = False
@@ -40,7 +40,7 @@ class Settings:
                     raise ValueError("开关须为布尔值")
             elif field.name == "quota":
                 if not isfinite(value) or value <= 0:
-                    raise ValueError("融券额度须大于零")
+                    raise ValueError("底仓金额须大于零")
             elif field.name == "share_unit":
                 if type(value) is not int or value < 1:
                     raise ValueError("ETF 拆单单位须为正整数")
@@ -64,6 +64,7 @@ class Order:
     filled: int = 0
     fast_filled: int = 0
     reason: str = ""
+    cancelled_at: str = ""
     fast_end: str = "14:57"
 
     @property
@@ -76,7 +77,7 @@ class Order:
 
     def plan(self, t, bar, used, cfg):
         fast = t > self.end
-        if self.filled == self.size or t < self.start or (fast and (not cfg.fast or t > self.fast_end)):
+        if self.cancelled_at or self.filled == self.size or t < self.start or (fast and (not cfg.fast or t > self.fast_end)):
             return 0
         if not bar or not pd.notna(bar[0]) or not 0 < bar[0] < float("inf"):
             self.reason = "缺价"
@@ -107,7 +108,7 @@ class Order:
                 "结束": self.end, "算法": self.algo, "参与率": self.rate, "成交": self.filled,
                 "快速成交": self.fast_filled, "撤销": self.size-self.filled, "成交率": self.filled/self.size,
                 "状态": "全成" if self.filled == self.size else "部成撤余" if self.filled else "未成撤单",
-                "末次限制": self.reason if self.filled < self.size else ""}
+                "撤单分钟": self.cancelled_at, "末次限制": self.reason if self.filled < self.size else ""}
 
 
 def schedule(frame, mapping, cfg):

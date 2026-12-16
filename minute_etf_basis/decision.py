@@ -19,7 +19,7 @@ class Policy:
     lots: int | None = None
     fraction: float = 1.
     reduce: float = 1.
-    add: bool = False
+    add: bool = True
     forecast_rate: float = .33
     open_algo: str = "TWAP"
     close_algo: str = "TWAP"
@@ -30,7 +30,9 @@ class Policy:
     no_open_days: int = 2
     force_days: int = 1
     force_time: str = "14:30"
-    side: str = "双向"
+    min_ratio: float = 0.
+    max_ratio: float = 2.
+    balance_rate: float = .30
     batch_by_base: bool = False
     open_start: str = "09:32"
     open_end: str = "15:00"
@@ -43,8 +45,10 @@ class Policy:
             raise ValueError("提前交易日须为正整数，禁开天数不能小于强平天数")
         if self.force_time not in TIMES[1:]:
             raise ValueError("强平起始须为 09:32 至 15:00 的交易分钟，须留出前一决策分钟")
-        if self.side not in ("双向", "只买基差", "只卖基差"):
-            raise ValueError("请选择基差交易方向")
+        if not (0 <= self.min_ratio <= 1 <= self.max_ratio and isfinite(self.max_ratio)):
+            raise ValueError("ETF 持仓比例须满足 0 ≤ 最低 ≤ 100% ≤ 最高")
+        if not 0 < self.balance_rate <= 1:
+            raise ValueError("期货配平参与率须大于 0 且不超过 100%")
         if any(not isfinite(x) or x <= 0 for x in (self.initial_cash, self.order_cash)):
             raise ValueError("底仓和单次金额须大于零")
         if self.initial_shares is not None and (type(self.initial_shares) is not int
@@ -60,6 +64,10 @@ class Policy:
             raise ValueError("执行算法无效")
         if any(type(n) is not int or not 1 <= n <= 240 for n in (self.open_minutes, self.close_minutes)):
             raise ValueError("交易分钟数须在 1 至 240 之间")
+
+    def bounds(self, base):
+        lower = Decimal(base)*Decimal(str(self.min_ratio))
+        return int(lower.to_integral_value(rounding=ROUND_CEILING)), int(Decimal(base)*Decimal(str(self.max_ratio)))
 
     def base(self, price):
         if self.initial_shares is not None:
@@ -99,7 +107,7 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
     p = position
     root = contract[:2]
     etf = PRODUCTS[root][1][:6]
-    if not (0 <= p.shares <= 2*p.base and p.base > 0 and p.traded in (-1, 0, 1)
+    if not (0 <= p.shares and p.base > 0 and p.traded in (-1, 0, 1)
             and (p.shares-p.base) % 100 == 0):
         raise ValueError("ETF 实际持仓或日内方向异常")
     if force:
@@ -135,14 +143,16 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
             return Decision(reason="不在开仓时段")
         if restricted:
             return Decision(reason="临期禁止开仓或加仓")
-        if (policy.side == "只买基差" and signal == 1) or (policy.side == "只卖基差" and signal == -1):
-            return Decision(reason=policy.side + "，拦截反向开仓")
         if direction and not policy.add:
             return Decision(reason="已有同向仓位")
         if any(pd.isna(v) or not 0 < v < float("inf") for v in (index_price, etf_price)):
             return Decision(reason="缺指数或 ETF 价格")
         move = -int(signal)
-        room = p.shares if move < 0 else 2*p.base-p.shares
+        lower, upper = policy.bounds(p.base)
+        room = p.shares-lower if move < 0 else upper-p.shares
+        limit = p.base-lower if move < 0 else upper-p.base
+        if room <= 0:
+            return Decision(reason="ETF 持仓比例限制，拦截反向或超限开仓")
         nominal = Decimal(str(index_price)) * MULTIPLIER[root]
         per_lot = nominal / Decimal(str(etf_price))
         if policy.batch_by_base:
@@ -157,7 +167,7 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
             # Exactly halfway rounds upward and would exceed available shares.
             return int(((shares+50)/per_lot).to_integral_value(rounding=ROUND_CEILING))-1
 
-        lots = min(lots, capacity(room//100*100), capacity(p.base//100*100)-abs(p.futures))
+        lots = min(lots, capacity(room//100*100), capacity(limit//100*100)-abs(p.futures))
         if lots < 1:
             return Decision(reason="额度或可用底仓不足一手")
         qty = round_shares(per_lot*lots)
@@ -165,7 +175,7 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
             return Decision(reason="ETF 可用份额不足")
         side = "买开" if signal == 1 else "卖开"
         algo, rate, minutes = policy.open_algo, policy.open_rate, policy.open_minutes
-    if p.traded and move != p.traded:
+    if qty and p.traded and move != p.traded:
         return Decision(reason="ETF 日内反向，两腿作废")
     if algo == "TWAP":
         end, reason = estimate(profile, start, qty, policy.forecast_rate, minutes)
@@ -181,3 +191,26 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
         if size:
             rows.append((day, group, code, action, size, TIMES[start], TIMES[end], algo, rate))
     return Decision(tuple(rows), reason)
+
+
+def balance(policy, pos, day, minute, contract, index_price, price, group, restricted):
+    """Hedge only the confirmed ETF deviation after cancelling unfilled quantities."""
+    if any(pd.isna(x) or not 0 < x < float("inf") for x in (price, index_price)):
+        return Decision(reason="缺价，无法配平")
+    target = Decimal(pos.base-pos.shares)*Decimal(str(price)) / (
+        Decimal(str(index_price))*MULTIPLIER[contract[:2]])
+    lots = int(target.to_integral_value(rounding=ROUND_HALF_UP))
+    if pos.futures*lots < 0:
+        lots = 0
+    delta = lots-pos.futures
+    if not delta:
+        return Decision(reason="已按整手配平")
+    opening = abs(lots) > abs(pos.futures)
+    if opening and restricted:
+        return Decision(reason="禁开期间无法补开期货")
+    if minute == TIMES[-1]:
+        return Decision(reason="收盘未配平")
+    side = ("买" if delta > 0 else "卖")+("开" if opening else "平")
+    row = (day, group, contract, side, abs(delta), TIMES[TIMES.index(minute)+1],
+           TIMES[-1], "GPercent", policy.balance_rate)
+    return Decision((row,), "期货配平")

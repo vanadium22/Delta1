@@ -10,7 +10,7 @@ import pandas as pd
 from .app_settings import local_path, output_directory
 from .backtest import Book, market_days, results
 from .basis import PRODUCTS
-from .decision import Policy, Position, decide
+from .decision import Policy, Position, balance, decide
 from .execution import Settings, schedule
 from .liquidity import history_start, volume_profile
 from .research import read_minutes
@@ -40,15 +40,17 @@ class BatchStrategy:
     exit: float
     open_start: str
     open_end: str
+    sell_entry: float = 85
+    sell_exit: float = 20
+    sell_stream: bool = False
     spot: str = "index"
 
     def __post_init__(self):
-        if self.product not in ("IC", "IM") or self.spot != "index" or type(self.window) is not int or self.window < 1:
-            raise ValueError("分批策略仅支持 IC 或 IM，窗口须为正整数")
-        if self.product == "IC" and not 0 <= self.exit < self.entry <= 100:
-            raise ValueError("IC 卖基差须满足 0 ≤ 平仓分位 < 开仓分位 ≤ 100")
-        if self.product == "IM" and not 0 <= self.entry < self.exit <= 100:
-            raise ValueError("IM 买基差须满足 0 ≤ 开仓分位 < 平仓分位 ≤ 100")
+        if self.product not in PRODUCTS or self.spot != "index" or type(self.window) is not int or self.window < 1:
+            raise ValueError("请核对组合和窗口")
+        if not (0 <= self.entry < self.exit <= 100 and 0 <= self.sell_exit < self.sell_entry <= 100
+                and self.entry < self.sell_entry):
+            raise ValueError("分位须在 0–100，买开低于买平和卖开，卖平低于卖开")
         if self.open_start not in TIMES or self.open_end not in TIMES or self.open_end < max("09:32", self.open_start):
             raise ValueError("开仓时段须为交易分钟，首笔最早 09:32 执行")
 
@@ -59,6 +61,8 @@ def intentions(front, strategy):
     staged = isinstance(s, BatchStrategy)
     if not front.series.eq(s.product+"00").all():
         raise ValueError("信号仅接受对应品种的 00 连续序列")
+    selling = staged and s.sell_stream
+    levels = (s.sell_entry, s.sell_exit) if selling else (s.entry, s.exit)
     history = deque(maxlen=s.window)
     prior = None
     parts = []
@@ -74,12 +78,11 @@ def intentions(front, strategy):
         entry_line = exit_line = np.nan
         samples = np.concatenate(history) if len(history) == s.window else np.array([])
         if samples.size:
-            entry_line, exit_line = np.percentile(samples, [s.entry, s.exit])
+            entry_line, exit_line = np.percentile(samples, levels)
         flags = np.full(len(rows), np.nan)
         zone = None
         for i in np.flatnonzero(valid):
             value = values[i]
-            selling = staged and s.product == "IC"
             opening = value >= entry_line if selling else value <= entry_line
             closing = value <= exit_line if selling else value >= exit_line
             if staged and (i+1 == len(TIMES) or not s.open_start <= TIMES[i+1] <= s.open_end):
@@ -165,16 +168,16 @@ def thresholds(frame):
     return frame.drop_duplicates("日期")[["日期", "历史日数", "样本数", "开仓线", "平仓线"]]
 
 
-def run_intents(root, data, policy=Policy(), settings=None, *, through=None, progress=None):
+def run_intents(root, data, policy=Policy(), settings=None, *, through=None, progress=None, sell_signals=None):
     signals = normalize_intents(data)
     last = through or signals.日期.iloc[-1]
     if last < signals.日期.iloc[-1]:
         raise ValueError("估值结束日早于末条初步信号")
     return run_strategy(root, signals.日期.iloc[0], last, None, policy, settings,
-                        progress=progress, imported=signals)
+                        progress=progress, imported=signals, sell_signals=sell_signals)
 
 
-def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settings=None, *, progress=None, imported=None):
+def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settings=None, *, progress=None, imported=None, sell_signals=None):
     root = output_directory(root)
     first, last = date.fromisoformat(str(first)), date.fromisoformat(str(last))
     if first > last:
@@ -192,7 +195,14 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     if imported is None:
         if progress:
             progress("计算分位线")
-        signals = intentions(front, strategy)
+        if isinstance(strategy, BatchStrategy):
+            policy = replace(policy, batch_by_base=True, open_start=strategy.open_start, open_end=strategy.open_end)
+            cfg = replace(cfg, open_cutoff=policy.open_end)
+            signals = intentions(front, replace(strategy, sell_stream=False))
+            other = intentions(front, replace(strategy, sell_stream=True))
+            sell_signals = other.loc[other.日期.ge(str(first)), INTENT_COLUMNS]
+        else:
+            signals = intentions(front, strategy)
     else:
         missing = (set(imported.日期) | {str(last)}) - set(front.trade_date)
         if missing:
@@ -201,7 +211,13 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     signals = signals.loc[signals.日期.ge(str(first))].reset_index(drop=True)
     if signals.empty:
         raise ValueError("所选日期无本地交易日")
+    if sell_signals is not None:
+        sell_signals = normalize_intents(sell_signals)
+        if not sell_signals[INTENT_COLUMNS[:-1]].equals(signals[INTENT_COLUMNS[:-1]]):
+            raise ValueError("买卖信号分钟或组合不匹配")
+        signals["卖侧"] = sell_signals.信号
     by_day = dict(tuple(signals.groupby("日期")))
+    resolved = dict.fromkeys(zip(signals.日期, signals.时间), np.nan) if sell_signals is not None else None
     bars_by_day = dict(tuple(front.groupby("trade_date")))
     book = Book(cfg)
     base = policy.initial_shares
@@ -227,6 +243,10 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
             raise ValueError(f"{day} 分钟行情不完整")
         events = dict(zip(by_day[day].时间, by_day[day].信号)) if day in by_day else {}
+        dual = sell_signals is not None and day in by_day
+        if dual:
+            sell = dict(zip(by_day[day].时间, by_day[day].卖侧))
+        watch, opening, held = [], 0, 0
         batches = []
         group_number = 0
         traded = 0
@@ -234,6 +254,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
 
         def on_minute(t):
             nonlocal base, group_number, traded, first_fill
+            nonlocal watch, opening, held
             price = stream[t][etf][0]
             if base is None and pd.notna(price) and price > 0:
                 base = policy.base(price)
@@ -243,15 +264,47 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             first_fill = len(book.fills)
             force = pre and t == trigger
             intent = events.get(t, np.nan)
-            if pd.isna(intent) and not force:
+            if watch and all(o.filled == o.size for o in watch):
+                watch = []
+            if dual:
+                other = sell.get(t, np.nan)
+                net = book.net(contract) or -book.net(etf)
+                side = held if watch else np.sign(net)
+                if not side:
+                    intent = -1 if intent == -1 else 1 if other == 1 else np.nan
+                elif side > 0:
+                    intent = -1 if watch and opening and intent == -1 else other
+                elif watch and opening and other == 1:
+                    intent = 1
+                resolved[day, t] = intent
+            if pd.isna(intent) and not force and not watch:
                 return
             if base is None:
                 audit.append({"日期": day, "时间": t, "信号": intent, "强平": force,
                               "实际合约": contract, "处理": "暂无有效 ETF 价格，无法初始化底仓"})
                 return
-            pending = [o for batch in batches for o in batch if o.filled < o.size
+            pending = [o for batch in batches for o in batch if not o.cancelled_at and o.filled < o.size
                        and (t < o.end or (cfg.fast and t < o.fast_end))]
             pos = Position(base, base+book.net(etf), book.net(contract), traded, bool(pending))
+            cancelled = ""
+            if force:
+                watch = []
+            if watch:
+                active = any(o in pending for o in watch)
+                changed = pd.notna(intent) and (intent != opening if opening else intent == held)
+                if not active or (changed and not force):
+                    if active:
+                        cancelled = "信号变化撤单"
+                        for o in watch:
+                            if o.filled < o.size:
+                                o.cancelled_at, o.reason = t, cancelled
+                        pending = [o for o in pending if not o.cancelled_at]
+                        pos = replace(pos, pending=bool(pending))
+                    elif any(o.filled for o in watch) and not force:
+                        cancelled = "窗口结束"
+                    watch = []
+            if pd.isna(intent) and not force and not cancelled:
+                return
             available = pos
             if force and pending:
                 # The previous session of expiry allows only reductions. Reserve
@@ -262,10 +315,14 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                                     futures=pos.futures+reserved(contract), pending=False)
             i = TIMES.index(t)
             group = f"{group_number+1:03d}"
-            decision = decide(policy, available, day=day, minute=t, contract=contract, signal=intent,
-                              index_price=indices[i], etf_price=price, profile=profile, group=group,
-                              restricted=restricted, force=force)
-            reason = decision.reason
+            if cancelled:
+                decision = balance(policy, pos, day, t, contract, indices[i], price, group, restricted)
+                reason = cancelled+"，"+decision.reason
+            else:
+                decision = decide(policy, available, day=day, minute=t, contract=contract, signal=intent,
+                                  index_price=indices[i], etf_price=price, profile=profile, group=group,
+                                  restricted=restricted, force=force)
+                reason = decision.reason
             if stage == "日历不足" and reason == "临期禁止开仓或加仓":
                 reason = "日历不足，暂停开仓或加仓"
             audit.append({"日期": day, "时间": t, "信号": intent, "强平": force,
@@ -276,7 +333,12 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             if decision.rows:
                 group_number += 1
                 frame = decision.orders()
-                batches.extend(schedule(frame, mapping, cfg))
+                scheduled = schedule(frame, mapping, cfg)
+                batches.extend(scheduled)
+                if not force and not cancelled:
+                    watch = [o for batch in scheduled for o in batch]
+                    opening = int(intent) if any(o.side.endswith("开") for o in watch) else 0
+                    held = opening or np.sign(pos.futures or base-pos.shares)
                 instructions.extend(decision.rows)
 
         book.session(day, stream, batches, on_minute)
@@ -286,7 +348,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         orders.extend(day_orders)
         futures = [o for o in day_orders if o["实际标的"] == contract]
         actual = base+book.net(etf)
-        if not 0 <= actual <= 2*base:
+        lower, upper = policy.bounds(base)
+        if not lower <= actual <= upper:
             raise ValueError("底仓越界，请检查交易决策")
         residual = bool(book.net(contract) or actual != base)
         if day == expiry and residual:
@@ -311,6 +374,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     data = pd.DataFrame(instructions, columns=COLUMNS)
     result = results(book, orders, normalize_signals(data) if len(data) else data)
     result["组合"] = pd.DataFrame(holdings)
+    if resolved is not None:
+        signals["信号"] = [resolved[d, t] for d, t in zip(signals.日期, signals.时间)]
     result["初步信号"] = signals[INTENT_COLUMNS]
     if imported is None:
         result["分位"] = thresholds(signals)

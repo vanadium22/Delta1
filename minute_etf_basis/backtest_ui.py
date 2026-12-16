@@ -15,7 +15,7 @@ from .signals import EXAMPLE, normalize_signals, write_signals, ratio
 
 
 PARAMETERS = [
-    ("quota", "融券额度（万元）", .0001), ("share_unit", "ETF 拆单单位（份）", 1),
+    ("quota", "底仓金额（万元）", .0001), ("share_unit", "ETF 拆单单位（份）", 1),
     ("etf_limit", "TWAP ETF 上限（%）", 100), ("fast_rate", "快速补单（%）", 100),
     ("etf_fee", "ETF 费（万分之）", 10000), ("open_fee", "开仓费（万分之）", 10000),
     ("close_fee", "平昨费（万分之）", 10000), ("today_fee", "平今费（万分之）", 10000),
@@ -114,6 +114,7 @@ class BacktestPanel(Panel):
         self.extra = ttk.Frame(self.config_box)
         self.batch_vars = {}
         for i, (key, title, default) in enumerate((
+                ("sell_entry", "卖开分位", "85"), ("sell_exit", "卖平分位", "20"),
                 ("start", "开仓起始", "09:32"), ("end", "开仓截止", "15:00"),
                 ("add", "每次开/加仓占底仓 %", "25"), ("cut", "每次平仓占余仓 %", "50"))):
             r, c = divmod(i, 2)
@@ -124,21 +125,18 @@ class BacktestPanel(Panel):
             self.controls.append(field)
             var.trace_add("write", self.changed)
         ttk.Label(self.extra, text="按指数减期货的年化分位。开仓时段含两端，平仓不限时段。").grid(
-            row=2, column=0, columnspan=4, sticky="w")
+            row=3, column=0, columnspan=4, sticky="w")
 
     def choose(self, event=None):
         self.config_box.pack(after=self.config_anchor, fill="x")
-        product = BATCH.get(self.picker.get())
-        self.policy.batch_mode(product)
-        self.labels["entry"].configure(text="开仓分位" if product else "低分位")
-        self.labels["exit"].configure(text="平仓分位" if product else "高分位")
-        if product:
+        staged = self.picker.get() in BATCH
+        self.policy.batch_mode(staged)
+        self.labels["entry"].configure(text="买开分位" if staged else "低分位")
+        self.labels["exit"].configure(text="买平分位" if staged else "高分位")
+        if staged:
             self.extra.grid(row=2, column=0, columnspan=6, sticky="w")
-            self.config_vars["product"].set(product)
         else:
             self.extra.grid_remove()
-        self.config_vars["entry"].set("85" if product == "IC" else "15")
-        self.config_vars["exit"].set("20" if product == "IC" else "80")
         self.end.set("")
         self.changed()
 
@@ -229,8 +227,6 @@ class BacktestPanel(Panel):
     def enable(self):
         for field in self.controls:
             field.state(["!disabled"])
-        if self.picker.get() in BATCH:
-            self.controls[1].state(["disabled"])
         self.direct.configure(state="normal" if self.kind == "指令" else "disabled")
         self.joint.configure(state="normal" if self.kind == "初步信号" else "disabled")
         self.export_button.configure(state="normal" if self.result else "disabled")
@@ -270,8 +266,9 @@ class BacktestPanel(Panel):
             v = {k: field.get().strip() for k, field in self.config_vars.items()}
             if name in BATCH:
                 extra = {k: field.get().strip() for k, field in self.batch_vars.items()}
-                config = BatchStrategy(BATCH[name], int(v["window"]), float(v["entry"]),
-                                       float(v["exit"]), extra["start"], extra["end"])
+                config = BatchStrategy(v["product"], int(v["window"]), float(v["entry"]),
+                                       float(v["exit"]), extra["start"], extra["end"],
+                                       float(extra["sell_entry"]), float(extra["sell_exit"]))
                 policy = replace(policy, fraction=ratio(extra["add"]+"%"), reduce=ratio(extra["cut"]+"%"))
             else:
                 config = Strategy(v["product"], "index", int(v["window"]), float(v["entry"]), float(v["exit"]))
@@ -306,8 +303,8 @@ class BacktestPanel(Panel):
             self.data = result["初步信号"]
             show(self.preview, self.data)
         stats = result["绩效"].iloc[0]
-        self.summary.set("    ".join(f"{k} {display(k, stats[k])}" for k in
-                         ("净损益", "实际累计收益率", "额度累计收益率", "实际最大回撤", "额度最大回撤", "周期胜率")))
+        self.summary.set("    ".join(f"{k.replace('额度', '底仓').replace('实际', '峰值占用')} {display(k, stats[k])}" for k in
+                         ("净损益", "额度累计收益率", "实际累计收益率", "额度最大回撤", "实际最大回撤", "周期胜率")))
         self.draw()
         self.navigation()
         self.enable()
@@ -318,6 +315,8 @@ class BacktestPanel(Panel):
             warning = "没有生成交易指令。"
         if "组合" in result and result["组合"].临期阶段.eq("日历不足").any():
             warning += "日历不足的日期已暂停新增仓位，请补齐日历核对强平。"
+        if result["订单"].撤单分钟.ne("").any():
+            warning += "含中途撤单，导出后用撤单回放.csv 复核。"
         self.notice.set(f"回测完成。{source}{warning}各表最多预览 2,000 行，导出包含全部记录。")
 
     def export(self):
@@ -338,7 +337,7 @@ class BacktestPanel(Panel):
         if data is None or c.winfo_width() < 150 or c.winfo_height() < 100:
             return
         right, bottom = c.winfo_width()-30, c.winfo_height()-34
-        lines = [("实际净值", "#1763aa"), ("额度净值", "#bd6323")]
+        lines = [("额度净值", "#1763aa"), ("实际净值", "#bd6323")]
         values = [1.] + [v for k, _ in lines for v in data[k]]
         low, high = min(values), max(values)
         span = high-low or .001
@@ -347,7 +346,7 @@ class BacktestPanel(Panel):
             c.create_line(92, y, right, y, fill="#d9e3eb")
             c.create_text(86, y, text=f"{low+span*i/4:.6f}", anchor="e")
         for i, (key, color) in enumerate(lines):
-            c.create_text(100+i*130, 14, text=key, fill=color, anchor="w")
+            c.create_text(100+i*130, 14, text=key.replace("额度", "底仓").replace("实际", "峰值占用"), fill=color, anchor="w")
             coords = [(92+(right-92)*j/len(data), bottom-(v-low)/span*(bottom-34))
                       for j, v in enumerate([1., *data[key]])]
             c.create_line(*coords, fill=color, width=2, dash=(6, 3) if i else ())

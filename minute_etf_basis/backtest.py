@@ -12,7 +12,7 @@ from .basis import PRODUCTS
 from .execution import MULTIPLIER, Settings, execute, schedule
 from .research import read_minutes, validate_day
 from .sample import contract_map
-from .signals import ETF, TIMES, normalize_signals
+from .signals import ETF, TIMES, replay_inputs
 
 FILL_COLUMNS = ("日期 分钟 交易组 组键 实际标的 方向 数量 收盘价 成交价 成交额 手续费 印花税 "
                 "滑点成本 平今手数 平昨手数 已实现毛损益 执行").split()
@@ -128,8 +128,8 @@ class Book:
         net = future+etf-(self.fees-fees)-(self.tax-tax)
         self.daily.append({"日期": day, "期货损益": future, "ETF损益": etf, "手续费": self.fees-fees,
                            "印花税": self.tax-tax, "滑点成本": self.slippage-slip, "净损益": net,
-                           "收盘敞口": exposure, "最大占用": peak, "额度本金": 2*self.cfg.quota,
-                           "实际收益率": net/peak if peak else 0., "额度收益率": net/(2*self.cfg.quota)})
+                           "收盘敞口": exposure, "最大占用": peak, "额度本金": self.cfg.quota,
+                           "实际收益率": net/peak if peak else 0., "额度收益率": net/self.cfg.quota})
 
 
 def market_days(root, products, first, last):
@@ -187,7 +187,13 @@ def month_bars(root, products, first, last):
 
 def run_backtest(source, root, settings=None, *, through=None, progress=None):
     cfg = settings or Settings()
-    signals = normalize_signals(source)
+    signals = replay_inputs(source)
+    cancellations = defaultdict(list)
+    if "撤单分钟" in signals:
+        for row in signals.itertuples():
+            if row.撤单分钟:
+                cancellations[row.日期, row.撤单分钟].append((row.交易组, row.标的))
+        signals = signals.drop(columns="撤单分钟")
     products = sorted({ETF.get(c, c[:2]) for c in signals.标的})
     instructions = dict(tuple(signals.groupby("日期")))
     first = signals.日期.iloc[0]
@@ -199,7 +205,15 @@ def run_backtest(source, root, settings=None, *, through=None, progress=None):
         if progress:
             progress(day)
         batches = schedule(instructions.pop(day, signals.iloc[:0]), mapping, cfg)
-        book.session(day, stream, batches)
+        lookup = {(o.group, o.requested): o for batch in batches for o in batch}
+
+        def cancel(t):
+            for key in cancellations.get((day, t), ()):
+                order = lookup[key]
+                if order.filled < order.size:
+                    order.cancelled_at, order.reason = t, "信号变化撤单"
+
+        book.session(day, stream, batches, cancel if cancellations else None)
         orders.extend(o.record() for group in batches for o in group)
     if instructions:
         raise ValueError("以下指令日缺行情 " + ", ".join(instructions))
@@ -221,7 +235,7 @@ def results(book, orders, signals):
         stats[prefix+"累计收益率"] = nav.iloc[-1]-1
         stats[prefix+"最大回撤"] = drawdown.max()
     order_table = pd.DataFrame(orders, columns=(
-        "日期 交易组 组键 标的 实际标的 方向 数量 开始 结束 算法 参与率 成交 快速成交 撤销 成交率 状态 末次限制"
+        "日期 交易组 组键 标的 实际标的 方向 数量 开始 结束 算法 参与率 成交 快速成交 撤销 成交率 状态 撤单分钟 末次限制"
     ).split())
     stats["撤余订单数"] = int(order_table.撤销.gt(0).sum())
     return {"绩效": pd.DataFrame([stats]), "每日": daily, "订单": order_table,
@@ -242,6 +256,11 @@ def export_results(result, root):
             if key == "指令" and not frame.empty:
                 from .signals import write_signals
                 write_signals(frame, folder/"指令.csv")
+                orders = result["订单"]
+                if orders.撤单分钟.ne("").any():
+                    keys = ["日期", "交易组", "标的"]
+                    replay = frame.merge(orders[keys+["撤单分钟"]], on=keys, how="left", validate="1:1")
+                    replay.to_csv(folder/"撤单回放.csv", index=False, encoding="utf-8-sig")
                 continue
             frame.to_csv(folder/(key+".csv"), index=False, encoding="utf-8-sig")
         folder.rename(target)

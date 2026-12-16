@@ -116,10 +116,10 @@ class Audit(TestCase):
         cfg = Settings(etf_limit=.01, share_unit=100, quota=100000000)
         out = run_intents(self.root, data, Policy(lots=2, initial_shares=300000,
                                                    open_minutes=2, close_minutes=2), cfg)
-        self.assertEqual(out["决策"].处理.tolist()[1:3], ["已有在途订单", "ETF 日内反向，两腿作废"])
+        self.assertEqual(out["决策"].处理.tolist()[1:4], ["已有在途订单", "窗口结束，期货配平", "ETF 日内反向，两腿作废"])
         self.assertEqual(out["指令"].数量.tolist(), [1, 300000, 1, 20000])
-        self.assertEqual(out["指令"].开始.tolist(), ["10:01"]*2+["09:33"]*2)
-        self.assertEqual(out["订单"].组键.unique().tolist(), ["2026-12-10/001", "2026-12-11/001"])
+        self.assertEqual(out["指令"].开始.tolist(), ["10:01"]*2+["10:03","09:33"])
+        self.assertEqual(out["订单"].组键.unique().tolist(), ["2026-12-10/001", "2026-12-10/002", "2026-12-11/001"])
         shares, lots = 300000, 0
         for day, trades in out["成交"].groupby("日期"):
             for f in trades.itertuples():
@@ -137,7 +137,7 @@ class Audit(TestCase):
         solo = run_intents(self.root, data.iloc[[0, 3, 4]], Policy(lots=1, open_minutes=1, close_minutes=1),
                            Settings(etf_limit=0))
         self.assertEqual(solo["指令"].数量.tolist(), [1, 300000, 1])
-        self.assertEqual(solo["组合"].期货手数.tolist(), [1, 0])
+        self.assertEqual(solo["组合"].期货手数.tolist(), [0, 0])
 
     def test_04_half_lot(self):
         frames = [session(10, 9), session(11, 10)]
@@ -352,7 +352,7 @@ class Audit(TestCase):
                         Policy(lots=1, close_algo="GPercent", close_rate=0))
         for mode, signal, side in [("只买基差",-1,"卖开"),("只卖基差",1,"买开")]:
             events = flags((15,"09:31",-signal),(15,"10:00",signal),(16,"10:00",-signal))
-            result = run_intents(self.root, events, Policy(side=mode,lots=1))
+            result = run_intents(self.root, events, Policy(min_ratio=int(signal < 0), max_ratio=1+int(signal < 0), lots=1))
             self.assertEqual(result["指令"].方向.iloc[0], side)
             self.assertEqual(result["组合"].期货手数.tolist(),[signal,0])
             self.assertIn("拦截反向", result["决策"].处理.iloc[0])
@@ -377,7 +377,8 @@ class Audit(TestCase):
         for frame in frames:
             frame["etf_volume_shares"] = 10000000.
             frame["index_annualized_pct"] = frame.minute_end.rank(method="dense")
-        for name, product in BATCH.items():
+        name, = BATCH
+        for product in ("IC", "IM"):
             sign = 1 if product == "IC" else -1
             for frame, times, extreme in [(frames[1], ["09:58","09:59","10:02","10:08"], -999*sign),
                                           (frames[2], ["09:35","09:40","09:45"], 999*sign)]:
@@ -385,9 +386,9 @@ class Audit(TestCase):
                 frame.loc[mask, "index_annualized_pct"] = np.roll(np.arange(240), 95)
                 frame.loc[mask & frame.minute_end.dt.strftime("%H:%M").isin(times), "index_annualized_pct"] = extreme
             save_month(self.root, frames)
-            conf = BatchStrategy(product, 1, 85 if sign==1 else 15, 20 if sign==1 else 80,
+            conf = BatchStrategy(product, 1, 15, 80,
                                  "10:00", "10:03")
-            policy = Policy(initial_shares=1600022, fraction=.25, reduce=.5, open_minutes=1,
+            policy = Policy(initial_shares=1600022, min_ratio=int(sign < 0), max_ratio=1+int(sign < 0), fraction=.25, reduce=.5, open_minutes=1,
                             close_minutes=1, initial_cash=100000000)
             result = run_saved(self.root, name, "2026-12-10", "2026-12-11", conf, policy, Settings())
             orders = result["指令"]
@@ -400,7 +401,7 @@ class Audit(TestCase):
             self.assertEqual(result["组合"].当日开仓手数.tolist(), [4,0])
             self.assertEqual(result["组合"].当日平仓手数.tolist(), [0,4])
             self.assertTrue(result["参数"].batch_by_base.iloc[0])
-            self.assertEqual(result["参数"].side.iloc[0], "只卖基差" if sign==1 else "只买基差")
+            self.assertEqual(result["参数"].max_ratio.iloc[0], 1+int(sign < 0))
 
     def test_17_no_fast_open_after_cutoff(self):
         save_month(self.root, [session(10,9)])
@@ -408,16 +409,98 @@ class Audit(TestCase):
                         open_start="10:00", open_end="10:00")
         result = run_intents(self.root, flags((10,"09:58",1),(10,"09:59",1),(10,"10:00",1)),
                              policy, Settings(fast=True,etf_limit=.1))
-        self.assertEqual(result["成交"].分钟.unique().tolist(), ["10:00"])
-        self.assertEqual(result["订单"].撤销.tolist(), [0,500000])
+        self.assertEqual(result["成交"].分钟.unique().tolist(), ["10:00", "10:01"])
+        self.assertEqual(result["成交"].方向.iloc[-1], "卖平")
+        self.assertEqual(result["订单"].撤销.tolist(), [0,500000,0])
         self.assertEqual(result["组合"].ETF偏离.iloc[0], -100000)
         self.assertEqual(result["订单"].快速成交.sum(), 0)
 
     def test_18_batch_parameters(self):
         from .strategy import BatchStrategy
         with self.assertRaises(ValueError):
-            BatchStrategy("IC",60,15,80,"09:32","15:00")
+            BatchStrategy("IC",60,15,80,"09:32","15:00", 10, 5)
         with self.assertRaises(ValueError):
             BatchStrategy("IM",60,15,80,"13:01","11:30")
         with self.assertRaises(ValueError):
             BatchStrategy("IM",60,15,80,"12:30","15:00")
+
+    def test_19_cancel_after_fill_and_balance_excess(self):
+        save_month(self.root, [session(10,9), session(11,10)])
+        for change in (0, -1):
+            data = flags((10,"10:00",1), (10,"10:01",1), (10,"10:02",change), (11,"09:31",np.nan))
+            out = run_intents(self.root, data, Policy(lots=8, open_minutes=4, initial_cash=12345678),
+                              Settings(etf_limit=.1, fast=True))
+            orders = out["订单"]
+            self.assertEqual(orders.成交.tolist(), [4,200000,3])
+            self.assertEqual(orders.撤单分钟.tolist(), ["10:02","10:02",""])
+            self.assertEqual(orders.方向.tolist(), ["买开","卖出","卖平"])
+            self.assertEqual(orders.参与率.iloc[-1], .30)
+            replay = run_backtest(export_results(out, self.root)/"撤单回放.csv", self.root,
+                                  Settings(etf_limit=.1, fast=True, share_unit=100, quota=12345678),
+                                  through="2026-12-11")
+            for table in ("每日", "订单", "成交", "持仓"):
+                pd.testing.assert_frame_equal(out[table], replay[table])
+            self.assertEqual(out["成交"].分钟.iloc[-1], "10:03")
+            self.assertEqual(out["组合"].ETF偏离.tolist(), [-200000,-200000])
+            self.assertEqual(out["组合"].期货手数.tolist(), [1,1])
+            self.assertAlmostEqual(out["每日"].额度收益率.iloc[0], out["每日"].净损益.iloc[0]/12345678)
+
+    def test_20_cancel_and_top_up_missing_futures(self):
+        save_month(self.root, [session(10,9)])
+        out = run_intents(self.root, flags((10,"10:00",-1), (10,"10:01",0)),
+                          Policy(lots=4, open_algo="GPercent", open_rate=.6, balance_rate=.01),
+                          Settings())
+        self.assertEqual(out["订单"].成交.tolist(), [4,600000,2])
+        self.assertEqual(out["组合"].期货手数.tolist(), [-2])
+        self.assertEqual(out["成交"].分钟.tolist()[-2:], ["10:02","10:03"])
+        frame = session(10,9)
+        frame["future_volume"] = 2.
+        save_month(self.root, [frame])
+        out = run_intents(self.root, flags((10,"10:00",-1),(10,"10:01",0)),
+                          Policy(lots=8, open_algo="GPercent", open_rate=.9, balance_rate=.5))
+        self.assertEqual(out["订单"].成交.tolist(), [1,900000,2])
+        self.assertEqual(out["组合"].期货手数.tolist(), [-3])
+
+    def test_21_limits_and_add(self):
+        save_month(self.root, [session(10,9)])
+        data = flags((10,"10:00",1), (10,"10:03",1), (10,"10:06",1))
+        for lower, upper, lots in ((1,1,0),(.5,1.5,2),(0,2,3)):
+            out = run_intents(self.root, data, Policy(initial_shares=1200022, min_ratio=lower,
+                                                      max_ratio=upper, lots=1, open_minutes=1))
+            self.assertEqual(out["组合"].期货手数.iloc[0], lots)
+            self.assertEqual(out["组合"].ETF实仓.iloc[0], 1200022-300000*lots)
+        for args in (dict(min_ratio=1.1), dict(max_ratio=.9), dict(balance_rate=0)):
+            with self.assertRaises(ValueError):
+                Policy(**args)
+
+    def test_22_pending_close_cancelled_on_reentry(self):
+        save_month(self.root, [session(10,9), session(11,10)])
+        data = flags((10,"10:00",1), (11,"10:00",0), (11,"10:01",1))
+        out = run_intents(self.root, data, Policy(lots=4, open_minutes=4, close_minutes=4))
+        self.assertEqual(out["订单"].成交.tolist(), [4,1200000,1,300000])
+        self.assertEqual(out["订单"].撤单分钟.tolist()[-2:], ["10:01","10:01"])
+        self.assertEqual(out["组合"].期货手数.tolist(), [4,3])
+
+    def test_23_both_directions_from_one_script(self):
+        from .strategy import BatchStrategy
+        from .strategy_runner import BATCH, run_saved
+        frames = [session(n, n-1) for n in (8,9,10,11)]
+        for frame in frames:
+            frame["index_annualized_pct"] = frame.minute_end.rank(method="dense")
+            frame["etf_volume_shares"] = 10000000.
+        frames[2]["index_annualized_pct"] = 241-frames[2]["index_annualized_pct"]
+        save_month(self.root, frames)
+        config = BatchStrategy("IF", 1, 15, 80, "09:32", "09:32")
+        policy = Policy(initial_shares=1200000, fraction=.25, reduce=1, open_minutes=1, close_minutes=1)
+        args = (self.root, next(iter(BATCH)), "2026-12-09", "2026-12-11", config, policy, Settings())
+        out = run_saved(*args)
+        self.assertEqual(out["组合"].期货手数.tolist(), [1,0,1])
+        self.assertTrue(run_saved(*args)["参数"].已复用.iloc[0])
+        frames[3]["index_annualized_pct"] *= -1
+        frames[3]["index_annualized_pct"] += 241
+        save_month(self.root, frames)
+        out = run_saved(*args)
+        self.assertEqual(out["组合"].期货手数.tolist(), [1,0,-1])
+        self.assertFalse(out["参数"].已复用.iloc[0])
+        direct = run_strategy(self.root, args[2], args[3], config, policy)
+        pd.testing.assert_frame_equal(out["成交"], direct["成交"])

@@ -53,7 +53,7 @@ class Decisions(TestCase):
         self.assertFalse(plan(0, Position(1000000, 500000, 1, -1)).rows)
         self.assertFalse(plan(1, Position(1000000, 1000000, 0, pending=True)).rows)
         self.assertFalse(plan(restricted=True).rows)
-        self.assertFalse(plan(1, Position(1000000, 700000, 1)).rows)
+        self.assertFalse(plan(1, Position(1000000, 700000, 1), Policy(add=False)).rows)
         self.assertTrue(plan(1, Position(1000000, 700000, 1), Policy(lots=1, add=True)).rows)
         self.assertEqual(plan(0, Position(1000000, 700000, 0)).rows[0][2], "510300")
 
@@ -122,7 +122,7 @@ class Simulation(TestCase):
         self.assertEqual(result["组合"].ETF底仓.iloc[0], 25000000)
         self.assertEqual(result["组合"].ETF偏离.iloc[-1], 0)
         self.assertEqual(result["每日"].ETF损益.iloc[1], 0)
-        self.assertEqual(result["每日"].额度本金.iloc[0], 2e8)
+        self.assertEqual(result["每日"].额度本金.iloc[0], 1e8)
         exported = export_results(result, self.root)
         replay = run_backtest(normalize_signals(exported/"指令.csv"), self.root, Settings(share_unit=100))
         self.assertAlmostEqual(result["绩效"].净损益.iloc[0], replay["绩效"].净损益.iloc[0])
@@ -141,7 +141,7 @@ class Simulation(TestCase):
         self.assertEqual(result["订单"].成交.tolist(), [1,10000,1,10000])
         self.assertEqual(result["组合"].ETF实仓.tolist(), [230000,240000])
         self.assertFalse(result["组合"].临期未清.any())
-        self.assertEqual(result["组合"].期货手数.tolist(), [1,0])
+        self.assertEqual(result["组合"].期货手数.tolist(), [0,0])
 
     def test_incomplete_exit_is_disclosed_not_fabricated(self):
         result = run_strategy(self.root, "2026-12-16", "2026-12-17", Strategy(window=2),
@@ -151,7 +151,7 @@ class Simulation(TestCase):
         self.assertEqual(result["组合"].ETF偏离.iloc[-1], -240000)
         self.assertEqual(result["组合"].期货手数.iloc[-1], 1)
         self.assertEqual(result["参数"].组数.iloc[0], 2)
-        self.assertEqual(result["每日"].额度本金.iloc[0], 2e8)
+        self.assertEqual(result["每日"].额度本金.iloc[0], 1e8)
 
     def test_gpercent_and_null_prior_no_trade(self):
         result = run_strategy(self.root, "2026-12-16", "2026-12-17", Strategy(window=2),

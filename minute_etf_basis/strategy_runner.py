@@ -19,7 +19,7 @@ from .strategy import BatchStrategy, run_intents
 
 
 DIRECTORY = Path(__file__).with_name("strategy")
-BATCH = {"04_IC只卖基差_分批": "IC", "05_IM只买基差_分批": "IM"}
+BATCH = {"04_双向分位_分批"}
 
 
 def available():
@@ -72,7 +72,7 @@ def _write(data, path, checksum):
 
 def saved_intents(root, name, first, last, config):
     root = output_directory(root)
-    if name in BATCH and (not isinstance(config, BatchStrategy) or config.product != BATCH[name]):
+    if name in BATCH and not isinstance(config, BatchStrategy):
         raise ValueError("所选策略与分批参数不一致")
     if name not in available():
         raise ValueError("请选择 strategy 目录中的现有策略")
@@ -107,17 +107,22 @@ def run_saved(root, name, first, last, config, policy, settings, through=None, p
     if progress:
         progress("核对策略与历史行情")
     data, hit, key = saved_intents(root, name, first, last, config)
+    sell = None
+    if name in BATCH:
+        sell, reused, sell_key = saved_intents(root, name, first, last, replace(config, sell_stream=True))
+        hit = hit and reused
     if progress:
         progress("已复用初步信号" if hit else "已生成并保存初步信号")
     if name in BATCH:
-        policy = replace(policy, add=True, batch_by_base=True, open_start=config.open_start,
-                         open_end=config.open_end, side="只卖基差" if config.product == "IC" else "只买基差")
-    out = run_intents(root, data, policy, settings, through=through, progress=progress)
+        policy = replace(policy, batch_by_base=True, open_start=config.open_start,
+                         open_end=config.open_end)
+    out = run_intents(root, data, policy, settings, through=through, progress=progress, sell_signals=sell)
     out["参数"] = out["参数"].assign(策略=name, 信号缓存=key, 已复用=hit, 信号结束日=last,
                                   窗口=config.window, 低分位=min(config.entry, config.exit),
                                   高分位=max(config.entry, config.exit))
     if name in BATCH:
-        out["参数"] = out["参数"].assign(开仓分位=config.entry, 平仓分位=config.exit,
+        out["参数"] = out["参数"].assign(买开分位=config.entry, 买平分位=config.exit, 卖侧缓存=sell_key,
+                                      卖开分位=config.sell_entry, 卖平分位=config.sell_exit,
                                       分位口径="指数减期货年化", 每批开仓占底仓=policy.fraction,
                                       每批减仓占余仓=policy.reduce, 初始底仓份额=out["组合"].ETF底仓.iloc[0])
     return out

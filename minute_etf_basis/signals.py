@@ -146,6 +146,23 @@ def normalize_intents(frame):
     return data.sort_values(["日期", "时间"], ignore_index=True)
 
 
+def replay_inputs(source):
+    """Accept optional explicit cancellation times without changing the v1 producer."""
+    frame = source if isinstance(source, pd.DataFrame) else read_table(source)
+    if list(frame) != COLUMNS + ["撤单分钟"]:
+        return normalize_signals(frame)
+    data = normalize_signals(frame[COLUMNS])
+    times = []
+    for day, start, cancel in frame[["日期", "开始", "撤单分钟"]].itertuples(index=False, name=None):
+        day = day.date() if isinstance(day, datetime) else date.fromisoformat(str(day))
+        t = "" if pd.isna(cancel) or cancel == "" else minute(cancel)
+        if t and t < minute(start):
+            raise ValueError("撤单分钟早于委托开始")
+        times.append((day, t))
+    data["撤单分钟"] = [t for _, t in sorted(times, key=lambda pair: pair[0])]
+    return data
+
+
 def read_inputs(paths):
     frames = [read_table(p) for p in paths]
     columns = list(frames[0])
@@ -154,4 +171,4 @@ def read_inputs(paths):
     data = pd.concat(frames, ignore_index=True)
     if columns == INTENT_COLUMNS:
         return "初步信号", normalize_intents(data)
-    return "指令", normalize_signals(data)
+    return "指令", replay_inputs(data)
