@@ -227,7 +227,7 @@ def line_chart(sheet, title, axis_title, series_count, first, last, anchor, tick
     sheet.add_chart(chart, anchor)
 
 
-def write_position_sheet(book, days, snapshots, account_positions, swap_exposure):
+def write_position_sheet(book, days, snapshots, account_positions, swap_exposure, *, plot_from=None):
     sheet = book.create_sheet(SHEET_NAME)
     sheet.sheet_view.showGridLines = False
     sheet.sheet_view.zoomScale = 85
@@ -260,8 +260,10 @@ def write_position_sheet(book, days, snapshots, account_positions, swap_exposure
     def sums(day, keys, metric):
         return total([pairs[day][key][metric] for key in keys])
 
+    first_date = date.fromisoformat(plot_from) if plot_from else dates[days[0]]
+
     def plot(title, labels, data, axis="万元"):
-        data = list(data)
+        data = [row for row in data if row[0] >= first_date]
         if any(value is not None for row in data for value in row[1:]):
             blocks.append((title, axis, ("交易日", *labels), data))
         else:
@@ -366,7 +368,7 @@ def write_position_sheet(book, days, snapshots, account_positions, swap_exposure
     if absent_charts:
         sheet.append(["缺可用数据的图", "；".join(absent_charts)])
         end += 1
-    tick_days = max(1, ((dates[days[-1]] - dates[days[0]]).days + 5) // 6)
+    tick_days = max(1, ((dates[days[-1]] - first_date).days + 5) // 6)
     for i, (title, unit, headers, data) in enumerate(blocks):
         sheet.append([])
         sheet.append([title])

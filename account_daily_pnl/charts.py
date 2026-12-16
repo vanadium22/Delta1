@@ -38,8 +38,8 @@ def write_charts(paths, history, annual):
     app = QGuiApplication.instance() or QGuiApplication([])
     family = chart_font()
     for path, timeline, title, key in (
-        (paths[0], history, "历史至今 · 账户收益", "history_pnl"),
-        (paths[1], annual, f"{annual[-1]['day'][:4]}年 · 账户收益", "ytd_pnl"),
+        (paths[0], history, "区间 · 账户收益", "interval_pnl"),
+        (paths[1], annual, f"{annual[-1]['day'][:4]}年 · 账户收益", "interval_pnl"),
     ):
         write_chart(path, timeline, title, key, family)
     # Hold the Qt application while fonts and images are in use.

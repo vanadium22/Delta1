@@ -97,7 +97,7 @@ class SupplementalTests(unittest.TestCase):
                 "security_fields", codes=sorted(names), fields=["sec_name", "fund_trackindexcode"])
 
     def test_scheduled_desk_source_and_supplemental_workbook_keep_gaps_visible(self):
-        anchor, first, missing, last = "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"
+        anchor, first, missing, last = "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"
         archive = self.root / "archive"
         for day, values in ((anchor, (30, 20, 90)), (first, (12, 23, 99)), (last, (21, 36, 120))):
             folder = archive / day

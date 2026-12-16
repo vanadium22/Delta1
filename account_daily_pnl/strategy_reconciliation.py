@@ -262,6 +262,9 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
             print(f"策略台数据检查：{note}", flush=True)
         return None
     report_day = latest["report_date"]
+    if target >= REPORTING_START and report_day != target:
+        print(f"策略台 {target} 日报或 5526 收益待补，最近可对账日为 {report_day}。", flush=True)
+        return None
     selection = f"账户截止 {target}，对账使用 {report_day} 日报及同日 5526。"
     print(selection, flush=True)
     if report_day < target:
@@ -271,6 +274,9 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
     report_days = [day for day in days if day <= report_day]
     timeline = reconcile(report_days, snapshots, accounts)
     current = timeline[-1]
+    if target >= REPORTING_START and current["daily"]["replacement"] is None:
+        print(f"策略台 {target} 当日合计缺少可比数据，暂停发送。", flush=True)
+        return None
     latest_by_year = {row["day"][:4]: row for row in timeline}
     summary = [(label, *(rounded(current[period][key]) for period in ("daily", "annual", "history")))
                for key, label in METRICS]
@@ -319,7 +325,7 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
                number_formats=dict.fromkeys((*summary_columns[1:], *metrics_columns, *start_columns[-2:],
                                               *etf_columns[5:12], *etf_columns[13:15]), "#,##0.00"),
                add_sheets=lambda book: write_position_sheet(book, days, snapshots, account_positions or {},
-                                                            swap_exposure or {}))
+                                                            swap_exposure or {}, plot_from=chart_start))
 
     from .business_charts import write_strategy_chart
 

@@ -153,9 +153,9 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertIsNone(new["comparison"]["daily"]["pnl"]["business_total"])
         self.assertEqual(new["comparison"]["ytd"]["pnl"]["business_total"], "18.00")
 
-    def test_december_first_charts_run_from_prior_close_and_keep_lagging_dates(self):
-        days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04",
-                "2026-12-07", "2026-12-08"]
+    def test_december_eighth_charts_run_from_prior_close_and_keep_lagging_dates(self):
+        days = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11",
+                "2026-12-14", "2026-12-15"]
         columns = (*VALUATION_COLUMNS, *POSITION_FIELDS, *INDEX_QUOTE_FIELDS)
         reports = []
         for i, day in enumerate(days[:5]):
@@ -186,17 +186,17 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(report["timeline"][0]["interval"]["business_total"], "20.00")
         reporting = report["reporting"]
         self.assertEqual(reporting["sources_through"], {"account": through, "swap": latest["date"]})
-        self.assertEqual(reporting["start"], "2026-12-01")
+        self.assertEqual(reporting["start"], "2026-12-08")
         for scope in ("annual", "history"):
             view = reporting["profit"][scope]
-            self.assertEqual(view["latest"], "2026-12-04")
+            self.assertEqual(view["latest"], "2026-12-11")
             self.assertEqual([row["day"] for row in view["rows"]], days[1:])
             self.assertEqual([row["daily"] for row in view["rows"]], ["20.00"] * 4 + [None, None])
             self.assertEqual([row["cumulative"] for row in view["rows"]],
                              ["20.00", "40.00", "60.00", "80.00", None, None])
         ratio_chart = reporting["exposure"]
-        self.assertEqual(ratio_chart["latest"], "2026-12-04")
-        self.assertEqual(ratio_chart["rows"][3], {"day": "2026-12-04", "net": "-25000", "index_mark": "1200000",
+        self.assertEqual(ratio_chart["latest"], "2026-12-11")
+        self.assertEqual(ratio_chart["rows"][3], {"day": "2026-12-11", "net": "-25000", "index_mark": "1200000",
                                                  "single_side": "600000",
                                                  "ratio": str(Decimal(-25000) / Decimal(600000))})
         self.assertTrue(all(row["ratio"] is None for row in ratio_chart["rows"][-2:]))

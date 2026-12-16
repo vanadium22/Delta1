@@ -5,7 +5,39 @@ from decimal import Decimal
 from .ledger import ZERO, total
 
 
-REPORTING_START = "2026-12-01"
+REPORTING_START = "2026-12-08"
+
+
+def report_target(completed, requested=None):
+    """The verified exchange calendar excludes the Shanghai run date."""
+    if len(completed) < 2:
+        raise ValueError("基准日之后尚无足够的交易日计算 T-2。")
+    cutoff = completed[-2]
+    if requested and (requested not in completed or requested > cutoff):
+        raise ValueError(f"{requested} 必须为基准日之后且不晚于 T-2（{cutoff}）的交易日。")
+    return requested or cutoff
+
+
+def account_chart_rows(rows, start):
+    """Rebase the plot without changing archival account totals or series."""
+    result, sums = [], {}
+    for row in rows:
+        if row["day"] < start:
+            continue
+        key = row["account"]
+        sums[key] = total([sums.get(key, ZERO), row["pnl"]])
+        result.append({**row, "interval_pnl": sums[key]})
+    return result
+
+
+def incomplete_reports(target, strategy_day, report):
+    reporting = report["reporting"]
+    latest = {"策略台": strategy_day, "指增收益": reporting["profit"]["annual"]["latest"],
+              "指数敞口": reporting["exposure"]["latest"], **report["desk_days"]}
+    latest.update(reporting.get("sources_through", {}))
+    for group, title in (("lending", "融券"), ("client_position", "多头业务")):
+        latest[title] = report["swap_business"]["groups"][group]["annual"]["latest"]
+    return [f"{title}（{day or '无数据'}）" for title, day in latest.items() if day != target]
 
 
 def chart_days(calendar, start):

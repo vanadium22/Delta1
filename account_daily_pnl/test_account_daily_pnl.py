@@ -110,7 +110,7 @@ class DailyReportTests(unittest.TestCase):
             ])
         with (patch("account_daily_pnl.sources.BctClient", FakeBct),
               patch("account_daily_pnl.business_charts.write_strategy_chart", wraps=write_strategy_chart) as render):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
         self.assertEqual(render.call_count, 2)
         for call, scope, filename in zip(render.call_args_list, ("annual", "history"), (CHART_NAME, HISTORY_CHART_NAME)):
             self.assertEqual(call.args, (self.outputs / filename, [
@@ -135,7 +135,7 @@ class DailyReportTests(unittest.TestCase):
         args = ["--data", str(self.root), "--output", str(self.outputs), "--scheduled", "--no-wind",
                 "--chart-start", "2025-12-30", "--strategy-source-dir", str(self.args.strategy_source_dir),
                 "--wa-output", str(result)]
-        days = ["2025-12-30", "2025-12-31"]
+        days = ["2025-12-30", "2025-12-31", "2026-01-05"]
         log = StringIO()
         with (patch.object(app, "trading_days", return_value=(days, days[-1])),
               patch("account_daily_pnl.setup_daily.configure_credentials", return_value=FakeBct(None)),
@@ -170,7 +170,7 @@ class DailyReportTests(unittest.TestCase):
 
         (self.args.strategy_source_dir / f"D1策略台日报_{BASE_DAY}.xlsx").unlink()
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 0)
         book = load_workbook(self.outputs / BOOK_NAME, read_only=True, data_only=True)
         try:
             metrics = {row[0]: row[1:] for row in book["收益汇总"].iter_rows(min_row=2, max_col=3, values_only=True)}
@@ -182,7 +182,7 @@ class DailyReportTests(unittest.TestCase):
         (self.args.strategy_source_dir / "D1策略台日报_2025-12-30.xlsx").unlink()
         previous = [sha256(self.outputs / name) for name in (BOOK_NAME, CHART_NAME)]
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 2)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 2)
         self.assertEqual([sha256(self.outputs / name) for name in (BOOK_NAME, CHART_NAME)], previous)
 
     def write_index_mail_fixture(self):
@@ -227,7 +227,7 @@ class DailyReportTests(unittest.TestCase):
         write_book(self.outputs / SUPPLEMENTAL_BOOK, [("2602每日收益", ("交易日", "日净收益"), [])])
         old = create_manifest(self.outputs)
         self.assertEqual(len(old["mail"]["attachments"]), 3)
-        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-01"})
+        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-08"})
         new = create_manifest(self.outputs)
         self.assertEqual(len(new["mail"]["attachments"]), 4)
         supplemental = new["mail"]["attachments"][-1]
@@ -238,7 +238,7 @@ class DailyReportTests(unittest.TestCase):
                  "境内指数互换台收益.png", "境内期权对冲台收益.png"]
         for name in names:
             (self.outputs / name).write_bytes(name.encode())
-        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-01",
+        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-08",
                                                   "additional_charts": {name: sha256(self.outputs / name) for name in names}})
         report = create_manifest(self.outputs)
         self.assertEqual(len(report["mail"]["attachments"]), 8)
@@ -252,7 +252,7 @@ class DailyReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "报表发生变化"):
             create_manifest(self.outputs)
 
-    def test_full_workbench_run_includes_six_business_charts_with_lag(self):
+    def test_full_workbench_uses_t_minus_two_and_freezes_one_complete_report(self):
         from openpyxl import Workbook
         from account_daily_pnl.desk_pnl import DESKS
         from account_daily_pnl.index_positions import INDEX_QUOTE_FIELDS, MARKET, POSITION_FIELDS
@@ -263,10 +263,10 @@ class DailyReportTests(unittest.TestCase):
         from account_daily_pnl.test_swap_report import make_swap
         from account_daily_pnl.swap_report import VALUATION_COLUMNS
 
-        prior, earlier, day, target = "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"
+        prior, earlier, day, target = "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"
         strategy = self.root / "strategy-source"
         pnl_archive = self.root / "desk-source"
-        atomic_json(self.root / "inputs/config.local.json", {})
+        atomic_json(self.root / "inputs/config.local.json", {"chart_start": "2026-12-01"})
         swaps = {}
         swap_columns = (*VALUATION_COLUMNS, *POSITION_FIELDS, *INDEX_QUOTE_FIELDS, "源合同备注", "源日期")
         for stamp, value in ((prior, 6), (earlier, 10), (day, 28)):
@@ -305,7 +305,7 @@ class DailyReportTests(unittest.TestCase):
         result = self.root / "wa-result.json"
         args = ["--data", str(self.root), "--output", str(self.outputs), "--scheduled", "--no-download",
                 "--no-wind", "--strategy-source-dir", str(strategy), "--wa-output", str(result)]
-        swap = {"requested_date": target, "date": day, "path": str(swaps[day]), "sha256": sha256(swaps[day]), "notes": []}
+        swap = {"requested_date": day, "date": day, "path": str(swaps[day]), "sha256": sha256(swaps[day]), "notes": []}
         with (patch.object(app, "trading_days", return_value=([prior, earlier, day, target], target)),
               patch("account_daily_pnl.swap_report.check_swap", return_value=swap),
               patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=(swaps, [])),
@@ -313,15 +313,26 @@ class DailyReportTests(unittest.TestCase):
               patch("account_daily_pnl.desk_pnl.archive_path", return_value=pnl_archive)):
             self.assertEqual(app.main(args), 0)
             first_checksum = sha256(self.outputs / "补充业务收益.xlsx")
+            first_mail = app.read_json(result)
+            from account_daily_pnl.resend import latest_report
+            pointer, frozen = latest_report(self.outputs)
+            self.assertEqual(pointer["day"], day)
+            self.assertEqual(frozen, first_mail["mail"])
             with patch("account_daily_pnl.contract_audit.load_workbook", side_effect=AssertionError("应复用原表缓存")):
                 self.assertEqual(app.main(args), 0)
             self.assertEqual(first_checksum, sha256(self.outputs / "补充业务收益.xlsx"))
+            self.assertEqual(first_mail, app.read_json(result))
+            self.assertEqual(latest_report(self.outputs)[0], pointer)
+            with patch("account_daily_pnl.swap_report.check_swap", return_value={**swap, "date": earlier}):
+                self.assertEqual(app.main([*args[:-1], str(self.root / "missing.json")]), 2)
+                self.assertFalse((self.root / "missing.json").exists())
+                self.assertEqual(latest_report(self.outputs)[0], pointer)
         info = app.read_json(self.outputs / INDEX_REPORT)
         series = info["swap_business"]["groups"]["lending"]["history"]
         self.assertEqual(series["latest"], day)
-        self.assertEqual([x["daily"] for x in series["rows"]], ["4", "18", None])
+        self.assertEqual([x["daily"] for x in series["rows"]], ["4", "18"])
         client = info["swap_business"]["groups"]["client_position"]["history"]["rows"]
-        self.assertEqual([Decimal(x["daily"]) if x["daily"] else None for x in client], [4, 23, None])
+        self.assertEqual([Decimal(x["daily"]) if x["daily"] else None for x in client], [4, 23])
         from account_daily_pnl.supplemental import BOOK_NAME as SUPPLEMENTAL
         with (self.outputs / SUPPLEMENTAL).open("rb") as stream:
             book = load_workbook(stream, read_only=True, data_only=True)
@@ -353,7 +364,7 @@ class DailyReportTests(unittest.TestCase):
                 self.assertEqual({r[raw_header.index("合约编号")] for r in raw_rows}, {"C", "D"})
                 _, *profit = list(book["指增收益日汇总"].values)
                 self.assertEqual([(r[0].date().isoformat(), r[4]) for r in profit],
-                                 [(earlier, 6), (day, 27), (target, None)])
+                                 [(earlier, 6), (day, 27)])
                 self.assertEqual({r[0].date().isoformat() for r in list(book["业务敞口明细"].values)[1:]}, {day})
                 exposure = list(book["指数敞口日汇总"].values)[1:]
                 self.assertEqual({r[0].date().isoformat() for r in exposure}, {earlier, day})
@@ -407,10 +418,10 @@ class DailyReportTests(unittest.TestCase):
     def test_restart_backfills_skipped_trading_days(self):
         with (patch("account_daily_pnl.sources.BctClient", FakeBct),
               patch("account_daily_pnl.daily_cache.read_source", wraps=read_source) as load_flow):
-            app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31))
-            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7))
             digest = sha256(self.outputs / "场内账户_2026-01-05.xlsx")
-            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7))
         days = ["2025-12-30", "2025-12-31", "2026-01-05"]
         self.assertEqual([call.args[2] for call in load_flow.call_args_list], days)
         for day, count in zip(days, (3, 2, 2)):
@@ -467,7 +478,7 @@ class DailyReportTests(unittest.TestCase):
 
     def test_historical_flow_edit_replays_only_from_its_trading_day(self):
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7))
         first = sha256(self.outputs / "场内账户_2025-12-30.xlsx")
         day = "2025-12-31"
         write_source(self.root / "flows" / f"{day}.xlsx", "flow", day, [
@@ -475,7 +486,7 @@ class DailyReportTests(unittest.TestCase):
         ])
         with (patch("account_daily_pnl.sources.BctClient", FakeBct),
               patch("account_daily_pnl.daily_cache.read_source", wraps=read_source) as load_flow):
-            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7))
         self.assertEqual([call.args[2] for call in load_flow.call_args_list], [day, "2026-01-05"])
         self.assertEqual(self.summary("2026-01-05")["2602"]["单日盈亏"], 41)
         self.assertEqual(sha256(self.outputs / "场内账户_2025-12-30.xlsx"), first)
@@ -531,7 +542,7 @@ class DailyReportTests(unittest.TestCase):
             events = [*FakeBct.events, record(revised, "old", "BUYER", 2, 10, code=code, account="5526")]
 
         with patch("account_daily_pnl.sources.BctClient", OriginalBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7)), 0)
         archive = self.root / "flows" / f"{revised}.xlsx"
         old_sha = sha256(archive)
         prior = sha256(self.outputs / f"场内账户_{first}.xlsx")
@@ -540,7 +551,7 @@ class DailyReportTests(unittest.TestCase):
         self.args.refresh_flow_range = [(revised, "2026-01-03")]
         with (patch("account_daily_pnl.sources.BctClient", CorrectedBct),
               patch("account_daily_pnl.daily_cache.read_source", wraps=read_source) as replay):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7)), 0)
         self.assertEqual([call.args[2] for call in replay.call_args_list], [revised, latest])
         self.assertEqual(sha256(self.root / "flows" / "_revisions" / revised / f"{old_sha}.xlsx"), old_sha)
         self.assertEqual(sha256(self.outputs / f"场内账户_{first}.xlsx"), prior)
@@ -605,7 +616,7 @@ class DailyReportTests(unittest.TestCase):
 
     def test_explicit_review_reports_pending_when_bct_returns_anomalous_empty_day(self):
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
         day = "2025-12-30"
         old = sha256(self.root / "flows" / f"{day}.xlsx")
         self.args.refresh_flow_date = [day]
@@ -615,14 +626,14 @@ class DailyReportTests(unittest.TestCase):
             events = []
 
         with patch("account_daily_pnl.sources.BctClient", EmptyBct), redirect_stdout(StringIO()) as log:
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 2)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 2)
         self.assertIn(f"指定回查仍待核：{day}", log.getvalue())
         self.assertEqual(sha256(self.root / "flows" / f"{day}.xlsx"), old)
 
     def test_historical_mark_edit_revalues_two_days_without_reopening_flows(self):
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31))
-            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7))
         day = "2025-12-31"
         write_source(self.root / "snapshots" / f"{day}.xlsx", "snapshot", day, [{
             "tradingDate": day, "instrumentId": "600000.SH", "instrumentQuote": 109,
@@ -630,7 +641,7 @@ class DailyReportTests(unittest.TestCase):
         }])
         with (patch("account_daily_pnl.sources.BctClient", FakeBct),
               patch("account_daily_pnl.daily_cache.read_source", wraps=read_source) as load_flow):
-            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 7))
         load_flow.assert_not_called()
         self.assertEqual(self.summary(day)["2602"]["单日盈亏"], -12)
         self.assertEqual(self.summary("2026-01-05")["2602"]["单日盈亏"], 26)
@@ -646,7 +657,7 @@ class DailyReportTests(unittest.TestCase):
         ])])
         self.args.only_day = True
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1))
         row = self.summary("2025-12-30")["2602"]
         self.assertEqual(row["期初总权益"], 1000)
         self.assertEqual(row["总权益"], 1120)
@@ -700,7 +711,7 @@ class DailyReportTests(unittest.TestCase):
             (self.root / name).write_bytes(b"sample-fixture")
         destination = Path(self.sandbox.name) / "seed.zip"
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31))
+            app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1))
         make_seed(self.root, destination, ["2025-12-30"], {"2025-12-30"}, "2025-12-30")
         company = Path(self.sandbox.name) / "company"
         install_seed(company, destination)
@@ -788,9 +799,9 @@ class DailyReportTests(unittest.TestCase):
         self.args.no_download = True
         self.args.date = "2025-12-30"
         with patch("account_daily_pnl.__main__.export_reports", return_value=(None, {}, {})):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 2)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 2)
         with patch("account_daily_pnl.__main__.export_reports", return_value=(self.args.date, {}, {})):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
 
     def test_daily_falls_back_and_retries_when_bct_has_not_published_the_target(self):
         class DelayedBct(FakeBct):
@@ -800,17 +811,17 @@ class DailyReportTests(unittest.TestCase):
         prior, target = "2025-12-30", "2025-12-31"
         state = self.root / "download_state.json"
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
         log = StringIO()
         with patch("account_daily_pnl.sources.BctClient", DelayedBct), redirect_stdout(log):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 0)
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], prior)
         self.assertEqual(app.read_json(state)["latest_live_snapshot"], prior)
         self.assertFalse((self.root / "flows" / f"{target}.xlsx").exists())
         self.assertIn(f"账户收益截至 {prior}", log.getvalue())
 
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 0)
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], target)
         self.assertEqual(app.read_json(state)["latest_live_snapshot"], target)
         self.assertEqual(read_source(self.root / "flows" / f"{target}.xlsx", "flow", target), [])
@@ -818,16 +829,16 @@ class DailyReportTests(unittest.TestCase):
     def test_daily_falls_back_if_latest_flow_is_present_but_market_price_is_missing(self):
         prior, target = "2025-12-30", "2025-12-31"
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
         write_source(self.root / "flows" / f"{target}.xlsx", "flow", target, [])
         self.args.no_download = True
-        self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
+        self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 0)
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], prior)
         self.assertFalse((self.outputs / f"场内账户_{target}.xlsx").exists())
 
         self.args.no_download = False
         with patch("account_daily_pnl.sources.BctClient", FakeBct):
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 6)), 0)
         self.assertEqual(load_series(self.outputs / SERIES_FILENAME)["through"], target)
         self.assertEqual(self.summary(target)["2602"]["单日盈亏"], -24)
 
@@ -836,8 +847,8 @@ class DailyReportTests(unittest.TestCase):
         self.args.only_day = True
         client = FakeBct(None)
         with patch("account_daily_pnl.setup_daily.configure_credentials", return_value=client) as configure:
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
-            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2025, 12, 31)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
+            self.assertEqual(app.run(self.args, self.root, self.outputs, datetime(2026, 1, 1)), 0)
         self.assertEqual(configure.call_count, 1)
         self.assertTrue(configure.call_args.kwargs["allow_picker"])
 

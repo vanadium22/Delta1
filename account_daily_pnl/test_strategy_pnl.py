@@ -257,11 +257,13 @@ class StrategyPnlTests(unittest.TestCase):
                       "921446.CSI": {"name": "专用标的", "空头": ["25", "250000", "300000", "-5"],
                                      "多头": ["50", "500000", "600000", "60"]}} for day in days[:2]}
         self.assertEqual(publish_strategy(self.root, self.root, outputs, days, source_dir=source,
-                                          account_positions=positions, swap_exposure=swap), days[-1])
+                                          account_positions=positions, swap_exposure=swap, chart_start=days[1]), days[-1])
         book = load_workbook(outputs / BOOK_NAME)
         try:
             sheet = book[SHEET_NAME]
             self.assertEqual(len(sheet._charts), 12)
+            chart_dates = {r[0].date().isoformat() for r in sheet.values if hasattr(r[0], "date")}
+            self.assertEqual(chart_dates, set(days[1:]))
             self.assertTrue(all(chart.display_blanks == "gap" for chart in sheet._charts))
             contracts = [row for row in book[DIFFERENCE_SHEET].values if row[1] == "IF2612.CFE"]
             self.assertEqual(contracts[0][3:9], (-2, -3, -1, -2400000, -3600000, -1200000))
@@ -280,8 +282,8 @@ class StrategyPnlTests(unittest.TestCase):
             self.assertTrue(all(value is None for value in sums[1][4:8]))
             rows = list(sheet.values)
             chart_data = next(i for i, row in enumerate(rows) if row[0] == "5526 · 沪深300净名本")
-            self.assertEqual(rows[chart_data + 2][1:4], (-240, -360, -120))
-            self.assertEqual(rows[chart_data + 3][1:4], (None, -360, None))
+            self.assertEqual(rows[chart_data + 2][1:4], (None, -360, None))
+            self.assertEqual(rows[chart_data + 3][1:4], (-240, -360, -120))
         finally:
             book.close()
 

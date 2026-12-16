@@ -20,7 +20,7 @@ from .daily_cache import digest, funding_inputs, price_inputs, resume, save, unp
 from .ledger import POSITIONS, SUMMARY, ZERO, money, report, snapshot_checks
 from .performance import PERIOD_COLUMNS, Performance, period_summary, sheet_rows
 from .prices import resolve
-from .reporting import REPORTING_START
+from .reporting import REPORTING_START, account_chart_rows, incomplete_reports, report_target
 from .seed import ARCHIVE_NAME, install_seed, make_seed
 from .series import EXPORT_REVISION, SERIES_FILENAME, write_series
 from .sources import ArchiveUnavailable, archive_missing, bct_credential_path, read_source, write_book
@@ -269,7 +269,7 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
         history_path = outputs / "逐交易日统计.xlsx"
         series_path = outputs / SERIES_FILENAME
         periods, annual = period_summary(all_summaries)
-        fingerprint = hashlib.sha256(json.dumps((CHART_VERSION, all_summaries),
+        fingerprint = hashlib.sha256(json.dumps((CHART_VERSION, chart_start, all_summaries),
                                                 ensure_ascii=False, default=str).encode()).hexdigest()
         images = [outputs / name for name in ("历史至今_账户收益.png", f"{days[-1][:4]}年_账户收益.png")]
         changed = report_state.get("_performance") != fingerprint
@@ -277,7 +277,8 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
             write_book(history_path, [("收益概览", PERIOD_COLUMNS, periods),
                                       ("逐交易日统计", SUMMARY, sheet_rows(all_summaries)),
                                       ("今年逐日", SUMMARY, sheet_rows(annual))])
-            write_charts(images, all_summaries, annual)
+            start = min(chart_start, days[-1])
+            write_charts(images, account_chart_rows(all_summaries, start), account_chart_rows(annual, start))
             report_state["_performance"] = fingerprint
         series_export = [str(series_path), EXPORT_REVISION]
         if changed or report_state.get("_series_export") != series_export or not series_path.is_file():
@@ -291,7 +292,7 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
             from .hedge_attribution import cash_days
 
             business["account_charts"] = {p.name: sha256(p) for p in images}
-            business["facts"] = {day: facts[day] for day in days if day >= REPORTING_START}
+            business["facts"] = {day: facts[day] for day in days if day >= chart_start}
             business["cash_days"] = cash_days(root, [day for day in days if day >= chart_start],
                                                facts, cache["days"], config, no_wind)
     save(root, cache)
@@ -332,10 +333,9 @@ def run(args, root, outputs, now):
         raise ValueError("基准日与项目设置不一致。")
     calendar_root = root / "calendar"
     calendar_root.mkdir(parents=True, exist_ok=True)
-    days, latest = trading_days("2025-12-30", now.date(), calendar_root)
-    target = date_text(args.date) if args.date else latest
-    if target not in days:
-        raise ValueError(f"{target} 必须是基准日之后、运行日前已完成的交易日。")
+    days, _ = trading_days("2025-12-30", now.date(), calendar_root)
+    target = report_target(days, date_text(args.date) if args.date else None)
+    unified = target >= REPORTING_START and not (args.only_day or args.prepare or args.skip_strategy)
     days = [day for day in days if day <= target]
     report_calendar = [BASE_DAY, *days]
     automatic = not (args.date or args.only_day or args.prepare or args.make_seed)
@@ -345,9 +345,9 @@ def run(args, root, outputs, now):
     config = read_json(config_file, {})
     manual_review, review_days = flow_review_plan(args, config, days)
     review_pending = set()
-    chart_start = REPORTING_START
-    if not (args.only_day or args.skip_strategy or args.prepare):
-        chart_start = getattr(args, "chart_start", None) or date_text(config.get("chart_start", REPORTING_START))
+    chart_start = getattr(args, "chart_start", None) or REPORTING_START
+    if chart_start > target and getattr(args, "chart_start", None):
+        raise ValueError("指定起算日不能晚于报表截止日。")
     if getattr(args, "setup_daily", False):
         from .setup_daily import configure_credentials, configure_daily
 
@@ -407,20 +407,28 @@ def run(args, root, outputs, now):
     if args.prepare:
         print(f"历史 Excel 和基准输入目录：{root}", flush=True)
         return
+    if unified:
+        missing = [name for name, ready in (("收益互换", swap.get("date") == target),
+                                            ("策略台", target in strategy_source[0])) if not ready]
+        if missing:
+            print(f"统一截止日 {target} 缺少{'、'.join(missing)}日报，暂停生成汇总和发送。", flush=True)
+            return 2
     if automatic:
         first_missing = next((index for index, day in enumerate(days)
                               if not (root / "flows" / f"{day}.xlsx").is_file()), len(days))
         if first_missing < len(days):
             print(f"账户数据待补：自 {days[first_missing]} 起流水归档不连续。", flush=True)
+            if target >= REPORTING_START:
+                return 2
             days = days[:first_missing]
         if not days:
             print(f"截至 {target} 暂无可用于账户收益的连续流水。", flush=True)
             return 2
     account_day, positions, business = export_reports(
         root, outputs, days, {target} if args.only_day else set(days), baseline, config, args.no_wind,
-        only_day=args.only_day, allow_fallback=automatic, log_detail=getattr(args, "wind_log_detail", False),
+        only_day=args.only_day, allow_fallback=automatic and target < REPORTING_START, log_detail=getattr(args, "wind_log_detail", False),
         include_positions=not args.skip_strategy,
-        chart_start=chart_start if not (args.only_day or args.skip_strategy) else REPORTING_START,
+        chart_start=chart_start,
     )
     if not (args.only_day or args.skip_strategy):
         from .contract_audit import ContractAudit
@@ -448,7 +456,7 @@ def run(args, root, outputs, now):
             charts.update(other["charts"])
         if tables or any(day >= REPORTING_START for day in report_calendar):
             from .index_exposure import index_profit_table
-            from .supplemental import publish_supplemental
+            from .supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK, publish_supplemental
 
             state_path = root / "reports.json"
             report_state = read_json(state_path, {})
@@ -459,10 +467,14 @@ def run(args, root, outputs, now):
                     index_profit_table(report_calendar, chart_start, index_report["business_daily"]),
                     *exposure_tables,
                 ])
+            index_report["desk_days"] = {}
             charts.update(publish_supplemental(REPO, root, outputs, report_calendar, business["facts"], config,
                                               args.no_wind, report_state, allocation_tables=tables,
-                                              contract_tables=contract_tables))
+                                              contract_tables=contract_tables, start=chart_start,
+                                              latest_days=index_report["desk_days"]))
             atomic_json(state_path, report_state)
+            index_report["supplemental_content"] = report_state["_supplemental"]
+            index_report["supplemental_sha256"] = sha256(outputs / SUPPLEMENTAL_BOOK)
         index_report["account_charts"] = business["account_charts"]
         index_report["additional_charts"] = charts
         atomic_json(outputs / REPORT_NAME, index_report)
@@ -481,6 +493,11 @@ def run(args, root, outputs, now):
         if not strategy_day:
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2
+        if unified:
+            pending = incomplete_reports(target, strategy_day, index_report)
+            if pending or account_day != target:
+                print(f"统一截止日 {target} 待补：{'、'.join(pending) or '场内账户'}。暂停发送。", flush=True)
+                return 2
     manual_pending = manual_review & review_pending
     if manual_pending:
         print(f"已按现有归档刷新可用报表，指定回查仍待核：{'、'.join(sorted(manual_pending))}。", flush=True)
@@ -502,8 +519,8 @@ def main(argv=None):
         return trade_main(argv[1:])
     paths = DataPaths.for_repo(REPO)
     parser = argparse.ArgumentParser(description="三账户场内持仓与收益日更")
-    parser.add_argument("--date", help="显式指定一个已完成交易日，默认前一个交易日")
-    parser.add_argument("--chart-start", type=date_text, help=f"覆盖本机配置的收益与敞口起算日，默认 {REPORTING_START}")
+    parser.add_argument("--date", help="历史复核日，默认上海运行日前第二个交易日（T-2）")
+    parser.add_argument("--chart-start", type=date_text, help=f"手工复核起算日，默认 {REPORTING_START}")
     parser.add_argument("--flow-review-days", type=int, help=f"回查最近 N 个交易日的 BCT 流水，默认 {FLOW_REVIEW_DAYS}，0 关闭滚动回查")
     parser.add_argument("--refresh-flow-date", action="append", type=date_text, metavar="YYYY-MM-DD",
                         help="指定历史 BCT 流水交易日，可重复，报表仍更新到计划交易日")
@@ -528,23 +545,35 @@ def main(argv=None):
     parser.add_argument("--work-root", type=Path, help="显式指定工作自动化工作台目录")
     parser.add_argument("--task-time", default="09:25", help="登记时间，北京时间，默认 09:25")
     parser.add_argument("--wa-output", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--resend-ui", action="store_true", help="显示最近完整汇总及强制发送按钮")
     parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--company-run", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-pause", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.register_only and (not args.setup_daily or args.scheduled or args.wa_output):
         parser.error("请用 setup-daily.cmd --register-only 在任务运行之外更新工作台登记。")
-    if args.wa_output and (args.only_day or args.prepare or args.skip_strategy):
+    if args.wa_output and (args.only_day or args.prepare or args.skip_strategy or args.make_seed):
         parser.error("邮件任务需要账户、策略台和指数增强收益报表。")
     print(f"Python：{sys.executable}", flush=True)
     try:
+        if args.resend_ui:
+            if args.scheduled or args.wa_output:
+                raise ValueError("强制发送仅供人工操作。")
+            from .resend import show_resend
+            return show_resend(REPO, args.output.resolve(), args.work_root)
         with file_lock(args.data / ".writer.lock", timeout=3):
             result = run(args, args.data.resolve(), args.output.resolve(), datetime.now(ZoneInfo("Asia/Shanghai"))) or 0
-            if result == 0 and args.wa_output:
+            manual_report = (args.company_run and not any((args.only_day, args.prepare, args.skip_strategy, args.make_seed,
+                             args.register_only, args.date, args.setup_daily, args.chart_start)))
+            if result == 0 and (args.wa_output or manual_report):
                 from .daily_mail import create_manifest
 
-                atomic_json(args.wa_output, create_manifest(args.output))
-                print("邮件结果已交给工作台，入队及投递状态请查看工作台。", flush=True)
+                manifest = create_manifest(args.output)
+                if args.wa_output:
+                    atomic_json(args.wa_output, manifest)
+                    print("邮件结果已交给工作台，相同内容复用发送记录，不重复入队。", flush=True)
+                else:
+                    print("已生成汇总，未自动发送。需要重发可打开「收益统计_强制发送.cmd」。", flush=True)
             elif result == 0 and args.scheduled:
                 print("工作台未请求邮件结果，本次只更新报表。请在公司电脑运行 "
                       "account_daily_pnl\\setup-daily.cmd --register-only 更新任务登记。", flush=True)

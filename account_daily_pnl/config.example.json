@@ -1,7 +1,6 @@
 {
   "wind_futures_field": "settle",
   "wind_timeout_seconds": 30,
-  "chart_start": "2026-12-01",
   "flow_review_days": 10,
   "index_etf_classification": {},
   "accounts": {

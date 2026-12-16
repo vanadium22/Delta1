@@ -101,14 +101,18 @@ def strategy_account_table(root, facts, calendar, start, config, no_wind):
 
 
 def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state, *,
-                         allocation_tables=(), contract_tables=()):
+                         allocation_tables=(), contract_tables=(), start=REPORTING_START, latest_days=None):
     from .business_charts import write_desk_profit_chart
     from .contract_audit import typed_cell
     from .desk_pnl import desk_tables
 
-    desks = desk_tables(repo, calendar, REPORTING_START, cache_root=root / "desk_pnl_cache")
-    tables = [strategy_account_table(root, facts, calendar, REPORTING_START, config, no_wind),
+    desks = desk_tables(repo, calendar, start, cache_root=root / "desk_pnl_cache")
+    tables = [strategy_account_table(root, facts, calendar, start, config, no_wind),
               *desks, *allocation_tables, *contract_tables]
+    if latest_days is not None:
+        for name, _, rows in tables[:1 + len(desks)]:
+            metric = 1 if name == "2602每日收益" else 4
+            latest_days[name] = next((r[0].isoformat() for r in reversed(rows) if r[metric] is not None), None)
     formats = {field: "#,##0.00" for _, columns, _ in tables for field in columns if "（元）" in field}
     for _, columns, _ in allocation_tables:
         for field in columns:
@@ -133,7 +137,7 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
         series = [{"day": row[0].isoformat(), "daily": row[daily],
                    "cumulative": row[cumulative], "interest": row[interest]} for row in rows]
         plot = outputs / f"{title}收益.png"
-        write_desk_profit_chart(plot, series, title=title, start=REPORTING_START)
+        write_desk_profit_chart(plot, series, title=title, start=start)
         charts[plot.name] = sha256(plot)
         print(f"{title}收益图：{plot}", flush=True)
     return charts

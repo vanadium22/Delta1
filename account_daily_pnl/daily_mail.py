@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 from openpyxl import load_workbook
 
@@ -16,7 +17,7 @@ from shared_data.io import atomic_json, file_lock, sha256
 from .desk_pnl import DESKS
 from .index_enhancement import CHART_NAME as INDEX_CHART
 from .index_enhancement import REPORT_NAME as INDEX_REPORT
-from .reporting import REPORTING_START
+from .reporting import REPORTING_START, incomplete_reports
 from .strategy_reconciliation import BOOK_NAME, CHART_NAME
 from .supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK
 from .swap_business import CHARTS as SWAP_BUSINESS_CHARTS
@@ -49,7 +50,8 @@ def create_manifest(outputs):
         if not isinstance(title, str) or not title.startswith("项目 · "):
             raise ValueError("策略台汇总日期无法识别。")
         report_day = date.fromisoformat(title.removeprefix("项目 · ")).isoformat()
-        content = [[sheet.title, list(sheet.values)] for sheet in book.worksheets]
+        # Download diagnostics can change on a cache hit without changing the report.
+        content = [[sheet.title, list(sheet.values)] for sheet in book.worksheets if sheet.title != "数据检查"]
     finally:
         book.close()
 
@@ -63,6 +65,8 @@ def create_manifest(outputs):
     if (index_report.get("requested_date") or report_day) >= REPORTING_START and (outputs / SUPPLEMENTAL_BOOK).is_file():
         parts.append((outputs / SUPPLEMENTAL_BOOK, SUPPLEMENTAL_BOOK, None))
     expected = {outputs / INDEX_CHART: index_report.get("chart_sha256")}
+    if index_report.get("supplemental_sha256"):
+        expected[outputs / SUPPLEMENTAL_BOOK] = index_report["supplemental_sha256"]
     exposure_day = reporting["exposure"]["latest"] if reporting else None
     extra_charts = index_report.get("additional_charts", {})
     image_ids = {views["annual"]: f"{group}-annual@daily" for group, views in SWAP_BUSINESS_CHARTS.items()}
@@ -78,9 +82,15 @@ def create_manifest(outputs):
             parts.append((outputs / name, name, cid))
             expected[outputs / name] = checksum
     digests = {source: sha256(source) for source, _, _ in parts}
-    if digests[book_path] != book_fingerprint or any(digests[path] != checksum for path, checksum in expected.items() if checksum):
+    if digests[book_path] != book_fingerprint or any(digests.get(path) != checksum for path, checksum in expected.items() if checksum):
         raise ValueError("生成邮件期间报表发生变化，请重试。")
-    subject = f"业务收益分拆 汇总-{max(filter(None, (report_day, index_day, exposure_day)))}"
+    target = index_report.get("requested_date")
+    if reporting and target and target >= REPORTING_START:
+        pending = incomplete_reports(target, report_day, index_report)
+        if pending or len(parts) != 8:
+            raise ValueError(f"{target} 报表未齐，不能发送：{'、'.join(pending) or '缺少附件'}")
+    mail_day = target if reporting and target else max(filter(None, (report_day, index_day, exposure_day)))
+    subject = f"业务收益分拆 汇总-{mail_day}"
     body = f"策略台收益对账日 {report_day}。指数增强收益{index_status}。"
     descriptions = {"strategy-pnl@daily": f"对账日 {report_day}", "index-enhancement@daily": index_status}
     if reporting:
@@ -96,15 +106,21 @@ def create_manifest(outputs):
                             'width="860" style="max-width:100%;height:auto"></p>')
     html = "".join(sections)
     identity = json.dumps({"subject": subject, "sheets": content, "html": html,
-                           "source": (index_report.get("source") or {}).get("sha256"),
-                           "common_source": (index_report.get("common_otc") or {}).get("sha256"),
-                           "index_comparison": index_report.get("comparison"),
-                           "index_history": {day: value["sha256"] for day, value in index_report.get("history_sources", {}).items()},
-                           "images": [digests[path] for path, _, _ in parts if path != book_path]},
+                           "supplement": index_report.get("supplemental_content") or digests.get(outputs / SUPPLEMENTAL_BOOK),
+                           "images": {name: digests[path] for path, name, cid in parts if cid}},
                           ensure_ascii=False, sort_keys=True, default=serialize).encode("utf-8")
     key = hashlib.sha256(identity).hexdigest()
     archive = outputs / "mail" / key
     descriptor = archive / "manifest.json"
+    def remember(manifest):
+        if reporting and target and target >= REPORTING_START:
+            pointer = archive.parent / "latest_complete.json"
+            last = json.loads(pointer.read_text(encoding="utf-8")) if pointer.exists() else {}
+            if target >= last.get("day", "") and key != last.get("key"):
+                atomic_json(pointer, {"key": key, "day": target, "manifest_sha256": sha256(descriptor),
+                                      "generated": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")})
+        return manifest
+
     with file_lock(archive.parent / ".writer.lock"):
         if descriptor.is_file():
             existing = json.loads(descriptor.read_text(encoding="utf-8"))
@@ -112,7 +128,7 @@ def create_manifest(outputs):
                 path = Path(item["path"])
                 if not path.is_file() or path.stat().st_size != item["size"] or sha256(path) != item["sha256"]:
                     raise ValueError("已归档邮件附件发生变化，请检查发送记录。")
-            return existing
+            return remember(existing)
         with TemporaryDirectory(prefix=".pnl-mail-", dir=archive.parent) as temporary:
             staging = Path(temporary)
             attachments = []
@@ -131,4 +147,4 @@ def create_manifest(outputs):
                                  "html_body": html, "attachments": attachments}}
             atomic_json(staging / "manifest.json", manifest)
             staging.rename(archive)
-            return manifest
+            return remember(manifest)
