@@ -1,8 +1,10 @@
 from datetime import date
+from importlib.util import find_spec
+from unittest import skipUnless
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -15,7 +17,9 @@ from .decision import Policy, Position, decide, round_shares
 from .execution import Settings
 from .liquidity import chart_data, estimate, volume_profile
 from .research import save_month
-from .signals import TIMES, normalize_signals
+from .signals import TIMES, EXAMPLE, normalize_signals, read_inputs, normalize_intents
+from .backtest_ui import BacktestPanel
+from .strategy import SNAPSHOT, snapshot, generate, decide_at, run_intents
 from .strategy import Strategy, intentions, run_strategy
 from .test_range import fixture
 
@@ -169,3 +173,84 @@ class Simulation(TestCase):
         BasisChart.hover(view, Mock(x=100))
         self.assertIn("1,000,000 份", view.notice.set.call_args.args[0])
         self.assertIn("50 手", view.notice.set.call_args.args[0])
+
+    def test_split_workflow(self):
+        data, lines = generate(self.root, "2026-12-16", "2026-12-17", Strategy(window=2))
+        self.assertEqual(len(lines), 2)
+        path = self.root / "intents.csv"
+        data.to_csv(path, encoding="utf-8-sig", index=False)
+        kind, imported = read_inputs([path])
+        self.assertEqual(kind, "初步信号")
+        self.assertEqual(imported.信号.dropna().tolist(), [1, 0, 1])
+        self.assertEqual(imported.信号.isna().sum(), 477)
+        self.assertEqual(read_inputs([EXAMPLE])[0], "指令")
+        with self.assertRaises(ValueError):
+            read_inputs([path, EXAMPLE])
+        with patch(__package__+".strategy.intentions", side_effect=AssertionError):
+            result = run_intents(self.root, imported, Policy(lots=1, open_minutes=1, close_minutes=1))
+        self.assertEqual(result["指令"].数量.tolist(), [1, 240000, 1, 240000])
+        self.assertNotIn("分位", result)
+
+    def test_sparse_intents_keep_session_feedback(self):
+        data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))
+        policy = Policy(initial_shares=240000, lots=1, open_minutes=1, close_minutes=1)
+        result = run_intents(self.root, data.iloc[:1], policy, Settings(etf_limit=.01), through="2026-12-17")
+        self.assertEqual(result["组合"].ETF实仓.tolist(), [230000, 240000])
+        self.assertEqual(result["指令"].数量.tolist(), [1, 240000, 1, 10000])
+        with self.assertRaises(ValueError):
+            run_intents(self.root, data, through="2026-12-15")
+
+    def test_snapshot_conversion(self):
+        data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))
+        row = data.iloc[0]
+        frame = pd.DataFrame([["IF2612", 240000, 240000, 0, 0, 0]], columns=SNAPSHOT)
+        decision = decide_at(self.root, row, Policy(lots=1), *snapshot(frame))
+        self.assertEqual(decision.orders().数量.tolist(), [1, 240000])
+        frame["在途"] = 1
+        self.assertTrue(decide_at(self.root, row, Policy(), *snapshot(frame)).orders().empty)
+        frame["实际合约"] = "IF2701"
+        with self.assertRaisesRegex(ValueError, "不符"):
+            decide_at(self.root, row, Policy(), *snapshot(frame))
+
+    def test_reject_bad_intents(self):
+        data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))
+        for invalid in (data.assign(信号="O"), data.assign(ETF="510500"), data.assign(时间="12:00"),
+                        pd.concat([data, data])):
+            with self.assertRaises(ValueError):
+                normalize_intents(invalid)
+
+    def test_switch_replay_input(self):
+        panel = Mock(busy=False, result={"每日": pd.DataFrame()})
+        with patch(__package__+".backtest_ui.show"):
+            BacktestPanel.receive(panel, "指令", normalize_signals(EXAMPLE))
+            self.assertEqual(panel.result, {})
+            BacktestPanel.enable(panel)
+            panel.direct.configure.assert_called_with(state="normal")
+            panel.joint.configure.assert_called_with(state="disabled")
+            panel.busy = True
+            with self.assertRaises(ValueError):
+                BacktestPanel.receive(panel, "指令", normalize_signals(EXAMPLE))
+
+    @skipUnless(find_spec("openpyxl"), "Excel 支持为可选依赖")
+    def test_excel_inputs(self):
+        data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))
+        path = self.root / "signals.xlsx"
+        data.to_excel(path, index=False)
+        pd.testing.assert_frame_equal(read_inputs([path])[1], data)
+        instructions = normalize_signals(EXAMPLE)
+        instructions.to_excel(path, index=False)
+        pd.testing.assert_frame_equal(read_inputs([path])[1], instructions)
+
+    def test_navigation_by_mode(self):
+        panel = Mock()
+        panel.nav.get_children.return_value = ()
+        for kind, completed in (("指令", False), ("指令", True), ("初步信号", True)):
+            panel.kind = kind
+            panel.result = {"每日": True} if completed else {}
+            panel.nav.insert.reset_mock()
+            BacktestPanel.navigation(panel)
+            items = [call.kwargs["iid"] for call in panel.nav.insert.call_args_list]
+            self.assertEqual("收益分析" in items, completed)
+            self.assertEqual("决策追溯" in items, kind == "初步信号")
+            self.assertEqual("组合" in items, kind == "初步信号")
+            panel.nav.selection_set.assert_called_with("绩效" if completed else "输入")

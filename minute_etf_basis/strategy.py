@@ -14,7 +14,7 @@ from .decision import Policy, Position, decide
 from .execution import Settings, schedule
 from .liquidity import history_start, volume_profile
 from .research import read_minutes
-from .signals import COLUMNS, TIMES, normalize_signals
+from .signals import COLUMNS, TIMES, INTENT_COLUMNS, normalize_intents, normalize_signals
 
 
 @dataclass(frozen=True)
@@ -80,19 +80,7 @@ def next_sessions(root, front):
     return calendar
 
 
-def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settings=None, *, progress=None):
-    root = output_directory(root)
-    first, last = date.fromisoformat(str(first)), date.fromisoformat(str(last))
-    if first > last:
-        raise ValueError("开始日不能晚于结束日")
-    cfg = replace(settings or Settings(), quota=policy.initial_cash, share_unit=100)
-    product = strategy.product
-    etf = PRODUCTS[product][1][:6]
-    if progress:
-        progress("准备历史窗口")
-    front = read_minutes(root, product, history_start(first, strategy.window), last, "00")
-    if front.empty:
-        raise ValueError("缺少组合行情")
+def session_calendar(root, front, product, last):
     calendar = next_sessions(root, front)
     # For old partitions, only use a later session's calendar anchor, never its prices.
     try:
@@ -101,10 +89,65 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         calendar.update(dict(zip(following.anchor_date, following.trade_date)))
     except FileNotFoundError:
         pass
-    front = volume_profile(front)
+    return calendar
+
+
+def restrictions(calendar, day, expiry):
+    tomorrow = calendar.get(day)
+    pre = tomorrow == expiry or (date.fromisoformat(expiry)-date.fromisoformat(day)).days == 1
+    restricted = pre or day >= expiry
+    return tomorrow, pre, restricted
+
+
+def generate(root, first, last, strategy):
+    first, last = date.fromisoformat(first), date.fromisoformat(last)
+    if first > last:
+        raise ValueError("开始日不能晚于结束日")
+    front = read_minutes(output_directory(root), strategy.product, history_start(first, strategy.window), last, "00")
+    frame = intentions(front, strategy)
+    frame = frame.loc[frame.日期.ge(str(first))].reset_index(drop=True)
+    if frame.empty:
+        raise ValueError("所选日期无本地交易日")
+    return frame[INTENT_COLUMNS], thresholds(frame)
+
+
+def thresholds(frame):
+    return frame.drop_duplicates("日期")[["日期", "历史日数", "样本数", "开仓线", "平仓线"]]
+
+
+def run_intents(root, data, policy=Policy(), settings=None, *, through=None, progress=None):
+    signals = normalize_intents(data)
+    last = through or signals.日期.iloc[-1]
+    if last < signals.日期.iloc[-1]:
+        raise ValueError("估值结束日早于末条初步信号")
+    return run_strategy(root, signals.日期.iloc[0], last, None, policy, settings,
+                        progress=progress, imported=signals)
+
+
+def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settings=None, *, progress=None, imported=None):
+    root = output_directory(root)
+    first, last = date.fromisoformat(str(first)), date.fromisoformat(str(last))
+    if first > last:
+        raise ValueError("开始日不能晚于结束日")
+    cfg = replace(settings or Settings(), quota=policy.initial_cash, share_unit=100)
+    product = strategy.product if imported is None else imported.期货.iloc[0][:2]
+    etf = PRODUCTS[product][1][:6]
     if progress:
-        progress("计算分位线")
-    signals = intentions(front, strategy)
+        progress("准备历史窗口")
+    front = read_minutes(root, product, history_start(first, strategy.window if imported is None else 30), last, "00")
+    if front.empty:
+        raise ValueError("缺少组合行情")
+    calendar = session_calendar(root, front, product, last)
+    front = volume_profile(front)
+    if imported is None:
+        if progress:
+            progress("计算分位线")
+        signals = intentions(front, strategy)
+    else:
+        missing = (set(imported.日期) | {str(last)}) - set(front.trade_date)
+        if missing:
+            raise ValueError("初步信号或估值日缺行情 " + ", ".join(sorted(missing)))
+        signals = imported
     signals = signals.loc[signals.日期.ge(str(first))].reset_index(drop=True)
     if signals.empty:
         raise ValueError("所选日期无本地交易日")
@@ -119,12 +162,12 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         bars = bars_by_day[day]
         contract = mapping[product+"00"]
         expiry = bars.expiry.iloc[0]
-        tomorrow = calendar.get(day)
-        pre = tomorrow == expiry or (date.fromisoformat(expiry)-date.fromisoformat(day)).days == 1
-        restricted = pre or day >= expiry
+        tomorrow, pre, restricted = restrictions(calendar, day, expiry)
         profile = bars.expected.to_numpy()
         indices = bars.index_close.to_numpy()
-        events = dict(zip(by_day[day].时间, by_day[day].信号))
+        if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
+            raise ValueError(f"{day} 分钟行情不完整")
+        events = dict(zip(by_day[day].时间, by_day[day].信号)) if day in by_day else {}
         batches = []
         group_number = 0
         traded = 0
@@ -140,7 +183,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                     traded = 1 if fill["方向"] == "买入" else -1
             first_fill = len(book.fills)
             force = pre and t == "14:29"
-            intent = events[t]
+            intent = events.get(t, np.nan)
             if pd.isna(intent) and not force:
                 return
             if base is None:
@@ -190,14 +233,49 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     data = pd.DataFrame(instructions, columns=COLUMNS)
     result = results(book, orders, normalize_signals(data) if len(data) else data)
     result["组合"] = pd.DataFrame(holdings)
-    result["初步信号"] = signals[["日期", "时间", "期货", "ETF", "信号"]]
-    result["分位"] = signals.drop_duplicates("日期")[["日期", "历史日数", "样本数", "开仓线", "平仓线"]]
+    result["初步信号"] = signals[INTENT_COLUMNS]
+    if imported is None:
+        result["分位"] = thresholds(signals)
     result["决策"] = pd.DataFrame(audit, columns="日期 时间 信号 强平 实际合约 期货手数 ETF实仓 交易组 处理 预计分钟".split())
     result["参数"] = pd.DataFrame([{
         "版本": "v1", "开始日": str(first), "结束日": str(last), "行数": len(data),
         "组数": len(data[["日期", "交易组"]].drop_duplicates()),
         "委托手数": data.loc[data.标的.ne(etf), "数量"].sum(),
         "委托份额": data.loc[data.标的.eq(etf), "数量"].sum(),
-        **vars(cfg), **vars(policy), **vars(strategy),
+        **vars(cfg), **vars(policy), **(vars(strategy) if imported is None else {"product": product, "来源": "初步信号"}),
     }])
     return result
+
+
+SNAPSHOT = "实际合约 ETF底仓 ETF实仓 期货手数 日内方向 在途".split()
+
+
+def snapshot(frame):
+    """Adapter boundary for a confirmed single-contract inventory snapshot."""
+    if list(frame.columns) != SNAPSHOT or len(frame) != 1:
+        raise ValueError("请按持仓模板提供一行快照")
+    contract, base, shares, lots, traded, pending = frame.iloc[0]
+    if str(pending) not in ("0", "1"):
+        raise ValueError("在途只允许 0 或 1")
+    pos = Position(int(str(base)), int(str(shares)), int(str(lots)), int(str(traded)), bool(int(pending)))
+    return str(contract).strip().upper().removesuffix(".CFE"), pos
+
+
+def decide_at(root, row, policy, contract, position):
+    root = output_directory(root)
+    day, t, product = row.日期, row.时间, row.期货[:2]
+    target = date.fromisoformat(day)
+    front = read_minutes(root, product, history_start(target), target, "00")
+    bars = volume_profile(front)
+    bars = bars.loc[bars.trade_date.eq(day)]
+    if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
+        raise ValueError(f"{day} 缺少完整 00 行情")
+    actual = bars.contract.iloc[0].removesuffix(".CFE")
+    if actual != contract or bars.contract.nunique() != 1:
+        raise ValueError(f"持仓合约与当日 00 不符，请核对 {actual}")
+    calendar = session_calendar(root, front, product, target)
+    _, pre, restricted = restrictions(calendar, day, bars.expiry.iloc[0])
+    bar = bars.iloc[TIMES.index(t)]
+    return decide(policy, position, day=day, minute=t, contract=actual, signal=row.信号,
+                  index_price=bar.index_close, etf_price=bar.etf_close, profile=bars.expected.to_numpy(),
+                  group="001", restricted=restricted, force=pre and t == "14:29")

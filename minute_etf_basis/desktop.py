@@ -19,6 +19,7 @@ from .app_settings import DEFAULT_HOME, DEFAULT_OUTPUT, Settings, credential_fie
 from .basis import PRODUCTS
 from .chart import BasisChart
 from .backtest_ui import BacktestPanel
+from .strategy_ui import InitialPanel, TradePanel
 from .sample import REPO
 
 
@@ -55,7 +56,14 @@ class App:
         tabs.add(work, text="下载与处理")
         self.chart = BasisChart(tabs, lambda: self.directory.get())
         tabs.add(self.chart, text="基差走势")
-        tabs.add(BacktestPanel(tabs, lambda: self.directory.get()), text="策略回测")
+        def directory():
+            return self.directory.get()
+
+        backtest = BacktestPanel(tabs, directory)
+        trade = TradePanel(tabs, directory, backtest)
+        tabs.add(InitialPanel(tabs, directory, trade, backtest), text="初步信号")
+        tabs.add(trade, text="交易信号")
+        tabs.add(backtest, text="回测")
         tabs.add(accounts, text="账号设置")
         self.build_work(work)
         self.build_accounts(accounts)

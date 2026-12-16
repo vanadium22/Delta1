@@ -1,16 +1,13 @@
-"""Tk adapter for the same offline backtest used from Python."""
+"""Two offline replay paths with grouped results."""
 import os
-from queue import Queue, Empty
-from threading import Thread
 import tkinter as tk
 from tkinter import ttk, filedialog
 
 import pandas as pd
 
-from .app_settings import output_directory
 from .backtest import Settings, export_results, run_backtest
-from .strategy import run_strategy
-from .strategy_ui import StrategyForm
+from .strategy import run_intents
+from .strategy_ui import Panel, PolicyForm, display, show, table
 from .signals import EXAMPLE, normalize_signals, write_signals
 
 
@@ -24,75 +21,154 @@ PARAMETERS = [
 ]
 
 
-def display(key, value):
-    if pd.isna(value):
-        return "—"
-    if key.endswith(("率", "回撤")):
-        return f"{value:.3%}"
-    if isinstance(value, float):
-        return f"{value:,.6f}".rstrip("0").rstrip(".")
-    return str(value)
+GROUPS = {
+    "回测设置": {"输入": "信号导入", "参数": "回测参数", "费用": "成交与费用"},
+    "收益分析": {"绩效": "绩效总览", "净值": "净值曲线", "每日": "每日收益", "周期": "周期统计", "组合": "组合表现"},
+    "交易明细": {"指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
+    "持仓分析": {"持仓": "持仓明细", "资金": "资金占用", "敞口": "净敞口"},
+    "决策追溯": {"初步信号": "初步信号", "决策": "决策记录"},
+}
 
 
-class BacktestPanel(ttk.Frame):
+class BacktestPanel(Panel):
     def __init__(self, parent, directory):
-        super().__init__(parent, padding=10)
-        self.directory, self.events = directory, Queue()
+        super().__init__(parent, directory)
         self.result, self.inputs = {}, {}
-        self.notice = tk.StringVar(value="可在「00 策略」选择组合生成指令并回测，或导入 CSV / Excel 回放已有指令。")
+        self.kind, self.data = None, pd.DataFrame()
         self.sync, self.fast = tk.BooleanVar(), tk.BooleanVar()
         self.end = tk.StringVar()
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", pady=(0, 6))
-        self.buttons = []
-        for label, command in (("保存模板", self.template), ("导入指令", self.load),
-                               ("回放指令", self.run), ("导出结果", self.export)):
-            button = ttk.Button(bar, text=label, command=command)
-            button.pack(side="left", padx=3)
-            self.buttons.append(button)
-        ttk.Label(bar, text="估值至（可选）").pack(side="left", padx=(12, 3))
-        ttk.Entry(bar, width=12, textvariable=self.end).pack(side="left")
-        ttk.Label(self, textvariable=self.notice, wraplength=750).pack(anchor="w", pady=4)
-        ttk.Style(self).configure("Results.TNotebook.Tab", padding=(7, 6))
-        self.tabs = ttk.Notebook(self, style="Results.TNotebook")
-        self.tabs.pack(fill="both", expand=True)
-        params = ttk.Frame(self.tabs, padding=14)
-        self.tabs.add(params, text="参数")
-        defaults = Settings()
-        for i, (key, label, scale) in enumerate(PARAMETERS):
-            r, c = divmod(i, 2)
-            value = tk.StringVar(value=f"{getattr(defaults, key)*scale:g}")
-            self.inputs[key] = value
-            ttk.Label(params, text=label).grid(row=r, column=2*c, sticky="w", padx=6, pady=5)
-            ttk.Entry(params, textvariable=value, width=13).grid(row=r, column=2*c+1, padx=(5, 25))
-        for i, (text, value) in enumerate((("两腿同步成交", self.sync), ("强制快速成交至 14:57", self.fast))):
-            ttk.Checkbutton(params, text=text, variable=value).grid(row=6, column=i*2, columnspan=2,
-                                                                   sticky="w", padx=5, pady=8)
-        ttk.Label(params, text="GPercent 使用指令参与率。费用与滑点按万分之填写，融券利息暂不计。").grid(
-            row=7, column=0, columnspan=4, sticky="w")
+        ttk.Style(self).configure("Run.Primary.TButton", padding=(17, 11),
+                                  font=("Microsoft YaHei UI", 12, "bold"))
+        self.button("导入信号", self.load)
+        self.direct = self.button("直接回测", self.run)
+        self.joint = self.button("生成交易信号并回测", self.run, "Run.Primary.TButton")
+        self.export_button = self.button("导出结果", self.export)
+        self.notice.set("导入五列初步信号进行动态决策，或导入九列 v1 指令直接回测。")
+        side = ttk.Frame(self)
+        side.pack(side="left", fill="y", padx=(0, 10))
+        self.nav = ttk.Treeview(side, show="tree", selectmode="browse", height=8)
+        self.nav.column("#0", width=154, stretch=False)
+        scroll = ttk.Scrollbar(side, command=self.nav.yview)
+        self.nav.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.nav.pack(fill="both", expand=True)
+        self.nav.bind("<<TreeviewSelect>>", self.select)
+        self.nav.bind("<Button-1>", self.toggle_group)
+        self.title = tk.StringVar()
+        ttk.Label(self, textvariable=self.title, style="Heading.TLabel").pack(anchor="w", pady=4)
+        self.body = ttk.Frame(self)
+        self.body.pack(fill="both", expand=True)
+        self.pages = {key: ttk.Frame(self.body) for key in ("输入", "参数", "费用", "净值", "绩效")}
+        self.context = tk.StringVar(value="支持多选同格式 CSV / XLSX。先核对输入，再设置参数。")
+        page = self.pages["输入"]
+        row = ttk.Frame(page)
+        row.pack(fill="x")
+        self.button("保存指令模板", self.template, bar=row)
+        ttk.Label(row, textvariable=self.context, wraplength=410).pack(side="left", padx=6)
+        self.preview = table(page)
+        self.settings()
         self.summary = tk.StringVar()
-        plot = ttk.Frame(self.tabs)
-        self.tabs.add(plot, text="净值")
-        ttk.Label(plot, textvariable=self.summary, wraplength=730).pack(anchor="w", pady=6)
-        self.canvas = tk.Canvas(plot, background="white", height=220, highlightthickness=0)
+        plot = self.pages["净值"]
+        for page in (plot, self.pages["绩效"]):
+            ttk.Label(page, textvariable=self.summary, wraplength=540).pack(anchor="w", pady=6)
+        self.canvas = tk.Canvas(plot, background="white", height=180, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.draw)
-        self.form = StrategyForm(self.tabs, lambda: self.run(True))
-        self.tabs.add(self.form, text="00 策略")
-        self.buttons.append(self.form.button)
-        self.tabs.select(self.form)
-        self.tables = {}
-        for name in ("指令", "绩效", "每日", "订单", "成交", "持仓", "周期", "组合", "分位", "初步信号", "决策"):
-            tab = ttk.Frame(self.tabs)
-            self.tabs.add(tab, text=name)
-            tree = ttk.Treeview(tab, show="headings", height=8)
-            x = ttk.Scrollbar(tab, orient="horizontal", command=tree.xview)
-            y = ttk.Scrollbar(tab, command=tree.yview)
-            tree.configure(xscrollcommand=x.set, yscrollcommand=y.set)
-            x.pack(side="bottom", fill="x")
-            y.pack(side="right", fill="y")
-            tree.pack(fill="both", expand=True)
-            self.tables[name] = tree
+        self.stats_view = table(self.pages["绩效"])
+        self.grid_page = ttk.Frame(self.body)
+        self.grid_view = table(self.grid_page)
+        self.navigation()
+        self.enable()
+
+    def settings(self):
+        params = self.pages["参数"]
+        row = ttk.Frame(params)
+        row.pack(fill="x")
+        ttk.Label(row, text="估值至（选填 YYYY-MM-DD）").pack(side="left")
+        ttk.Entry(row, width=12, textvariable=self.end).pack(side="left")
+        self.policy = PolicyForm(params)
+        self.direct_fields = ttk.Frame(params)
+        defaults = Settings()
+        for i, (key, label, scale) in enumerate(PARAMETERS):
+            page = self.direct_fields if i < 2 else self.pages["费用"]
+            r, c = divmod(i if i < 2 else i-2, 2)
+            value = tk.StringVar(value=f"{getattr(defaults, key)*scale:g}")
+            self.inputs[key] = value
+            ttk.Label(page, text=label).grid(row=r, column=2*c, sticky="w", padx=3, pady=5)
+            ttk.Entry(page, textvariable=value, width=9).grid(row=r, column=2*c+1, padx=4)
+        for i, (text, value) in enumerate((("两腿同步成交", self.sync), ("强制快速成交至 14:57", self.fast))):
+            ttk.Checkbutton(page, text=text, variable=value).grid(row=5, column=i*2, columnspan=2,
+                                                                   sticky="w", pady=8)
+        ttk.Label(page, text="GPercent 使用指令参与率。费用与滑点按万分之填写，融券利息暂不计。",
+                  wraplength=510).grid(row=6, column=0, columnspan=4, sticky="w")
+
+    def navigation(self):
+        self.nav.delete(*self.nav.get_children())
+        self.policy.pack_forget()
+        self.direct_fields.pack_forget()
+        joint = self.kind == "初步信号"
+        (self.policy if joint else self.direct_fields).pack(fill="x", pady=5)
+        for group, items in GROUPS.items():
+            if group != "回测设置" and (not self.result or (group == "决策追溯" and not joint)):
+                continue
+            self.nav.insert("", "end", iid=group, text=group, open=group == ("收益分析" if self.result else "回测设置"))
+            for key, label in items.items():
+                if key != "组合" or joint:
+                    self.nav.insert(group, "end", iid=key, text=label)
+        self.nav.selection_set("绩效" if self.result else "输入")
+
+    def toggle_group(self, event):
+        group = self.nav.identify_row(event.y)
+        if group in GROUPS:
+            self.nav.item(group, open=not self.nav.item(group, "open"))
+            return "break"
+
+    def select(self, event=None):
+        selected = self.nav.selection()
+        if not selected:
+            return
+        key = selected[0]
+        if key in GROUPS:
+            return
+        for child in self.body.pack_slaves():
+            child.pack_forget()
+        label = self.nav.item(key, "text")
+        self.title.set(label + ("   ·   " + self.context.get() if self.kind and key != "输入" else ""))
+        page = self.pages.get(key, self.grid_page)
+        if key not in ("输入", "参数", "费用", "净值"):
+            if key in ("资金", "敞口"):
+                cols = ["最大占用", "额度本金"] if key == "资金" else ["收盘敞口"]
+                data = self.result["每日"][["日期", *cols]]
+            else:
+                data = self.result[key]
+            if key == "绩效":
+                data = pd.DataFrame([(k, display(k, v)) for k, v in data.iloc[0].items()], columns=["指标", "数值"])
+            if key == "初步信号":
+                data = data.dropna(subset=["信号"])
+            show(self.stats_view if key == "绩效" else self.grid_view, data)
+            if data.empty:
+                self.title.set(label + "   ·   暂无记录")
+        page.pack(fill="both", expand=True)
+
+    def enable(self):
+        self.direct.configure(state="normal" if self.kind == "指令" else "disabled")
+        self.joint.configure(state="normal" if self.kind == "初步信号" else "disabled")
+        self.export_button.configure(state="normal" if self.result else "disabled")
+
+    def receive(self, kind, data):
+        if self.busy:
+            raise ValueError("回测进行中，请稍后发送")
+        self.kind, self.data, self.result = kind, data, {}
+        if kind == "初步信号":
+            self.policy.switch(data.期货.iloc[0][:2])
+        self.context.set(f"{kind} · {len(data)} 行 · {data.日期.min()} 至 {data.日期.max()}")
+        self.end.set("")
+        show(self.preview, data)
+        self.notice.set("已载入。请核对回测参数和费用。预览前 2,000 行。"
+                        + ("直接回测从空仓开始。" if kind == "指令" else "持仓按模拟成交动态更新。"))
+        self.navigation()
+        self.enable()
+        self.master.select(self)
 
     def template(self):
         path = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="signals_v1.csv")
@@ -103,120 +179,49 @@ class BacktestPanel(ttk.Frame):
             except (OSError, ValueError) as exc:
                 self.notice.set(str(exc))
 
-    def load(self):
-        paths = filedialog.askopenfilenames(filetypes=[("标准指令", "*.csv *.xlsx")])
-        if not paths:
-            return
-        try:
-            data = normalize_signals(pd.concat([normalize_signals(p) for p in paths], ignore_index=True))
-        except Exception as exc:
-            self.notice.set(f"导入失败，保留原数据。{exc}")
-            return
-        self.result = {"指令": data}
-        self.refresh()
-        self.tabs.select(3)
-        self.notice.set(f"已加载 {len(data)} 条指令，{data.日期.min()} 至 {data.日期.max()}。请核对参数后运行。")
+    def run(self):
+        joint = self.kind == "初步信号"
+        policy = self.policy.values() if joint else None
+        options = {k: int(self.inputs[k].get()) if scale == 1 else float(self.inputs[k].get())/scale
+                   for k, _, scale in PARAMETERS if not joint or k not in ("quota", "share_unit")}
+        cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get())
+        root, end, data = self.root_path(), self.end.get().strip(), self.data
+        self.output = root
+        self.result = {}
+        self.navigation()
 
-    def run(self, automatic=False):
-        if not automatic and ("指令" not in self.result or self.result["指令"].empty):
-            self.notice.set("请先导入指令。")
-            return
-        try:
-            options = {k: int(self.inputs[k].get()) if scale == 1 else float(self.inputs[k].get())/scale
-                       for k, _, scale in PARAMETERS}
-            plan = None
-            if automatic:
-                plan, limit = self.form.values()
-                options.update(quota=plan[3].initial_cash, etf_limit=limit, share_unit=100)
-            cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get())
-            root = output_directory(self.directory().strip())
-        except (ValueError, OSError) as exc:
-            self.notice.set(str(exc))
-            return
-        for button in self.buttons:
-            button.configure(state="disabled")
-        self.notice.set("正在读取本地行情…")
-        self.result = {} if automatic else {"指令": self.result["指令"]}
-        self.refresh()
-        Thread(target=self.worker, args=(root, cfg, self.end.get().strip(), plan), daemon=True).start()
-        self.after(100, self.poll)
+        def task(report):
+            if joint:
+                return run_intents(root, data, policy, cfg, through=end, progress=report)
+            return run_backtest(data, root, cfg, through=end, progress=report)
 
-    def worker(self, root, cfg, end, plan):
-        def report(day):
-            self.events.put(("day", day))
+        self.start(task, self.ready)
 
-        try:
-            if plan:
-                result = run_strategy(root, *plan, settings=cfg, progress=report)
-            else:
-                result = run_backtest(self.result["指令"], root, cfg, through=end, progress=report)
-        except Exception as exc:
-            self.events.put(("error", str(exc)))
-        else:
-            self.events.put(("result", (root, result)))
-
-    def poll(self):
-        while True:
-            try:
-                kind, value = self.events.get_nowait()
-            except Empty:
-                self.after(100, self.poll)
-                return
-            if kind == "day":
-                self.notice.set(f"回测进度 · {value}")
-                continue
-            for button in self.buttons:
-                button.configure(state="normal")
-            if kind == "error":
-                self.notice.set("回测中止，" + value)
-            else:
-                self.root_path, self.result = value
-                self.refresh()
-                self.tabs.select(1)
-                warning = ""
-                if "组合" in self.result:
-                    params = self.result["参数"].iloc[0]
-                    for k, _, scale in PARAMETERS:
-                        if k in ("quota", "etf_limit", "share_unit"):
-                            self.inputs[k].set(f"{params[k]*scale:g}")
-                    if self.result["组合"]["临期未清"].any():
-                        warning = "有临期剩余仓位，请核对组合及订单。"
-                    elif self.result["分位"]["样本数"].eq(0).all():
-                        warning = "历史样本不足，未计算阈值。"
-                    elif self.result["指令"].empty:
-                        warning = "没有生成交易指令。"
-                self.notice.set(f"回测完成。{warning}初步信号只预览触发项，各表最多 2,000 行。导出包含全部记录。")
-            return
+    def ready(self, result):
+        self.result = result
+        stats = result["绩效"].iloc[0]
+        self.summary.set("    ".join(f"{k} {display(k, stats[k])}" for k in
+                         ("净损益", "实际累计收益率", "额度累计收益率", "实际最大回撤", "额度最大回撤", "周期胜率")))
+        self.draw()
+        self.navigation()
+        self.enable()
+        warning = ""
+        if "组合" in result and result["组合"]["临期未清"].any():
+            warning = "临期有剩余仓位，请核对组合及订单。"
+        elif result["指令"].empty:
+            warning = "没有生成交易指令。"
+        self.notice.set(f"回测完成。{warning}初步信号只预览触发项，各表最多 2,000 行。导出包含全部记录。")
 
     def export(self):
         if "每日" not in self.result:
             self.notice.set("请先完成回测。")
             return
         try:
-            folder = export_results(self.result, self.root_path)
+            folder = export_results(self.result, self.output)
             self.notice.set(f"已导出到 {folder}")
             os.startfile(folder)
         except (OSError, ValueError) as exc:
             self.notice.set(str(exc))
-
-    def refresh(self):
-        self.summary.set("")
-        for key, tree in self.tables.items():
-            tree.delete(*tree.get_children())
-            data = self.result.get(key, pd.DataFrame())
-            tree.configure(columns=list(data.columns))
-            for col in data:
-                tree.heading(col, text=col)
-                tree.column(col, width=max(105, len(col)*18), stretch=False)
-            if key == "初步信号" and not data.empty:
-                data = data.dropna(subset=["信号"])
-            for row in data.head(2000).itertuples(index=False, name=None):
-                tree.insert("", "end", values=[display(k, v) for k, v in zip(data.columns, row)])
-        if "绩效" in self.result:
-            stats = self.result["绩效"].iloc[0]
-            self.summary.set("    ".join(f"{k} {display(k, stats[k])}" for k in
-                             ("净损益", "实际累计收益率", "额度累计收益率", "实际最大回撤", "额度最大回撤", "周期胜率")))
-        self.draw()
 
     def draw(self, event=None):
         c = self.canvas

@@ -43,18 +43,24 @@ def symbol(value):
     return code
 
 
+def read_table(source):
+    path = local_path(source)
+    if path.suffix.lower() == ".xlsx":
+        frame = pd.read_excel(path, keep_default_na=False, dtype=object, engine="openpyxl")
+    elif path.suffix.lower() == ".csv":
+        frame = pd.read_csv(path, keep_default_na=False, encoding="utf-8-sig", dtype=str)
+    else:
+        raise ValueError("请使用 .xlsx 或 UTF-8 CSV")
+
+    return frame
+
+
 def normalize_signals(source):
     """Return canonical text dates/times, padded group IDs and fractional rates."""
     if isinstance(source, pd.DataFrame):
         frame = source
     else:
-        path = local_path(source)
-        if path.suffix.lower() == ".xlsx":
-            frame = pd.read_excel(path, dtype=object, engine="openpyxl")
-        elif path.suffix.lower() == ".csv":
-            frame = pd.read_csv(path, encoding="utf-8-sig", dtype=str)
-        else:
-            raise ValueError("请使用 .xlsx 或 UTF-8 CSV")
+        frame = read_table(source)
     if list(frame.columns) != COLUMNS or frame.empty:
         raise ValueError("请按模板填写至少一条指令，表头依次为 " + "、".join(COLUMNS))
     rows, seen = [], set()
@@ -108,3 +114,40 @@ def write_signals(frame, destination):
     normalized = normalize_signals(frame)
     normalized.to_csv(path, index=False, encoding="utf-8-sig")
     return path
+
+
+INTENT_COLUMNS = "日期 时间 期货 ETF 信号".split()
+
+
+def normalize_intents(frame):
+    if list(frame.columns) != INTENT_COLUMNS or frame.empty:
+        raise ValueError("初步信号须含日期、时间、期货、ETF、信号五列及至少一行")
+    data = frame.copy()
+    data["日期"] = data.日期.map(lambda d: date.fromisoformat(str(
+        d.date() if isinstance(d, datetime) else d)).isoformat())
+    data["时间"] = data.时间.map(minute)
+    pair = str(data.期货.iloc[0])
+    if (pair[:2] not in PRODUCTS or pair != pair[:2]+"00" or not data.期货.eq(pair).all()
+            or not data.ETF.astype(str).eq(PRODUCTS[pair[:2]][1][:6]).all()):
+        raise ValueError("每次仅接受一个 00 合约与匹配的 ETF")
+    data["期货"] = data.期货.astype(str)
+    data["ETF"] = data.ETF.astype(str)
+    raw = data.信号.replace({"": None, "NaN": None, "nan": None})
+    values = pd.to_numeric(raw, errors="coerce")
+    if (raw.notna() & ~values.isin([-1, 0, 1])).any():
+        raise ValueError("初步信号只允许 -1、0、1 或空值")
+    data["信号"] = values.astype(float)
+    if data.duplicated(["日期", "时间"]).any():
+        raise ValueError("同一决策分钟不能重复")
+    return data.sort_values(["日期", "时间"], ignore_index=True)
+
+
+def read_inputs(paths):
+    frames = [read_table(p) for p in paths]
+    columns = list(frames[0])
+    if any(list(f) != columns or f.empty for f in frames):
+        raise ValueError("请分别导入同一种格式的非空文件")
+    data = pd.concat(frames, ignore_index=True)
+    if columns == INTENT_COLUMNS:
+        return "初步信号", normalize_intents(data)
+    return "指令", normalize_signals(data)
