@@ -235,7 +235,7 @@ def results(book, orders, signals):
         stats[prefix+"累计收益率"] = nav.iloc[-1]-1
         stats[prefix+"最大回撤"] = drawdown.max()
     order_table = pd.DataFrame(orders, columns=(
-        "日期 交易组 组键 标的 实际标的 方向 数量 开始 结束 算法 参与率 成交 快速成交 撤销 成交率 状态 撤单分钟 末次限制"
+        "日期 交易组 组键 标的 实际标的 方向 数量 开始 结束 预计分钟 首笔成交 末笔成交 成交分钟数 成交 撤销 末次限制 算法 参与率 快速成交 成交率 状态 撤单分钟"
     ).split())
     stats["撤余订单数"] = int(order_table.撤销.gt(0).sum())
     return {"绩效": pd.DataFrame([stats]), "每日": daily, "订单": order_table,

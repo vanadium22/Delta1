@@ -89,7 +89,7 @@ class Audit(TestCase):
         first, signals = compute()
         self.assertEqual(first.mean3.iloc[12], 29012)
         self.assertEqual(first.mean30.iloc[12], 15512)
-        self.assertEqual(first.expected.iloc[12], 22262)
+        self.assertAlmostEqual(first.expected.iloc[12], 15512*29059.5/15559.5)
         self.assertAlmostEqual(signals.开仓线.iloc[0], 7199*.15)
         self.assertAlmostEqual(signals.平仓线.iloc[0], 7199*.80)
         frame.loc[frame.index[-100:], ["index_annualized_pct", "etf_volume_shares"]] = 1e9
@@ -341,6 +341,10 @@ class Audit(TestCase):
         pos = Position(600000,300000,1)
         order = decide_at(self.root, flags((16, "11:30", np.nan)).iloc[0], custom, "IF2612", pos)
         self.assertEqual(order.orders().开始.tolist(), ["13:01"]*2)
+        carried = Position(600000, 442700, 0)
+        retry = decide_at(self.root, flags((18, "09:31", np.nan)).iloc[0], custom, "IF2612", carried)
+        self.assertEqual(retry.orders().数量.tolist(), [157300])
+        self.assertEqual(retry.orders().开始.tolist(), ["09:32"])
         for invalid in (dict(force_days=3), dict(force_time="12:30"), dict(no_open_days=0)):
             with self.assertRaises(ValueError):
                 Policy(**invalid)
@@ -504,3 +508,50 @@ class Audit(TestCase):
         self.assertFalse(out["参数"].已复用.iloc[0])
         direct = run_strategy(self.root, args[2], args[3], config, policy)
         pd.testing.assert_frame_equal(out["成交"], direct["成交"])
+
+    def test_24_expiry_retries_only_confirmed_etf_residual(self):
+        frames = [session(d,d-1) for d in (15,16,17,18)]
+        frames[2]["etf_volume_shares"] = 0.
+        frames[2].loc[frames[2].minute_end.dt.strftime("%H:%M").eq("14:31"), "etf_volume_shares"] = 142700.
+        frames[3].loc[frames[3].minute_end.dt.strftime("%H:%M").le("09:32"), "etf_volume_shares"] = 0.
+        save_month(self.root, frames)
+        cfg = Settings(etf_limit=1., share_unit=100)
+        out = run_intents(self.root, flags((15,"10:00",1),(18,"09:31",np.nan)),
+                          Policy(lots=1, close_minutes=2), cfg)
+        self.assertEqual(out["组合"].ETF偏离.tolist(), [-300000,-300000,-157300,0])
+        self.assertEqual(out["组合"].期货手数.tolist(), [1,1,0,0])
+        last = out["订单"].tail(2)
+        self.assertEqual(last.开始.tolist(), ["09:31","09:33"])
+        self.assertEqual(last.实际标的.tolist(), ["510300"]*2)
+        self.assertEqual(last.数量.tolist(), [157300,157300])
+        self.assertEqual(last.成交.tolist(), [0,157300])
+        self.assertEqual(last.预计分钟.tolist(), [2,2])
+        self.assertEqual(last.首笔成交.tolist(), ["","09:33"])
+        self.assertEqual(last.末笔成交.tolist(), ["","09:34"])
+        self.assertEqual(last.成交分钟数.tolist(), [0,2])
+        replay = run_backtest(out["指令"], self.root, cfg)
+        pd.testing.assert_frame_equal(out["成交"], replay["成交"])
+
+    def test_25_separate_half_days_and_clipped_windows(self):
+        from .signals import TIMES
+        from .liquidity import estimate
+        days = pd.bdate_range("2026-01-01", periods=32)
+        rows = []
+        for i in range(1,32):
+            volume = np.arange(240, dtype=float)*100+10000
+            if i >= 28:
+                volume[:120] *= 2
+                volume[120:] *= 3
+            rows.append(pd.DataFrame(dict(trade_date=str(days[i].date()), anchor_date=str(days[i-1].date()),
+                        minute_end=pd.to_datetime([f"{days[i].date()} {t}" for t in TIMES]),
+                        etf_volume_shares=volume)))
+        frame = pd.concat(rows, ignore_index=True)
+        result = volume_profile(frame).tail(240).expected.to_numpy()
+        for i, expected in [(0,10250*2), (117,21550*2), (119,21650*2),
+                            (120,22250*3), (121,22300*3), (239,33650*3)]:
+            self.assertAlmostEqual(result[i], expected)
+        self.assertEqual(estimate(result,119,50000,.5)[0],120)
+        frame.loc[frame.minute_end.dt.hour < 12,"etf_volume_shares"] = 0.
+        updated = volume_profile(frame).tail(240).expected.to_numpy()
+        np.testing.assert_array_equal(updated[120:], result[120:])
+        self.assertTrue(np.isnan(updated[:120]).all())

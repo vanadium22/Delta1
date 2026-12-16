@@ -23,11 +23,24 @@ def volume_profile(frame):
         "day": data.trade_date, "time": minute, "volume": volume
     }).pivot(index="day", columns="time", values="volume").reindex(columns=TIMES)
     keys = pd.MultiIndex.from_arrays([data.trade_date, minute])
+    shifted = matrix.groupby(segments).shift()
+    history = {}
     for window in (3, 30):
-        shifted = matrix.groupby(segments).shift()
         mean = shifted.groupby(segments).rolling(window).mean().droplevel(0)
+        history[window] = mean
         data[f"mean{window}"] = mean.stack().reindex(keys).to_numpy()
-    data["expected"] = (data.mean3 + data.mean30) / 2
+    # Keep the raw same-minute chart series. Estimate each half independently.
+    estimates = []
+    split = TIMES.index("13:01")
+    for columns in (TIMES[:split], TIMES[split:]):
+        long = history[30].loc[:, list(columns)]
+        short = history[3].loc[:, list(columns)]
+        local = long.T.rolling(11, center=True, min_periods=1).mean().T
+        baseline = long.mean(axis=1, skipna=False)
+        recent = short.mean(axis=1, skipna=False)
+        factor = recent.div(baseline.where(baseline.gt(0)))
+        estimates.append(local.mul(factor, axis=0))
+    data["expected"] = pd.concat(estimates, axis=1).stack().reindex(keys).to_numpy()
     return data
 
 

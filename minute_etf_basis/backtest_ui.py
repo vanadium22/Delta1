@@ -310,7 +310,8 @@ class BacktestPanel(Panel):
         self.enable()
         warning = ""
         if "组合" in result and result["组合"]["临期未清"].any():
-            warning = "临期有剩余仓位，请核对组合及订单。"
+            warning = ("临期仍有余仓，请核对组合及订单。" if result["组合"].临期未清.iloc[-1]
+                       else "曾有临期余仓，后续已清。请在决策和订单中核对。")
         elif result["指令"].empty:
             warning = "没有生成交易指令。"
         if "组合" in result and result["组合"].临期阶段.eq("日历不足").any():

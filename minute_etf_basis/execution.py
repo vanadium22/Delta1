@@ -65,6 +65,9 @@ class Order:
     fast_filled: int = 0
     reason: str = ""
     cancelled_at: str = ""
+    first_fill: str = ""
+    last_fill: str = ""
+    fill_minutes: int = 0
     fast_end: str = "14:57"
 
     @property
@@ -108,6 +111,8 @@ class Order:
                 "结束": self.end, "算法": self.algo, "参与率": self.rate, "成交": self.filled,
                 "快速成交": self.fast_filled, "撤销": self.size-self.filled, "成交率": self.filled/self.size,
                 "状态": "全成" if self.filled == self.size else "部成撤余" if self.filled else "未成撤单",
+                "预计分钟": TIMES.index(self.end)-TIMES.index(self.start)+1,
+                "首笔成交": self.first_fill, "末笔成交": self.last_fill, "成交分钟数": self.fill_minutes,
                 "撤单分钟": self.cancelled_at, "末次限制": self.reason if self.filled < self.size else ""}
 
 
@@ -171,6 +176,9 @@ def execute(batches, book, t, bars, cfg):
             if qty:
                 book.fill(order, t, bars[order.code][0], qty)
                 book.capture_peak(bars)
+                order.first_fill = order.first_fill or t
+                order.last_fill = t
+                order.fill_minutes += 1
                 order.filled += qty
                 if t > order.end:
                     order.fast_filled += qty

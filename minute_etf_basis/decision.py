@@ -116,7 +116,8 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
         return Decision(reason="无信号")
     if signal not in (-1, 0, 1):
         raise ValueError("未知初步信号")
-    start = TIMES.index(minute)+1
+    # A pre-open risk order can use only carried quantities and historical volume.
+    start = 0 if force and minute is None else TIMES.index(minute)+1
     if start >= len(TIMES):
         return Decision(reason="当日已收盘")
     if p.pending:

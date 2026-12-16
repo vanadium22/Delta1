@@ -252,6 +252,28 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         traded = 0
         first_fill = len(book.fills)
 
+        def continue_expiry(previous=None):
+            """Schedule carried risk before 09:31, then retry only expired remainders."""
+            nonlocal group_number
+            if base is None or not (book.net(contract) or book.net(etf)):
+                return
+            if previous is not None and any(
+                    o.filled < o.size and (previous < o.end or (cfg.fast and previous < o.fast_end))
+                    for batch in batches for o in batch):
+                return
+            pos = Position(base, base+book.net(etf), book.net(contract), traded)
+            group = f"{group_number+1:03d}"
+            plan = decide(policy, pos, day=day, minute=previous, contract=contract, signal=0,
+                          index_price=None, etf_price=None, profile=profile, group=group, force=True)
+            if plan.rows:
+                group_number += 1
+                batches.extend(schedule(plan.orders(), mapping, cfg))
+                instructions.extend(plan.rows)
+                audit.append({"日期": day, "时间": previous or "盘前", "信号": np.nan, "强平": True,
+                              "实际合约": contract, "期货手数": pos.futures, "ETF实仓": pos.shares,
+                              "交易组": group, "处理": "到期续平，"+plan.reason,
+                              "预计分钟": TIMES.index(plan.rows[0][6])-TIMES.index(plan.rows[0][5])+1})
+
         def on_minute(t):
             nonlocal base, group_number, traded, first_fill
             nonlocal watch, opening, held
@@ -262,6 +284,10 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                 if fill["实际标的"] == etf:
                     traded = 1 if fill["方向"] == "买入" else -1
             first_fill = len(book.fills)
+            if day == expiry:
+                if t != TIMES[-1]:
+                    continue_expiry(t)
+                return
             force = pre and t == trigger
             intent = events.get(t, np.nan)
             if watch and all(o.filled == o.size for o in watch):
@@ -341,6 +367,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                     held = opening or np.sign(pos.futures or base-pos.shares)
                 instructions.extend(decision.rows)
 
+        if day == expiry:
+            continue_expiry()
         book.session(day, stream, batches, on_minute)
         if base is None:
             raise ValueError("首日无有效 ETF 价格，无法初始化底仓")
@@ -421,7 +449,7 @@ def decide_at(root, row, policy, contract, position):
     bar = bars.iloc[TIMES.index(t)]
     decision = decide(policy, position, day=day, minute=t, contract=actual, signal=row.信号,
                   index_price=bar.index_close, etf_price=bar.etf_close, profile=bars.expected.to_numpy(),
-                  group="001", restricted=restricted, force=pre and t == force_minute(policy))
+                  group="001", restricted=restricted, force=stage == "到期日" or (pre and t == force_minute(policy)))
     if stage == "日历不足":
         return replace(decision, reason="日历不足，暂停新增仓位，请补齐后续交易日。" + decision.reason)
     return decision

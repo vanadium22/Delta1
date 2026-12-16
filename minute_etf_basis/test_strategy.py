@@ -76,7 +76,7 @@ class Decisions(TestCase):
         today = frame.iloc[-240:]
         self.assertEqual(today.mean3.iloc[7], 59007)
         self.assertEqual(today.mean30.iloc[7], 45507)
-        self.assertEqual(today.expected.iloc[7], 52257)
+        self.assertAlmostEqual(today.expected.iloc[7], 45507*59059.5/45559.5)
         events = intentions(frame, Strategy())
         self.assertTrue(events.iloc[:-240].信号.isna().all())
         self.assertEqual(events.iloc[-1].样本数, 14400)
