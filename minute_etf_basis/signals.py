@@ -1,5 +1,6 @@
 """Single public signal contract for strategy producers and the desktop importer."""
 from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import math
 import re
@@ -27,7 +28,10 @@ def minute(value):
 
 def ratio(value):
     raw = str(value).strip()
-    result = float(raw.removesuffix("%")) / (100 if raw.endswith("%") else 1)
+    try:
+        result = float(Decimal(raw.removesuffix("%")) / (100 if raw.endswith("%") else 1))
+    except InvalidOperation as exc:
+        raise ValueError("参与率格式无效") from exc
     if not 0 <= result <= 1:
         raise ValueError("参与率应为 0% 至 100%")
     return result

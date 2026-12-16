@@ -5,6 +5,8 @@
   "company_entry": "start.cmd",
   "command_line_entry": "python -B -X utf8 -m minute_etf_basis",
   "strategy": "FRONT_STRATEGY.md",
+  "strategy_examples": "strategy/README.md",
+  "offline_validation": "VALIDATION.md",
   "signal_spec": "SIGNALS.md",
   "signal_template": "signals_v1.csv",
   "next_validation": "NEXT_VALIDATION.md",

@@ -6,9 +6,11 @@ from tkinter import ttk, filedialog
 import pandas as pd
 
 from .backtest import Settings, export_results, run_backtest
-from .strategy import run_intents
+from .basis import PRODUCTS
+from .strategy import Strategy, run_intents
+from .strategy_runner import available, run_saved
 from .strategy_ui import Panel, PolicyForm, display, show, table
-from .signals import EXAMPLE, normalize_signals, write_signals
+from .signals import EXAMPLE, normalize_signals, write_signals, ratio
 
 
 PARAMETERS = [
@@ -43,7 +45,7 @@ class BacktestPanel(Panel):
         self.direct = self.button("直接回测", self.run)
         self.joint = self.button("生成交易信号并回测", self.run, "Run.Primary.TButton")
         self.export_button = self.button("导出结果", self.export)
-        self.notice.set("导入五列初步信号进行动态决策，或导入九列 v1 指令直接回测。")
+        self.notice.set("选择本地策略自动生成或复用初步信号，也可导入五列初步信号或九列 v1 指令。")
         side = ttk.Frame(self)
         side.pack(side="left", fill="y", padx=(0, 10))
         self.nav = ttk.Treeview(side, show="tree", selectmode="browse", height=8)
@@ -61,6 +63,7 @@ class BacktestPanel(Panel):
         self.pages = {key: ttk.Frame(self.body) for key in ("输入", "参数", "费用", "净值", "绩效")}
         self.context = tk.StringVar(value="支持多选同格式 CSV / XLSX。先核对输入，再设置参数。")
         page = self.pages["输入"]
+        self.build_picker(page)
         row = ttk.Frame(page)
         row.pack(fill="x")
         self.button("保存指令模板", self.template, bar=row)
@@ -78,6 +81,51 @@ class BacktestPanel(Panel):
         self.grid_page = ttk.Frame(self.body)
         self.grid_view = table(self.grid_page)
         self.navigation()
+        self.enable()
+
+    def build_picker(self, parent):
+        box = ttk.Frame(parent)
+        box.pack(fill="x", pady=(0, 6))
+        ttk.Label(box, text="策略代码").pack(side="left")
+        self.picker = ttk.Combobox(box, width=24, state="readonly")
+        self.picker.configure(postcommand=lambda: self.picker.configure(values=available()))
+        self.picker.pack(side="left", padx=6)
+        self.picker.bind("<<ComboboxSelected>>", self.choose)
+        ttk.Label(box, text="匹配已存信号时自动复用").pack(side="left")
+        self.config_box = ttk.Frame(parent)
+        self.config_anchor = box
+        self.config_vars = {}
+        self.controls = [self.picker]
+        for i, (key, label, default) in enumerate((
+                ("product", "组合", "IF"), ("first", "起始日", ""), ("last", "结束日", ""),
+                ("window", "窗口（日）", "60"), ("entry", "低分位", "15"), ("exit", "高分位", "80"))):
+            r, c = divmod(i, 3)
+            var = self.config_vars[key] = tk.StringVar(value=default)
+            ttk.Label(self.config_box, text=label).grid(row=r, column=2*c, sticky="w")
+            field = (ttk.Combobox(self.config_box, width=8, textvariable=var, values=list(PRODUCTS),
+                                  state="readonly") if key == "product"
+                     else ttk.Entry(self.config_box, width=11, textvariable=var))
+            field.grid(row=r, column=2*c+1, padx=(3, 8), pady=2)
+            self.controls.append(field)
+            var.trace_add("write", self.changed)
+
+    def choose(self, event=None):
+        self.config_box.pack(after=self.config_anchor, fill="x")
+        self.end.set("")
+        self.changed()
+
+    def changed(self, *_):
+        if not self.picker.get():
+            return
+        refresh = self.kind != "初步信号" or not self.data.empty or bool(self.result)
+        self.kind, self.data = "初步信号", pd.DataFrame()
+        self.policy.switch(self.config_vars["product"].get())
+        self.context.set(self.picker.get() + " · " + self.config_vars["product"].get())
+        self.notice.set("填写起止交易日 YYYY-MM-DD，核对回测参数后点击「生成交易信号并回测」。")
+        self.result = {}
+        show(self.preview, self.data)
+        if refresh:
+            self.navigation()
         self.enable()
 
     def settings(self):
@@ -151,6 +199,8 @@ class BacktestPanel(Panel):
         page.pack(fill="both", expand=True)
 
     def enable(self):
+        for field in self.controls:
+            field.state(["!disabled"])
         self.direct.configure(state="normal" if self.kind == "指令" else "disabled")
         self.joint.configure(state="normal" if self.kind == "初步信号" else "disabled")
         self.export_button.configure(state="normal" if self.result else "disabled")
@@ -158,6 +208,8 @@ class BacktestPanel(Panel):
     def receive(self, kind, data):
         if self.busy:
             raise ValueError("回测进行中，请稍后发送")
+        self.picker.set("")
+        self.config_box.pack_forget()
         self.kind, self.data, self.result = kind, data, {}
         if kind == "初步信号":
             self.policy.switch(data.期货.iloc[0][:2])
@@ -181,16 +233,28 @@ class BacktestPanel(Panel):
 
     def run(self):
         joint = self.kind == "初步信号"
+        name = self.picker.get()
+        if name:
+            v = {k: field.get().strip() for k, field in self.config_vars.items()}
+            config = Strategy(v["product"], "index", int(v["window"]), float(v["entry"]), float(v["exit"]))
         policy = self.policy.values() if joint else None
-        options = {k: int(self.inputs[k].get()) if scale == 1 else float(self.inputs[k].get())/scale
+        options = {k: int(self.inputs[k].get()) if scale == 1 else
+                   ratio(self.inputs[k].get().strip()+"%") if scale == 100 else float(self.inputs[k].get())/scale
                    for k, _, scale in PARAMETERS if not joint or k not in ("quota", "share_unit")}
         cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get())
         root, end, data = self.root_path(), self.end.get().strip(), self.data
         self.output = root
         self.result = {}
+        if name:
+            self.data = pd.DataFrame()
+            show(self.preview, self.data)
         self.navigation()
+        for field in self.controls:
+            field.state(["disabled"])
 
         def task(report):
+            if name:
+                return run_saved(root, name, v["first"], v["last"], config, policy, cfg, end, report)
             if joint:
                 return run_intents(root, data, policy, cfg, through=end, progress=report)
             return run_backtest(data, root, cfg, through=end, progress=report)
@@ -199,6 +263,11 @@ class BacktestPanel(Panel):
 
     def ready(self, result):
         self.result = result
+        source = ""
+        if "已复用" in result["参数"]:
+            source = "已复用保存的初步信号。" if result["参数"].已复用.iloc[0] else "已生成并保存初步信号。"
+            self.data = result["初步信号"]
+            show(self.preview, self.data)
         stats = result["绩效"].iloc[0]
         self.summary.set("    ".join(f"{k} {display(k, stats[k])}" for k in
                          ("净损益", "实际累计收益率", "额度累计收益率", "实际最大回撤", "额度最大回撤", "周期胜率")))
@@ -210,7 +279,9 @@ class BacktestPanel(Panel):
             warning = "临期有剩余仓位，请核对组合及订单。"
         elif result["指令"].empty:
             warning = "没有生成交易指令。"
-        self.notice.set(f"回测完成。{warning}初步信号只预览触发项，各表最多 2,000 行。导出包含全部记录。")
+        if "组合" in result and result["组合"].下个交易日.str.startswith("无日历").any():
+            warning += "后续日历缺失，请核对跨假期强平。"
+        self.notice.set(f"回测完成。{source}{warning}各表最多预览 2,000 行，导出包含全部记录。")
 
     def export(self):
         if "每日" not in self.result:

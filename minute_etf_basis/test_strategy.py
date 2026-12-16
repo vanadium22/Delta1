@@ -220,7 +220,7 @@ class Simulation(TestCase):
                 normalize_intents(invalid)
 
     def test_switch_replay_input(self):
-        panel = Mock(busy=False, result={"每日": pd.DataFrame()})
+        panel = Mock(busy=False, controls=[], result={"每日": pd.DataFrame()})
         with patch(__package__+".backtest_ui.show"):
             BacktestPanel.receive(panel, "指令", normalize_signals(EXAMPLE))
             self.assertEqual(panel.result, {})

@@ -9,7 +9,7 @@ import pandas as pd
 from .app_settings import local_path, output_directory
 from .basis import PRODUCTS
 from .decision import Policy
-from .signals import read_inputs, read_table, write_signals
+from .signals import read_inputs, read_table, write_signals, ratio
 from .strategy import Strategy, generate, SNAPSHOT, snapshot, decide_at
 
 
@@ -94,9 +94,9 @@ class PolicyForm(ttk.Frame):
         return Policy(initial_cash=float(v["cash"] or 10000)*10000,
                         initial_shares=int(v["shares"]) if v["shares"] else None,
                         order_cash=float(v["amount"] or 10000)*10000, lots=int(v["lots"]) if v["lots"] else None,
-                        fraction=float(v["fraction"])/100, reduce=float(v["reduce"])/100, add=self.add.get(),
-                        forecast_rate=float(v["forecast"])/100, open_algo=v["open"], close_algo=v["close"],
-                        open_rate=float(v["op"])/100, close_rate=float(v["cp"])/100,
+                        fraction=ratio(v["fraction"]+"%"), reduce=ratio(v["reduce"]+"%"), add=self.add.get(),
+                        forecast_rate=ratio(v["forecast"]+"%"), open_algo=v["open"], close_algo=v["close"],
+                        open_rate=ratio(v["op"]+"%"), close_rate=ratio(v["cp"]+"%"),
                         open_minutes=int(v["on"]), close_minutes=int(v["cn"]))
 
 

@@ -1,11 +1,12 @@
 """Per-minute scheduling, shared volume and optional paired execution."""
 from collections import defaultdict
 from dataclasses import dataclass, fields
-from math import floor, isfinite
+from math import isfinite
 
 import pandas as pd
 
 from .signals import ETF, TIMES
+from .liquidity import participation_cap
 
 MULTIPLIER = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}
 
@@ -90,7 +91,7 @@ class Order:
         if pd.isna(volume) or not 0 <= volume < float("inf"):
             self.reason = "缺量"
             return 0
-        cap = max(0, floor(float(volume) * rate + 1e-9) - used)
+        cap = max(0, participation_cap(volume, rate) - used)
         if cap < remaining:
             self.reason = "成交量限制"
         return min(remaining, cap // self.unit * self.unit)

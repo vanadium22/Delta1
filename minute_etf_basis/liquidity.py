@@ -1,5 +1,6 @@
 """One observation per ETF and minute. Historical profiles exclude the current session."""
 from datetime import timedelta
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -34,6 +35,11 @@ def history_start(first, window=30):
     return first - timedelta(days=max(window, 30)*3 + 15)
 
 
+def participation_cap(volume, rate):
+    """Round down without adding tolerance across an executable unit boundary."""
+    return int(Decimal(str(volume)) * Decimal(str(rate)))
+
+
 def estimate(profile, start, shares, rate, fallback=10):
     """Start is a zero-based trading minute. Return inclusive end and explanation."""
     end = len(TIMES) - 1
@@ -46,7 +52,7 @@ def estimate(profile, start, shares, rate, fallback=10):
         value = profile[i]
         if pd.isna(value) or not np.isfinite(value) or value < 0:
             return min(end, start+fallback-1), "同期量不足，使用备用时长"
-        remaining -= int(value * rate / 100 + 1e-10) * 100
+        remaining -= participation_cap(value, rate) // 100 * 100
         if remaining <= 0:
             return i, "历史同期量"
     return end, "预计量不足，截至收盘"

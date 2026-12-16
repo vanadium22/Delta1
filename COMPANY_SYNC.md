@@ -23,7 +23,7 @@
 
 ## 最近发布
 
-- 2026-12-16 分钟基差拆分初步信号、交易信号和回测。五列信号按模拟成交动态决策，九列指令直接回放。[公司验收](minute_etf_basis/PROJECT_HANDOFF.md)
+- 2026-12-16 分钟基差拆分初步信号、交易信号和回测，支持[选择策略并复用初步信号](minute_etf_basis/strategy/README.md)及九列指令直接回放。修复减仓与参与率取整，见[独立复算和公司验收](minute_etf_basis/VALIDATION.md)。
 
 - 2026-12-16 账户收益统计从 12 月 8 日起画图，统一截止 T-2。工作台复用同一版本的投递记录，根目录「收益统计_强制发送.cmd」可重发完整归档。[验收说明](account_daily_pnl/PROJECT_HANDOFF.md)
 

@@ -1,7 +1,7 @@
 """Pure portfolio decision logic. No account, broker, file or GUI dependencies."""
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING
-from math import floor, isfinite
+from math import isfinite
 
 import pandas as pd
 
@@ -106,9 +106,11 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
             return Decision(reason="已回到底仓")
         # A reverse signal can at most return to neutral, never cross it in one step.
         ratio = 1. if force else policy.reduce if signal == 0 else policy.fraction
-        lots = min(abs(p.futures), max(1, floor(abs(p.futures)*ratio + .5))) if p.futures else 0
-        fraction = lots/abs(p.futures) if p.futures else ratio
-        qty = min(abs(deviation), max(100, round_shares(abs(deviation)*fraction))) if deviation else 0
+        target = Decimal(abs(p.futures)) * Decimal(str(ratio))
+        lots = max(1, int(target.to_integral_value(rounding=ROUND_HALF_UP))) if p.futures else 0
+        shares = (Decimal(abs(deviation) * lots) / abs(p.futures) if p.futures
+                  else Decimal(abs(deviation)) * Decimal(str(ratio)))
+        qty = min(abs(deviation), max(100, round_shares(shares))) if deviation else 0
         side = "卖平" if p.futures > 0 else "买平"
         move = -1 if deviation > 0 else 1 if deviation < 0 else direction
         algo, rate, minutes = policy.close_algo, policy.close_rate, policy.close_minutes
