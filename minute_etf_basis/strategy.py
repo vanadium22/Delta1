@@ -14,7 +14,7 @@ from .decision import Policy, Position, balance, decide
 from .execution import Settings, schedule
 from .liquidity import history_start, volume_profile
 from .research import read_minutes
-from .sessions import resolve
+from .sessions import interval_info, resolve
 from .signals import COLUMNS, TIMES, INTENT_COLUMNS, normalize_intents, normalize_signals
 
 
@@ -154,6 +154,7 @@ def force_minute(policy):
 
 
 def generate(root, first, last, strategy):
+    requested = first, last
     first, last = date.fromisoformat(first), date.fromisoformat(last)
     if first > last:
         raise ValueError("开始日不能晚于结束日")
@@ -163,6 +164,7 @@ def generate(root, first, last, strategy):
     frame = frame.loc[frame.日期.ge(str(first))].reset_index(drop=True)
     if frame.empty:
         raise ValueError("所选日期无本地交易日")
+    frame.attrs.update(interval_info(*requested, first, last))
     return frame[INTENT_COLUMNS], thresholds(frame)
 
 
@@ -187,8 +189,13 @@ def run_intents(root, data, policy=Policy(), settings=None, *, through=None, pro
         if sell_signals is not None:
             raise ValueError("旧版双侧脚本请沿用原交易参数或改用新版阶梯脚本")
         return simulate(root, signals, last, policy, settings, progress)
-    return run_strategy(root, signals.日期.iloc[0], last, None, policy, settings,
-                        progress=progress, imported=signals, sell_signals=sell_signals)
+    result = run_strategy(root, signals.日期.iloc[0], last, None, policy, settings,
+                          progress=progress, imported=signals, sell_signals=sell_signals)
+    if "日期调整" in signals.attrs:
+        period = interval_info(signals.attrs["请求起始日"], signals.attrs["请求结束日"],
+                               signals.日期.iloc[0], signals.日期.iloc[-1])
+        result["参数"] = result["参数"].assign(**period)
+    return result
 
 
 def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settings=None, *, progress=None, imported=None, sell_signals=None):
@@ -204,6 +211,10 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     front = read_minutes(root, product, history_start(first, strategy.window if imported is None else 30), last, "00")
     if front.empty:
         raise ValueError("缺少组合行情")
+    requested = first, last
+    if imported is None:
+        a, b = resolve(front, first, last, product, strategy.window)
+        first, last = date.fromisoformat(a), date.fromisoformat(b)
     calendar = session_calendar(root, front, product, last)
     front = volume_profile(front)
     if imported is None:
@@ -424,6 +435,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     result["决策"] = pd.DataFrame(audit, columns="日期 时间 信号 强平 实际合约 期货手数 ETF实仓 交易组 处理 预计分钟".split())
     result["参数"] = pd.DataFrame([{
         "版本": "v1", "开始日": str(first), "结束日": str(last), "行数": len(data),
+        **interval_info(*requested, first, last),
         "组数": len(data[["日期", "交易组"]].drop_duplicates()),
         "委托手数": data.loc[data.标的.ne(etf), "数量"].sum(),
         "委托份额": data.loc[data.标的.eq(etf), "数量"].sum(),

@@ -17,8 +17,8 @@ from ..lab import experiment, provider, rules
 from ..plugins.runner import generate_plugin
 from ..research import coverage, save_month
 from ..sessions import resolve
-from ..strategy import Strategy, generate
-from ..strategy_runner import saved_intents
+from ..strategy import Strategy, generate, run_intents, run_strategy
+from ..strategy_runner import run_saved, saved_intents
 from ..test_validation import session
 
 
@@ -63,6 +63,46 @@ class LabTests(TestCase):
                 resolve(broken, "2026-12-07", "2026-12-11", "IF")
         with self.assertRaises(ValueError):
             resolve(front, "2026-12-12", "2026-12-13", "IF")
+
+    def test_closed_start_full_replay(self):
+        start, last, actual = "2026-12-12", "2026-12-15", "2026-12-14"
+        cfg = Strategy(window=1)
+        original = run_strategy(self.root, start, last, cfg, self.policy)
+        old = run_saved(self.root, "01_指数低分位开多", start, last, cfg, self.policy, Settings())
+        plugin = generate_plugin(self.root, "05_单合约模板", "IF", start, last, {})
+        new = run_intents(self.root, plugin, self.policy)
+        for out in (original, old, new):
+            params = out["参数"].iloc[0]
+            self.assertEqual(params.请求起始日, start)
+            self.assertEqual(params.实际起始日, actual)
+            self.assertIn("顺延", params.日期调整)
+            self.assertEqual(out["每日"].日期.tolist(), [actual, last])
+        again = generate_plugin(self.root, "05_单合约模板", "IF", actual, last, {})
+        self.assertTrue(again.attrs["已复用"])
+        self.assertEqual(again.attrs["日期调整"], "")
+        pd.testing.assert_frame_equal(plugin.fillna({"原因": ""}), again.fillna({"原因": ""}))
+
+    def test_missing_first_session_after_weekend(self):
+        front = self.raw.query("product == 'IF' and slot == '00' and trade_date != '2026-12-14'")
+        with self.assertRaisesRegex(ValueError, "2026-12-14"):
+            resolve(front, "2026-12-12", "2026-12-15", "IF")
+
+    def test_long_break_and_single_session(self):
+        front = self.raw.query("product == 'IF' and slot == '00' and trade_date == '2026-12-14'").copy()
+        front["anchor_date"] = "2026-12-04"
+        self.assertEqual(resolve(front, "2026-12-07", "2026-12-14", "IF"), ("2026-12-14",)*2)
+
+    def test_research_closed_start(self):
+        config = dict(self.config, 起始="2026-12-12", 结束="2026-12-21", 轮次=1)
+        messages = []
+        stop = Event()
+        stop.set()
+        with TemporaryDirectory(dir=self.root) as folder:
+            save_month(Path(folder), [self.raw, session(21, 18)])
+            path = experiment.run(Path(folder), config, self.policy, Settings(), None,
+                                  lambda _, msg: messages.append(msg), stop)
+            self.assertEqual(experiment.load(path)["区间"]["训练"][0], "2026-12-14")
+            self.assertIn("顺延", messages[0])
 
     def test_experiment(self):
         prompts = []

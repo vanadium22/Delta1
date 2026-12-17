@@ -381,7 +381,11 @@ class InitialPanel(Panel):
         if self.data.attrs.get("预热缺少"):
             warning = f"预热少 {self.data.attrs['预热缺少']} 个交易日，开始阶段可能无信号。"
         counts = events.信号.value_counts()
-        self.notice.set(f"{self.data.日期.min()} 至 {self.data.日期.max()}，买基差 {counts.get(-1, 0)} 行，卖基差 {counts.get(1, 0)} 行，减平 {counts.get(0, 0)} 行。"
+        adjustment = self.data.attrs.get("日期调整", "")
+        period = f"实际 {self.data.日期.min()} 至 {self.data.日期.max()}"
+        if adjustment:
+            period += f"（{adjustment}）"
+        self.notice.set(f"{period}，买基差 {counts.get(-1, 0)} 行，卖基差 {counts.get(1, 0)} 行，减平 {counts.get(0, 0)} 行。"
                         f"预览前 2,000 行，导出共 {len(self.data)} 行。{warning}")
         self.enable()
 

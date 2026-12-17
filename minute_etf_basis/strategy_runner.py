@@ -16,7 +16,7 @@ from .liquidity import history_start
 from .research import read_minutes
 from .signals import TIMES, normalize_intents
 from .strategy import BatchStrategy, run_intents
-from .sessions import resolve
+from .sessions import interval_info, resolve
 from .diagnostics import log
 
 
@@ -86,6 +86,7 @@ def saved_intents(root, name, first, last, config):
         raise ValueError("起始日不能晚于结束日")
     front = read_minutes(root, config.product, history_start(first, config.window), last, "00")
     front = front.sort_values("minute_end", ignore_index=True)
+    requested = first, last
     first, last = resolve(front, first, last, config.product, config.window)
     days = front.loc[front.trade_date.ge(str(first)), "trade_date"].unique()
     key = _key(name, source, first, last, config, front)
@@ -103,6 +104,7 @@ def saved_intents(root, name, first, last, config):
         raise ValueError("策略须为所选组合每个交易日输出全部分钟，无信号留空")
     if not hit:
         _write(data, csv, checksum)
+    data.attrs.update(interval_info(*requested, first, last))
     return data, hit, key
 
 

@@ -15,7 +15,7 @@ from ..liquidity import history_start
 from ..research import read_minutes
 from ..signals import TIMES, normalize_intents, symbol
 from ..strategy_runner import DIRECTORY, available, _key, _read, _write
-from ..sessions import resolve
+from ..sessions import interval_info, resolve
 from ..diagnostics import log
 
 
@@ -79,6 +79,7 @@ def generate_plugin(root, name, product, first, last, values):
         log("行情", "四档行情缺失、重复或共享价量不一致", 首个异常=when, 异常分钟=int(invalid.sum()))
         raise ValueError(f"{product} {when} 四档行情缺失、重复或共享价量不一致")
     front = raw.loc[raw.series.eq(product+"00")]
+    requested = first, last
     first, last = resolve(front, first, last, product, warmup)
     grid = front.loc[front.trade_date.ge(first)]
     config = SimpleNamespace(product=product, etf=PRODUCTS[product][1][:6], calc=calc,
@@ -113,6 +114,7 @@ def generate_plugin(root, name, product, first, last, values):
         result["指标"] = pd.to_numeric(result["指标"], errors="coerce")
     if not hit and use_cache:
         _write(result, cache, checksum)
+    result.attrs.update(**interval_info(*requested, first, last))
     result.attrs.update(策略=name, 策略参数=json.dumps(params, ensure_ascii=False), 信号缓存=key, 已复用=hit,
                         预热缺少=max(0, warmup-int(front.loc[front.trade_date.lt(first), "trade_date"].nunique())))
     return result

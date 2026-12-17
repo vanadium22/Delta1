@@ -358,6 +358,9 @@ class BacktestPanel(Panel):
         if result["订单"].撤单分钟.ne("").any():
             warning += "含中途撤单，导出后用撤单回放.csv 复核。"
         days = result["每日"].日期
+        adjustment = result["参数"].iloc[0].get("日期调整", "")
+        if adjustment:
+            source = f"信号日期已调整，{adjustment}。"+source
         if "预热缺少" in result["参数"] and result["参数"].预热缺少.iloc[0]:
             warning += f"预热少 {result['参数'].预热缺少.iloc[0]} 个交易日。"
         self.notice.set(f"回测完成，实际 {days.min()} 至 {days.max()}，共 {len(days)} 日。{source}{warning}各表最多预览 2,000 行，导出包含全部记录。")

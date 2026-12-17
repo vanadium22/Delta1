@@ -14,7 +14,7 @@ from ..diagnostics import log
 from ..execution import MULTIPLIER
 from ..liquidity import history_start
 from ..research import read_minutes
-from ..sessions import resolve
+from ..sessions import interval_info, resolve
 from ..strategy import run_intents
 from .rules import DEFAULT, OPTIONS, decode, signals, validate
 from dashboard.marketdata.bars import _writer_lock
@@ -207,6 +207,9 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
 
     state["状态"] = "运行中"
     save(path, state)
+    adjustment = interval_info(config["起始"], config["结束"], start, end)["日期调整"]
+    if adjustment:
+        report(path, adjustment)
     report(path, f"实际 {start} 至 {end}，预热 {warmup} 日。训练、验证后锁定一个方案。")
     try:
         while len(state["试验"]) < config["轮次"] and state["调用"] < config["调用上限"]:
