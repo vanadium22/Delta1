@@ -1,22 +1,28 @@
 """Chronological splits, feedback, checkpoints and one locked final evaluation."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import date, datetime
+from functools import lru_cache, partial
 from hashlib import sha256
 import json
+from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
 import pandas as pd
 
 from ..app_settings import local_path, output_directory, _atomic_bytes
-from ..backtest import export_results
+from ..backtest import export_results, market_days
 from ..diagnostics import log
 from ..execution import MULTIPLIER
 from ..liquidity import history_start
 from ..research import read_minutes
 from ..sessions import interval_info, resolve
-from ..strategy import run_intents
-from .rules import DEFAULT, OPTIONS, decode, signals, validate
+from ..signals import normalize_intents
+from ..trading.simulate import history, simulate
+from .rules import DEFAULT, HOLD, features, signals, validate
+from .feedback import (DEFAULTS, LONG_ONLY, counts, decode_batch, objective, prompt, public_feedback,
+                       rank, reasons, score, sensitivity, statistics)
 from dashboard.marketdata.bars import _writer_lock
 
 
@@ -57,7 +63,7 @@ def metrics(out):
     d, trades = out["每日"], out["成交"]
     r = d.额度收益率
     vol = r.std()
-    return dict(收益=float(d.额度净值.iloc[-1]-1), 回撤=float(d.额度回撤.max()),
+    return dict(**statistics(out), 收益=float(d.额度净值.iloc[-1]-1), 回撤=float(d.额度回撤.max()),
                 ETF损益=float(d.ETF损益.sum()), 期货损益=float(d.期货损益.sum()),
                 平均峰值占用=float(d.最大占用.mean()), 峰值口径收益=float(d.实际净值.iloc[-1]-1),
                 夏普=float(r.mean()/vol*252**.5) if vol > 1e-12 else None,
@@ -69,29 +75,6 @@ def metrics(out):
 
 def assess(scores, min_days, drawdown):
     return all(s["成交日"] >= min_days and s["收益"] > 0 and s["回撤"] <= drawdown for s in scores)
-
-
-def public_feedback(trial):
-    # Neither prices, absolute amounts, dates, filenames nor actual account details leave the app.
-    data = {"规则": trial.get("规则"), "状态": trial["状态"]}
-    for name in ("训练", "验证"):
-        if name in trial:
-            s = trial[name]
-            data[name] = dict(收益方向="正" if s["收益"] > 0 else "非正",
-                              回撤档="高" if s["回撤"] > .05 else "低", 有成交=bool(s["成交日"]))
-    return data
-
-
-def prompt(state, review=False):
-    action = "独立检查最近规则并提出一组改进的不同规则" if review else "提出一组与之前不同的新规则"
-    return (f"你是分钟基差研究员。{action}。只输出以下结构的 JSON，不附带解释。"
-            "因子为期货减现货年化或各期限年化相对均值。side=-1 高分位买基差，1 反向。"
-            "分位按此前完整交易日计算。slots 用 00 至 03 的非空不重复数组，期限差至少两档。"
-            f"days 为 1 至 {state['最大窗口']} 的整数，0<=exit<entry<=100，0<size<=1。"
-            "重视跨样本稳定性，结合交易时段、波动和仓位调整。"
-            +json.dumps(dict(格式=DEFAULT, 选项=OPTIONS, 研究方向=state["配置"]["方向"],
-                             起点=state["配置"].get("起点"), 已试=[public_feedback(x) for x in state["试验"][-8:]]),
-                        ensure_ascii=False))
 
 
 def folder(root):
@@ -111,7 +94,7 @@ def load(path):
 def summary(state):
     cfg = state["配置"]
     lines = ["# 分钟基差自动研究", "", f"**{state['状态']}**　{cfg['品种']} · {cfg['方向']}。"
-             f"共记录 {len(state['试验'])} 轮，模型调用 {state['调用']} 次，已报告 {state['tokens']} tokens。",
+             f"共记录 {len(state.get('轮报',state['试验']))} 轮，模型调用 {state['调用']} 次，已报告 {state['tokens']} tokens。",
              "", "仅为历史模拟，筛选门槛不代表未来有效。每段独立从中性仓开始。", ""]
     for k, (a, b) in state["区间"].items():
         lines.append(f"- {k}　{a} 至 {b}")
@@ -119,11 +102,13 @@ def summary(state):
     for t in state["试验"]:
         train, valid = t.get("训练"), t.get("验证")
         values = [f"{m[k]:.3%}" if m else "—" for m, k in [(train,"收益"), (valid,"收益"), (valid,"回撤")]]
-        lines.append("| "+" | ".join([str(t["轮次"]), t["状态"], *values,
+        lines.append("| "+" | ".join([str(t["轮次"])+" #"+str(t.get("编号","—")), t["状态"], *values,
                                       json.dumps(t.get("规则"), ensure_ascii=False)])+" |")
     if "留出" in state:
         lines.extend(["", f"## 第 {state['锁定轮次']} 轮锁定后的表现", ""])
         for k in ("留出", "压力"):
+            if k not in state:
+                continue
             m = state[k]
             lines.append(f"- {k}　收益 {m['收益']:.3%}，回撤 {m['回撤']:.3%}，成交 {m['成交日']} 日，"
                          f"净损益 {m['净损益']:,.2f} 元，费用及滑点 {m['费用滑点']:,.2f} 元。")
@@ -131,6 +116,13 @@ def summary(state):
                       "", "| 验证对照 | 收益 | 回撤 | 峰值名义占用（元） |", "|---|---|---|---|"])
         for k, m in state.get("对照", {}).items():
             lines.append(f"| {k} | {m['收益']:.3%} | {m['回撤']:.3%} | {m['峰值占用']:,.0f} |")
+    if state.get("对照"):
+        base = state["对照"]["锁定规则"]
+        for label, m in state["对照"].items():
+            if label != "锁定规则":
+                lines.append(f"\n验证改为{label}，收益变化 {m['收益']-base['收益']:+.3%}，"
+                             f"回撤变化 {m['回撤']-base['回撤']:+.3%}。")
+    lines.extend(round_text(state))
     lines.extend(["", "## WorkBuddy 复核", "",
                   "按项目规范复查模拟异常、日历缺口、未来数据扰动与逐日现金流。失败记录保留，修复后另开研究并重新划分样本，不用已查看的留出收益调参。"])
     return "\n".join(lines)
@@ -151,8 +143,6 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
         if state["状态"] not in ("暂停", "运行中", "中断"):
             raise ValueError("该研究已经结束")
         config = state["配置"]
-        if state["调用"] >= config["调用上限"] and len(state["试验"]) < config["轮次"]:
-            raise ValueError("本任务的调用额度已用完，请在策略库中选择规则另开研究")
         policy, cfg = type(policy)(**state["交易"]), type(cfg)(**state["撮合"])
     if not (1 <= config["轮次"] <= 100 and 1 <= config["调用上限"] <= 300
             and 1 <= config["分钟"] <= 1440 and 0 < config["回撤上限"] <= 1 and config["最少成交日"] >= 1):
@@ -164,6 +154,8 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
     start, end = resolve(front, start, end, product)
     days = sorted(front.loc[front.trade_date.ge(start), "trade_date"].unique())
     spans = split(days, config["训练%"], config["验证%"])
+    if resume and state["区间"] != spans:
+        raise ValueError("样本划分与原研究不一致")
     if spans["留出"][0] <= config.get("已看至", ""):
         raise ValueError("留出区间与已查看样本重叠，请调整研究日期或分段比例")
     warmup = int(min(60, front.loc[front.trade_date.lt(start), "trade_date"].nunique()))
@@ -176,105 +168,353 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
     else:
         state = dict(配置=config, 交易=asdict(policy), 撮合=asdict(cfg), 区间=spans, 最大窗口=warmup,
                      行情摘要=fingerprint, 调用=0, tokens=0, 未报用量=0, 试验=[], 状态="运行中")
-    deadline = monotonic()+config["分钟"]*60
+
+    legacy = state.setdefault("旧执行口径", bool(resume and "版本" not in state))
+    state["版本"] = 2
+    config = state["配置"] = DEFAULTS | config
+    if not (3 <= config["候选数"] <= 20 and 3 <= config["保留数"] <= 50
+            and 0 <= config["探索%"] <= 100 and 1 <= config["并行"] <= 4
+            and config["Token预算"] >= 0 and config["停滞轮数"] >= 0):
+        raise ValueError("候选3–20，保留3–50，探索0–100%，并行1–4，预算及停滞轮数非负")
+    long_only = config["方向"] == LONG_ONLY
+    if long_only and config.get("起点") and validate(config["起点"])["side"] != 1:
+        raise ValueError("单向研究起点必须卖ETF买期货")
+    if config.get("起点") and validate(config["起点"])["days"] > warmup:
+        raise ValueError("起点规则预热不足")
+    if legacy and "轮报" not in state:
+        backup = local_path(path.with_suffix(".v1.bak"))
+        if not backup.exists():
+            _atomic_bytes(backup, path.read_bytes())
+    if "轮报" not in state:
+        state["轮报"] = []
+        for i, trial in enumerate(state["试验"], 1):
+            trial["编号"] = i
+            if "验证" in trial:
+                trial["原因"] = "、".join(p+x for p in ("训练","验证") for x in reasons(trial[p], config))
+            finish_round(state, trial["轮次"], "旧版单项", "旧记录")
+    started = monotonic()
+    elapsed = state.get("耗秒", 0)
+    lock = Lock()
+
     def check(*_):
-        if stop.is_set() or monotonic() >= deadline:
+        if stop.is_set() or monotonic()-started >= config["分钟"]*60:
             raise Pause()
 
-    def evaluate(spec, name, settings=cfg):
-        check()
+    def checkpoint():
+        state["耗秒"] = round(elapsed+monotonic()-started, 2)
+        with lock:
+            save(path, state)
+
+    def emit(stage, text="", spec=None):
+        with lock:
+            now = datetime.now().strftime("%H:%M:%S")
+            line = f"{now} · {stage} · {text}"
+            if spec:
+                line += " "+json.dumps(spec, ensure_ascii=False)
+            state["阶段"] = stage
+            state["日志"] = state.get("日志", [])[-199:]+[line]
+            report(path, line)
+
+    @lru_cache(maxsize=3)
+    def prepared(name):
         a, b = spans[name]
-        frame = signals(raw, product, a, b, spec)
+        return history(root, product, a, b), tuple(market_days(root, [product], a, b))
+
+    cache = lru_cache(maxsize=12)(partial(features, raw))
+
+    def evaluate(spec, name, settings=cfg, trial=None):
         check()
-        out = run_intents(root, frame, policy, settings, progress=check)
+        label = f"#{trial['编号']} {name}" if trial else name
+        emit("生成信号中", label, spec)
+        a, b = spans[name]
+        frame = signals(raw, product, a, b, spec, cache)
+        if legacy:
+            frame = frame.drop(columns="允许交易合约")
+        check()
+        emit("回测中", label, spec)
+        if trial is not None:
+            trial["开始回测"] = True
+        out = simulate(root, normalize_intents(frame), b, policy, settings, check, prepared=prepared(name))
+        emit("复算中", label, spec)
         return metrics(out), out
 
-    def call(model, question):
+    def test(trial):
+        if "状态" in trial:
+            return trial
+        try:
+            issues = []
+            for phase in ("训练", "验证"):
+                trial[phase], _ = evaluate(trial["规则"], phase, trial=trial)
+                issues.extend(phase+x for x in reasons(trial[phase], config))
+            trial.update(状态="未通过" if issues else "候选", 原因="、".join(issues))
+        except (ValueError, TypeError, KeyError, ArithmeticError, RecursionError) as exc:
+            log("研究", "模拟失败", error=exc, 轮次=trial["轮次"])
+            trial.pop("验证", None)
+            trial.update(状态="模拟异常", 原因=phase+type(exc).__name__)
+        return trial
+
+    def budget():
+        if state["调用"] >= config["调用上限"]:
+            return "调用上限"
+        if config["Token预算"] and (state["未报用量"] or state["tokens"] >= config["Token预算"]):
+            return "Token预算耗尽或用量未知"
+        return ""
+
+    def request(batch, count):
         for attempt in range(2):
             check()
-            if state["调用"] >= config["调用上限"]:
-                raise RuntimeError("已达调用上限，已保存此前各轮结果")
+            if budget():
+                return []
+            question = prompt(state, batch["复核"], count)
+            state["最近请求正文"] = question
             state["调用"] += 1
-            save(path, state)
+            state["未报用量"] += 1
+            emit("模型请求中", f"{batch['模型']} 第{batch['轮次']}轮 · 调用{state['调用']}")
+            checkpoint()
             try:
-                text, count = ask(model, question)
-                state["tokens"] += count or 0
-                state["未报用量"] += int(count is None)
-                return decode(text)
-            except (RuntimeError, TimeoutError):
-                if attempt or stop.wait(2):
-                    raise
+                text, tokens = ask(batch["模型"], question)
+            except (TimeoutError, RuntimeError) as exc:
+                msg = "超时" if isinstance(exc, TimeoutError) else "模型异常"
+                batch["异常"].append(msg)
+                emit("请求失败", msg)
+                checkpoint()
+                if attempt or budget():
+                    return []
+                emit("等待重试", msg)
+                if stop.wait(2):
+                    raise Pause()
+                continue
+            if tokens is not None:
+                state["tokens"] += int(tokens)
+                state["未报用量"] -= 1
+            state["最近响应"] = datetime.now().isoformat(timespec="seconds")
+            required = long_only and not any(t.get("规则") == HOLD for t in state["试验"])
+            result = decode_batch(text, count, warmup, long_only, required)
+            if required and not any(t.get("规则") == HOLD for t in result):
+                batch["异常"].append("模型未生成标准单向基准")
+                emit("预警", "模型未生成标准单向基准，核对首项格式与方向")
+            return result
 
     state["状态"] = "运行中"
-    save(path, state)
+    state["启动时间"] = datetime.now().isoformat(timespec="seconds")
+    checkpoint()
     adjustment = interval_info(config["起始"], config["结束"], start, end)["日期调整"]
     if adjustment:
         report(path, adjustment)
-    report(path, f"实际 {start} 至 {end}，预热 {warmup} 日。训练、验证后锁定一个方案。")
+    emit("准备", f"{start} 至 {end}，预热 {warmup} 日")
+    for phase, (a, b) in spans.items():
+        if sum(a <= d <= b for d in days) < config["最少成交日"]:
+            emit("预警", phase+"交易日少于最低成交日要求，必然无法通过")
+    rows = state["试验"]
     try:
-        while len(state["试验"]) < config["轮次"] and state["调用"] < config["调用上限"]:
+        check()
+        while not state.get("锁定轮次") and len(state["轮报"]) < config["轮次"]:
             check()
-            n = len(state["试验"])+1
+            if "当前" not in state and (budget() or state.get("提前停止")):
+                break
+            n = len(state["轮报"])+1
             review = bool(config["复核模型"] and n % 2 == 0)
-            model = config["复核模型"] if review else config["模型"]
-            trial = dict(轮次=n, 模型=model, 状态="待验证")
-            report(path, f"第 {n} 轮 · {model} · 生成规则")
-            try:
-                if n == 1 and config.get("起点"):
-                    spec = validate(config["起点"])
-                else:
-                    spec = call(model, prompt(state, review))
-                trial["规则"] = spec
-                if spec["days"] > warmup:
-                    raise ValueError("预热不足")
-                if any(t.get("规则") == spec for t in state["试验"]):
-                    trial["状态"] = "重复"
-                else:
-                    for phase in ("训练", "验证"):
-                        report(path, f"第 {n} 轮 · {phase} · 生成信号、回测与复算")
-                        trial[phase], _ = evaluate(spec, phase)
-                    ok = assess([trial["训练"], trial["验证"]], config["最少成交日"], config["回撤上限"])
-                    trial["状态"] = "候选" if ok else "未通过"
-            except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
-                log("研究", "规则或模拟失败", error=exc, 轮次=n)
-                trial["状态"] = "模拟异常" if "规则" in trial else "格式无效"
-                trial["异常"] = type(exc).__name__
-            state["试验"].append(trial)
-            log("研究", "完成试验", 轮次=n, 结果=trial["状态"], 总调用=state["调用"])
-            save(path, state)
-            report(path, f"第 {n} 轮 · {trial['状态']} · 累计调用 {state['调用']}")
-        pool = [t for t in state["试验"] if t["状态"] == "候选"]
+            if "当前" not in state:
+                pending = []
+                if n == 1:
+                    if config.get("起点"):
+                        pending.append(dict(规则=config["起点"], 来源="起点"))
+                    for side in ((1,) if long_only else (-1, 1)):
+                        pending.append(dict(规则=dict(DEFAULT, side=side, days=min(5, warmup), slots=["00"]),
+                                            来源="基础对照", 依据={"假设":"当月指数年化极端后回归"}))
+                state["当前"] = dict(轮次=n, 复核=review, 模型=config["复核模型"] if review else config["模型"],
+                                   方向=objective(state), 待测=pending, 请求批次=0, 异常=[])
+            batch = state["当前"]
+            emit("本轮目标", f"第{n}轮 {batch['模型']} · {batch['方向']} · {config['候选数']}套")
+            while True:
+                check()
+                current = [t for t in rows if t["轮次"] == n]
+                if not batch["待测"]:
+                    missing = 3-len(rank(current))
+                    need_hold = long_only and not any(t.get("规则") == HOLD for t in rows)
+                    if (batch["请求批次"] and missing <= 0 and not need_hold) or budget():
+                        break
+                    remaining = config["轮次"]-n
+                    if batch["请求批次"] and config["调用上限"]-state["调用"] <= remaining:
+                        break
+                    size = max(1, config["候选数"]-len(current)) if not batch["请求批次"] else max(3, missing)
+                    batch["待测"] = request(batch, size)
+                    batch["请求批次"] += 1
+                    checkpoint()
+                    if not batch["待测"] and batch["异常"]:
+                        break
+                seen = [t["规则"] for t in rows if "规则" in t]
+                for i, item in enumerate(batch["待测"], len(rows)+1):
+                    item.update(编号=i, 轮次=n, 模型=batch["模型"])
+                    item.setdefault("来源", "模型")
+                    if "状态" not in item:
+                        if item["规则"] in seen:
+                            item.update(状态="重复", 原因="已有同参数规则")
+                        else:
+                            seen.append(item["规则"])
+                checkpoint()
+                if any("状态" not in t for t in batch["待测"]):
+                    for name in ("训练", "验证"):
+                        check()
+                        prepared(name)
+                with ThreadPoolExecutor(max_workers=config["并行"]) as pool:
+                    jobs = [pool.submit(test, dict(t)) for t in batch["待测"]]
+                    for job in jobs:
+                        item = job.result()
+                        rows.append(item)
+                        batch["待测"].pop(0)
+                        if "验证" in item:
+                            state["最近有效"] = datetime.now().isoformat(timespec="seconds")
+                        emit("反馈分析中", f"#{item['编号']} {item['状态']} {item.get('原因','')}")
+                        checkpoint()
+            check()
+            why = budget() or ("请求重试已用尽" if batch["异常"] else "预留后续轮次调用")
+            if batch["异常"]:
+                why = "、".join(batch["异常"])+" "+why
+            finish_round(state, n, batch["方向"], why)
+            del state["当前"]
+            result = state["轮报"][-1]
+            emit("轮次结束", f"第{n}轮 {result['统计']} {result['提醒']} {result['计划']}")
+            if config["停滞轮数"] and state["停滞"] >= config["停滞轮数"]:
+                state["提前停止"] = "连续无改善达到设定轮数"
+            checkpoint()
+            _atomic_bytes(local_path(path.with_suffix(".md")), summary(state).encode())
+        state["结束原因"] = state.get("提前停止") or budget() or "达到轮次"
+        pool = rank([t for t in rows if t["状态"] == "候选"])
         if pool:
-            winner = max(pool, key=lambda t: t["验证"]["收益"]-t["验证"]["回撤"])
-            state["锁定轮次"] = winner["轮次"]
+            winner = pool[0]
             spec = winner["规则"]
-            state["对照"] = {"锁定规则": winner["验证"]}
+            for prior in path.parent.glob("*.json"):
+                if prior == path:
+                    continue
+                old = load(prior)
+                if (old.get("配置", {}).get("品种") == product and "留出" in old
+                        and spans["留出"][0] <= old["区间"]["留出"][1]):
+                    state.update(状态="留出已使用", 结束原因="同品种已有终检，须选择更晚的留出段")
+                    return path
+            state.update(锁定轮次=winner["轮次"], 锁定编号=winner["编号"])
+            checkpoint()
+            a, b = spans["验证"]
+            prefix = signals(raw.loc[raw.trade_date.le(a)], product, a, a, spec)
+            full = signals(raw, product, a, b, spec)
+            if not prefix.equals(full.iloc[:len(prefix)]):
+                raise ValueError("未来数据截断检查失败")
+            state["前缀检查"] = "一致"
+            comparisons = state.setdefault("对照", {"锁定规则": winner["验证"]})
             for label, alt in (("全天", dict(spec, session="全天")), ("上午", dict(spec, session="上午")),
                                ("下午", dict(spec, session="下午")), ("半仓", dict(spec, size=spec["size"]/2)),
                                ("固定仓位", dict(spec, sizing="固定")), ("波动降仓", dict(spec, sizing="波动降仓"))):
-                if alt != spec:
-                    report(path, "验证段对照 · "+label)
-                    state["对照"][label], _ = evaluate(alt, "验证")
-            save(path, state)
-            report(path, "参数已锁定，评估留出样本及双倍滑点")
-            final, output = evaluate(winner["规则"], "留出")
-            stress, _ = evaluate(winner["规则"], "留出", replace(cfg, etf_slip=cfg.etf_slip*2,
-                                                                future_slip=cfg.future_slip*2))
-            state.update(留出=final, 压力=stress, 导出=str(export_results(output, root)))
-            state["状态"] = ("通过筛选" if assess([final, stress], config["最少成交日"], config["回撤上限"])
-                           else "留出未通过")
+                if spec != HOLD and alt != spec and label not in comparisons:
+                    emit("验证段对照", label)
+                    comparisons[label], _ = evaluate(alt, "验证")
+                    checkpoint()
+            emit("参数已锁定", "仅做最终检验与双倍滑点压力测试")
+            if "留出" not in state:
+                final, output = evaluate(spec, "留出")
+                dest = export_results(output, root)
+                state.update(留出=final, 导出=str(dest))
+                checkpoint()
+            if "压力" not in state:
+                state["压力"], _ = evaluate(spec, "留出", replace(cfg, etf_slip=cfg.etf_slip*2,
+                                                                 future_slip=cfg.future_slip*2))
+            state["终检原因"] = [k+x for k in ("留出", "压力") for x in reasons(state[k], config)]
+            state["状态"] = "留出未通过" if state["终检原因"] else "通过筛选"
         else:
-            state["状态"] = "无候选" if any("验证" in t for t in state["试验"]) else "无有效试验"
+            state["状态"] = "无候选" if rank(rows) else "无有效试验"
     except Pause:
         state["状态"] = "暂停"
     except Exception:
         state["状态"] = "中断"
         raise
     finally:
-        save(path, state)
+        emit("异常中断" if state["状态"] == "中断" else state["状态"],
+             f"{state['调用']} 次调用，已报告 {state['tokens']} tokens")
+        checkpoint()
         report_bytes = summary(state).encode("utf-8")
         _atomic_bytes(local_path(path.with_suffix(".md")), report_bytes)
-        if "导出" in state:
+        if "导出" in state and local_path(state["导出"]).is_relative_to(root):
             _atomic_bytes(local_path(output_directory(state["导出"])/"研究报告.md"), report_bytes)
-        report(path, f"{state['状态']} · {state['调用']} 次调用，已报告 {state['tokens']} tokens")
     return path
+
+
+def finish_round(state, n, direction, limit):
+    rows = [t for t in state["试验"] if t["轮次"] <= n]
+    batch = [t for t in rows if t["轮次"] == n]
+    top, all_best = rank(batch), rank(rows)
+    history = state["轮报"]
+    last = history[-1] if history else {}
+    previous = last.get("本轮评分")
+    best = score(top[0]) if top else None
+    record = score(all_best[0]) if all_best else None
+    stale = 0 if record is not None and (last.get("历史评分") is None or record > last["历史评分"]) else state.get("停滞", 0)+1
+    state["停滞"] = stale
+    count = counts(batch)
+    alerts = []
+    if len(top) < 3:
+        alerts.append(f"仅{len(top)}套完成，{limit}")
+    if stale:
+        alerts.append(f"连续{stale}轮无改善")
+    for k in ("重复", "失败", "无成交"):
+        if count[k]:
+            alerts.append(f"{k}{count[k]}套")
+    if len(top) >= 3:
+        alerts.extend(state.get("当前", {}).get("异常", []))
+    note = top[0].get("依据", {}) if top else {}
+    plan = "切换至"+objective(state) if stale >= 2 else note.get("下一步") or (
+        "检查触发频率、整手及成交限制" if not top or count["无成交"] else "对领先规则做单参数对照并探索其他因子")
+    keep = state["配置"]["保留数"]
+    state["排行榜"] = [t["编号"] for t in all_best[:keep]]
+    history.append(dict(轮次=n, 方向=direction, 统计=count, 提醒="，".join(alerts), 计划=plan,
+                        排名=[t["编号"] for t in top[:keep]], 本轮评分=best, 历史评分=record,
+                        历史收益=max((t["验证"]["收益"] for t in all_best), default=None),
+                        变化=best-previous if best is not None and previous is not None else None,
+                        敏感性=sensitivity(batch)))
+
+
+def round_text(state):
+    lines = ["", "## 验证排名与逐轮诊断", "",
+             f"按验证收益减回撤排序，含未达标结果。全局编号 {state.get('排行榜', [])}。"
+             f"锁定编号 {state.get('锁定编号','—')}。{'、'.join(state.get('终检原因', []))}。{state.get('结束原因','')}",
+             "占用率为日峰值名义金额均值除额度。分组列为成交笔数与已实现扣费损益占额度比例，未分配浮盈。"]
+    for r in state.get("轮报", []):
+        lines += ["", f"### 第 {r['轮次']} 轮 · {r['方向']}", "",
+                  f"排名 {r['排名']}。{r['统计']}。{r['提醒']}",
+                  f"相较上轮评分变化 {r['变化'] if r['变化'] is not None else '不可比'}。下一步 {r['计划']}",
+                  f"单参数对照（字段、原值、新值、评分变化） {r['敏感性'] or '无可比组合'}"]
+        for t in state["试验"]:
+            if t["轮次"] != r["轮次"]:
+                continue
+            lines += ["", f"- #{t['编号']} {t.get('来源','旧记录')} · {t.get('模型','')} · {t['状态']} {t.get('原因','')}",
+                      f"  研究依据 {t.get('依据') or '未提供'}"]
+            for k in ("训练", "验证"):
+                if k in t:
+                    m = t[k]
+                    lines.append(f"  {k}收益 {m['收益']:.3%}，回撤 {m['回撤']:.3%}，开仓信号 {m.get('开仓信号','—')}，"
+                                 f"指令 {m.get('指令行','—')} 行，成交 {m['成交笔数']} 笔/{m['成交日']} 日，"
+                                 f"平均占用率 {m.get('平均占用率','—')}，周期胜率 {m.get('周期胜率','—')}。")
+            if t["编号"] in r["排名"]:
+                m = t["验证"]
+                trend = t["规则"]["factor"] == "速度趋势"
+                risk = "趋势延续可能获利，快速反转时易失效" if trend else "偏离收敛可能获利，持续单边偏离时易失效"
+                if t["规则"] == HOLD:
+                    risk = "只在当月合约首次出现时卖ETF买期货，期货相对ETF走弱或成本超过价差改善时亏损"
+                lines.append(f"  {risk}。分组 {m.get('分组已实现',{})}。")
+                if not m["成交日"]:
+                    lines.append(f"  无法验证假设。先查触发与执行限制 {m.get('决策摘要',{})}。")
+                elif m["收益"] <= 0 < t["训练"]["收益"]:
+                    lines.append("  训练盈利未在验证延续，先查时段和换月差异，再比较半仓。")
+                elif m.get("费用率",0)+m.get("滑点率",0) > abs(m["收益"]):
+                    lines.append("  成本占额度比例超过验证净收益绝对值，优先比较降低换手后的收益。")
+                else:
+                    lines.append("  比较上午和下午单独开仓，核对减仓能否降低峰值占用及回撤。")
+                lines += [f"  验证累计收益 {spark([v-1 for v in m['净值']])}",
+                          f"  验证回撤 {spark(m.get('回撤序列',[]))}"]
+    return lines
+
+def spark(values):
+    if not values:
+        return "旧版未记录"
+    low, high = min(values), max(values)
+    seq = [values[round(i*(len(values)-1)/47)] for i in range(48)] if len(values)>48 else values
+    graph = "".join("▁▂▃▄▅▆▇█"[round(7*(v-low)/(high-low or 1))] for v in seq)
+    return f"{graph} （最低 {low:.3%}，最高 {high:.3%}）"

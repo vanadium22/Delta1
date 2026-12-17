@@ -108,7 +108,8 @@ class LabTests(TestCase):
         prompts = []
         def ask(m, question):
             prompts.append((m, question))
-            return json.dumps(dict(self.rule, size=.25 if m=="test" else .5)), 73
+            sizes = [.25] if m == "test" else [.5, .6, .7]
+            return json.dumps({"候选":[{"规则":dict(self.rule, size=x), "假设":"回归"} for x in sizes]}), 73
         path = experiment.run(self.root, self.config, self.policy, Settings(), ask, lambda *_: None, Event())
         result = experiment.load(path)
         self.assertEqual([p[0] for p in prompts], ["test","review"])
@@ -116,6 +117,12 @@ class LabTests(TestCase):
         self.assertNotIn("留出", prompts[-1][1])
         self.assertNotIn("2026", prompts[-1][1])
         self.assertEqual(result["tokens"], 146)
+        self.assertTrue(all(len(r["排名"]) == 3 for r in result["轮报"]))
+        self.assertIn("历史前三", prompts[-1][1])
+        self.assertIn("滑点率", prompts[-1][1])
+        self.assertNotIn("净损益", prompts[-1][1])
+        self.assertEqual(result["前缀检查"], "一致")
+        self.assertEqual(result["试验"][result["锁定编号"]-1]["状态"], "候选")
         self.assertEqual(result["状态"], "通过筛选", result["试验"])
         self.assertTrue((Path(result["导出"])/"指令.csv").is_file())
         self.assertTrue(path.with_suffix(".md").exists())
@@ -133,9 +140,10 @@ class LabTests(TestCase):
         stop.clear()
         experiment.run(self.root, self.config, self.policy, Settings(), ask, lambda *_: None, stop, path)
         state = experiment.load(path)
-        self.assertEqual(state["状态"], "无有效试验")
-        self.assertEqual(state["调用"], 2)
-        self.assertEqual(state["试验"][0]["状态"], "格式无效")
+        self.assertEqual(state["调用"], 4)
+        self.assertEqual(state["试验"][2]["状态"], "格式无效")
+        self.assertEqual(state["轮报"][0]["统计"]["有效"], 2)
+        self.assertEqual(state["轮报"][1]["统计"]["有效"], 0)
 
     def test_template_replay(self):
         keys = ["日期", "时间", "期货", "信号", "目标仓位"]
@@ -195,9 +203,165 @@ class LabTests(TestCase):
 
     def test_no_candidate_on_zero_fills(self):
         cfg = dict(self.config, 调用上限=1)
+        self.policy = Policy(initial_shares=100)
         ask = lambda *_: (json.dumps(dict(self.rule, size=.001)), None)
         path = experiment.run(self.root, cfg, self.policy, Settings(), ask, lambda *_: None, Event())
         state = experiment.load(path)
         self.assertEqual(state["状态"], "无候选")
         self.assertEqual(state["调用"], 1)
         self.assertNotIn("留出", state)
+        self.assertEqual(state["轮报"][0]["统计"]["无成交"], 3)
+        self.assertGreater(state["试验"][0]["训练"]["开仓信号"], 0)
+        self.assertIn("有信号无指令", state["试验"][0]["原因"])
+
+    def test_all_rejected_and_replenishment(self):
+        from ..lab.monitor import overview, ranking
+        cfg = dict(self.config, 最少成交日=3, 轮次=1, 调用上限=2)
+        replies = iter([[self.rule]*3, [dict(self.rule, size=.5)]])
+        def ask(*_):
+            return json.dumps(next(replies)), 100
+        path = experiment.run(self.root, cfg, self.policy, Settings(), ask, lambda *_:None, Event())
+        s = experiment.load(path)
+        self.assertEqual(s["状态"], "无候选")
+        self.assertEqual(s["调用"], 1)
+        self.assertEqual(len(s["排行榜"]), 3)
+        self.assertEqual(s["轮报"][0]["统计"]["重复"], 2)
+        self.assertIn("成交日不足", s["试验"][0]["原因"])
+        self.assertNotIn("留出", s)
+        self.assertIn("有效 3", overview(s, 1))
+        self.assertIn("验证排名", ranking(s))
+        self.assertIn("卖开期货", provider.system_prompt())
+
+    def test_pause_after_response(self):
+        cfg = dict(self.config, 最少成交日=3, 轮次=1, 调用上限=1)
+        stop = Event()
+        def ask(*_):
+            stop.set()
+            return json.dumps(self.rule), 37
+        path = experiment.run(self.root, cfg, self.policy, Settings(), ask, lambda *_:None, stop)
+        s = experiment.load(path)
+        self.assertEqual(s["状态"], "暂停")
+        self.assertEqual(len(s["当前"]["待测"]), 1)
+        stop.clear()
+        experiment.run(self.root, cfg, self.policy, Settings(), None, lambda *_:None, stop, path)
+        s = experiment.load(path)
+        self.assertEqual((s["调用"],s["tokens"],len(s["试验"])),(1,37,3))
+
+    def test_retry_budget_feedback(self):
+        cfg = dict(self.config, 最少成交日=3, 轮次=1, 调用上限=3)
+        replies = iter([TimeoutError(), json.dumps(dict(self.rule,slots=["00"])), json.dumps(self.rule)])
+        def ask(*_):
+            response = next(replies)
+            if isinstance(response,Exception):
+                raise response
+            return response, 200
+        stop = Event()
+        with patch.object(stop, "wait", return_value=False):
+            path = experiment.run(self.root, cfg, self.policy, Settings(), ask, lambda *_:None, stop)
+        s = experiment.load(path)
+        self.assertEqual((s["调用"],s["tokens"],s["未报用量"]),(3,400,1))
+        self.assertIn("超时", s["轮报"][0]["提醒"])
+        self.assertEqual(len(s["排行榜"]),3)
+        self.assertTrue(any("等待重试" in l for l in s["日志"]))
+        s["留出"] = {"收益":"private"}
+        s["试验"][-1]["训练"]["未知"] = "private"
+        s["试验"][-1]["依据"] = {"假设":"private"}
+        self.assertNotIn("private", experiment.prompt(s))
+
+    def test_token_cap(self):
+        cfg = dict(self.config, 最少成交日=3, Token预算=10)
+        path = experiment.run(self.root, cfg, self.policy, Settings(), lambda *_:("bad",11), lambda *_:None, Event())
+        s = experiment.load(path)
+        self.assertEqual(s["调用"],1)
+        self.assertIn("仅2套", s["轮报"][0]["提醒"])
+
+    def test_feature_prefix(self):
+        market = self.raw.query("product == 'IF'").copy()
+        for factor in rules.OPTIONS["factor"]:
+            rule = rules.HOLD if factor == "当月持有" else dict(self.rule, factor=factor, slots=["00","01"])
+            baseline = rules.signals(market,"IF","2026-12-08","2026-12-09",rule)
+            changed = market.copy()
+            changed.loc[changed.minute_end.ge("2026-12-08 13:01"),["index_annualized_pct","etf_annualized_pct",
+                         "index_basis_points","etf_basis_points"]] = -500.
+            actual = rules.signals(changed,"IF","2026-12-08","2026-12-09",rule)
+            pd.testing.assert_frame_equal(actual.iloc[:120],baseline.iloc[:120])
+
+    def test_v1_resume_and_preserve(self):
+        stop = Event()
+        stop.set()
+        cfg = dict(self.config, 最少成交日=3, 调用上限=2)
+        path = experiment.run(self.root, cfg, self.policy, Settings(), None, lambda *_:None, stop)
+        old = experiment.load(path)
+        for key in ("版本", "旧执行口径", "轮报"):
+            del old[key]
+        old.update(配置=cfg, 调用=1, tokens=77,
+                   试验=[dict(轮次=1, 状态="格式无效", 模型="test")])
+        experiment.save(path, old)
+        stop.clear()
+        experiment.run(self.root, cfg, self.policy, Settings(), lambda *_:(json.dumps(self.rule),11),
+                       lambda *_:None, stop, path)
+        new = experiment.load(path)
+        self.assertEqual(experiment.load(path.with_suffix(".v1.bak")), old)
+        self.assertTrue(new["旧执行口径"])
+        self.assertEqual((new["调用"],new["tokens"],len(new["轮报"])),(2,88,2))
+        self.assertEqual(new["试验"][1]["轮次"],2)
+
+    def test_switch_then_stop_on_duplicate(self):
+        cfg = dict(self.config, 最少成交日=3, 停滞轮数=3, 轮次=6, 调用上限=6)
+        path = experiment.run(self.root, cfg, self.policy, Settings(), lambda *_:(json.dumps(self.rule),1),
+                              lambda *_:None, Event())
+        s = experiment.load(path)
+        self.assertEqual(len(s["轮报"]),4)
+        self.assertNotEqual(s["轮报"][-1]["方向"],cfg["方向"])
+        self.assertIn("提前停止",s)
+
+    def test_reuse_frozen_sample_blocked(self):
+        with TemporaryDirectory(dir=self.root) as temp:
+            root = Path(temp)
+            save_month(root, [self.raw])
+            cfg = dict(self.config, 轮次=1, 调用上限=1)
+            def run():
+                return experiment.load(experiment.run(root, cfg, self.policy, Settings(),
+                    lambda *_:(json.dumps(self.rule),1), lambda *_:None, Event()))
+            self.assertIn("留出",run())
+            blocked = run()
+            self.assertEqual(blocked["状态"],"留出已使用")
+            self.assertNotIn("留出",blocked)
+
+    def test_model_down(self):
+        cfg = dict(self.config, 轮次=1, 调用上限=2, 最少成交日=3)
+        stop = Event()
+        def unavailable(*_):
+            raise RuntimeError("secret")
+        with patch.object(stop,"wait",return_value=False):
+            path = experiment.run(self.root, cfg, self.policy, Settings(), unavailable, lambda *_:None, stop)
+        s = experiment.load(path)
+        self.assertNotIn("secret",str(s))
+        self.assertEqual((s["调用"],len(s["排行榜"])),(2,2))
+        self.assertIn("模型异常",s["轮报"][0]["提醒"])
+
+    def test_research_side_to_actual_fills(self):
+        market = self.raw.query("product == 'IF'").copy()
+        for side, expected in ((-1, {"买入","卖开"}), (1, {"卖出","买开"})):
+            sample = market.copy()
+            sample["index_annualized_pct"] *= -side
+            intent = rules.signals(sample,"IF","2026-12-08","2026-12-09",dict(self.rule,side=side))
+            self.assertEqual(intent.信号.dropna().iloc[0],side)
+            out = run_intents(self.root, intent, self.policy, Settings())
+            self.assertTrue(expected.issubset(set(out["成交"].方向)))
+            experiment.audit(out)
+
+    def test_long_only_round_reject_then_recover(self):
+        cfg = dict(self.config, 方向="只卖ETF买期货", 轮次=1, 调用上限=2, 最少成交日=3)
+        replies = iter([[self.rule], [rules.HOLD,dict(self.rule,side=1)]])
+        def ask(*_):
+            return json.dumps(next(replies)), 10
+        path = experiment.run(self.root,cfg,self.policy,Settings(),ask,lambda *_:None,Event())
+        state = experiment.load(path)
+        self.assertEqual(state["试验"][1]["原因"],"违反研究方向")
+        self.assertTrue(all(t["规则"]["side"] == 1 for t in state["试验"] if "规则" in t))
+        hold = state["试验"][2]
+        self.assertEqual(hold["来源"],"模型")
+        self.assertEqual(hold["规则"],rules.HOLD)
+        self.assertEqual(hold["验证"]["开仓信号"],1)
+        self.assertEqual(state["轮报"][0]["统计"]["有效"],3)

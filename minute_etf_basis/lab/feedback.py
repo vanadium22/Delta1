@@ -1,0 +1,201 @@
+"""Local statistics and the allowlisted model boundary."""
+import json
+import math
+
+from .rules import DEFAULT, HOLD, OPTIONS, validate
+
+LONG_ONLY = "只卖ETF买期货"
+
+DIRECTIONS = ("综合", "基差择时", "跨期限选约", "仓位调整", "波动过滤", "速度趋势", "均线偏离", LONG_ONLY)
+DEFAULTS = {"候选数": 6, "保留数": 3, "探索%": 50, "并行": 2, "Token预算": 0, "停滞轮数": 4}
+FIELDS = ("收益", "回撤", "夏普", "成交笔数", "成交日", "开仓信号", "退出信号", "指令行",
+          "完整周期", "周期胜率", "盈亏比", "平均占用率", "平均ETF偏离率", "费用率", "滑点率")
+
+
+def statistics(out):
+    d, trades, frame = out["每日"], out["成交"], out["初步信号"]
+    quota = float(d.额度本金.iloc[0])
+    pnl = out["周期"].净损益
+    pos = out["组合"]
+    groups = {}
+    for key, t in trades.groupby(trades.分钟.astype(str).lt("12:00")):
+        groups["上午" if key else "下午"] = t
+    for code, t in trades.groupby("实际标的"):
+        if code[:2].isalpha():
+            groups[code] = t
+    breakdown = {}
+    for name, t in groups.items():
+        net = t.已实现毛损益.sum()-t.手续费.sum()-t.印花税.sum()
+        breakdown[name] = [len(t), float(net/quota)]
+    decisions = out["决策"]
+    reasons = {}
+    if len(decisions):
+        reasons = decisions.loc[decisions.处理.ne("无新信号"), "处理"].value_counts().head(4).to_dict()
+    return dict(开仓信号=int(frame.信号.isin([-1, 1]).sum()), 退出信号=int(frame.信号.eq(0).sum()),
+                指令行=len(out["指令"]), 决策摘要=reasons, 完整周期=len(pnl),
+                周期胜率=float((pnl > 0).mean()) if len(pnl) else None,
+                盈亏比=float(-pnl[pnl > 0].mean()/pnl[pnl < 0].mean()) if pnl.min()<0<pnl.max() else None,
+                平均占用率=float(d.最大占用.mean()/quota),
+                平均ETF偏离率=float((pos.ETF偏离.abs()/pos.ETF底仓).fillna(0).mean()),
+                费用率=float((d.手续费+d.印花税).sum()/quota), 滑点率=float(d.滑点成本.sum()/quota),
+                分组已实现=breakdown, 回撤序列=d.额度回撤.tolist())
+
+
+def reasons(s, cfg):
+    issues = []
+    if not s["成交日"]:
+        issues.append("无成交" if "开仓信号" not in s else
+                      "无开仓信号" if not s["开仓信号"] else
+                      "有信号无指令" if not s["指令行"] else "有指令无成交")
+    if s["成交日"] < cfg["最少成交日"]:
+        issues.append("成交日不足")
+    if s["收益"] <= 0:
+        issues.append("收益非正")
+    if s["回撤"] > cfg["回撤上限"]:
+        issues.append("回撤超限")
+    return issues
+
+
+def score(t):
+    return t["验证"]["收益"] - t["验证"]["回撤"]
+
+
+def rank(rows):
+    return sorted((t for t in rows if "验证" in t), key=score, reverse=True)
+
+
+def counts(rows):
+    valid = rank(rows)
+    return dict(生成=len(rows), 已回测=sum("训练" in t or "开始回测" in t for t in rows),
+                有效=len(valid), 重复=sum(t["状态"] == "重复" for t in rows),
+                失败=sum(t["状态"] in ("格式无效", "模拟异常") for t in rows),
+                淘汰=sum(t["状态"] == "未通过" for t in valid),
+                无成交=sum(not t["验证"]["成交日"] for t in valid))
+
+
+def number(x):
+    return round(x, 7) if type(x) in (int, float) and math.isfinite(x) else None
+
+
+def public_feedback(trial):
+    data = {"状态": trial["状态"] if trial["状态"] in ("格式无效", "模拟异常", "重复", "未通过", "候选") else "未知"}
+    reason = trial.get("原因", "")
+    if reason in ("预热不足", "未返回有效候选列表", "规则字段、选项或范围错误", "已有同参数规则", "违反研究方向", "未按要求生成当月持有"):
+        data["原因"] = reason
+    elif data["状态"] == "模拟异常":
+        data["原因"] = "验证模拟失败" if "训练" in trial else "训练模拟失败"
+    if "规则" in trial:
+        data["规则"] = validate(trial["规则"])
+    safe_reasons = {"临期禁开或日历不足", "不在开仓时段或禁止加仓", "期货方向额度不足", "当日交易频率或额度限制",
+                    "ETF 额度或可卖份额不足", "ETF 日内方向或强平预留冲突", "无需调整或不足一手"}
+    for name in ("训练", "验证"):
+        if name in trial:
+            s = trial[name]
+            part = data[name] = {k: number(s[k]) for k in FIELDS if k in s}
+            part["限制"] = {k: number(v) for k, v in s.get("决策摘要", {}).items() if k in safe_reasons}
+            part["分组已实现"] = {
+                k if k in ("上午", "下午") else f"合约{i}": [number(n), number(r)]
+                for i, (k, (n, r)) in enumerate(s.get("分组已实现", {}).items(), 1)}
+    return data
+
+
+def sensitivity(rows):
+    top = rank(rows)
+    pairs = []
+    for i, a in enumerate(top[:12]):
+        for b in top[i+1:]:
+            keys = [k for k in DEFAULT if a["规则"][k] != b["规则"][k]]
+            if len(keys) == 1:
+                k = keys[0]
+                pairs.append([k, validate(b["规则"])[k], validate(a["规则"])[k], number(score(a)-score(b))])
+                if len(pairs) == 4:
+                    return pairs
+    return pairs
+
+
+def objective(state):
+    cfg = state["配置"]
+    direction = cfg["方向"]
+    if direction not in DIRECTIONS:
+        raise ValueError("研究方向无效")
+    stale = state.get("停滞", 0)
+    if stale >= 2:
+        alternatives = DIRECTIONS[:-1]
+        idx = alternatives.index(direction) if direction in alternatives else 0
+        direction = alternatives[(idx+stale-1) % len(alternatives)]
+    return direction
+
+
+def prompt(state, review=False, count=None):
+    cfg = DEFAULTS | state["配置"]
+    rows = state["试验"]
+    count = count or cfg["候选数"]
+    explore = round(count*cfg["探索%"]/100)
+    top = rank(rows)
+    if not top and not cfg.get("起点"):
+        explore = count
+    history = state.get("轮报", [])
+    recent = rows[-max(10, cfg["候选数"]):]
+    if history:
+        recent = [t for t in rows if t["轮次"] >= history[-1]["轮次"]][-32:]
+    feedback = []
+    for t in recent:
+        item = public_feedback(t)
+        item["未达标"] = {p: reasons(t[p], cfg) for p in ("训练", "验证") if p in t}
+        feedback.append(item)
+    passed = [t for t in top if t["状态"] == "候选"]
+    info = dict(领先合格规则=public_feedback(passed[0]) if passed else None, 任务="独立复核并改进" if review else "提出差异化规则", 方向=objective(state),
+                总数=count, 探索=explore, 局部优化=count-explore, 最大窗口=int(state["最大窗口"]),
+                最少成交日=int(cfg["最少成交日"]), 回撤上限=float(cfg["回撤上限"]),
+                起点=validate(cfg["起点"]) if cfg.get("起点") else None,
+                历史前三=[public_feedback(t) for t in top[:3]], 最近记录=feedback,
+                单参数敏感性=sensitivity(rows), 上轮评分变化=number(history[-1]["变化"]) if history else None,
+                累计=counts(rows), 选项=OPTIONS,
+                格式={"候选": [{"规则": dict(DEFAULT, days=min(5,int(state["最大窗口"]))), "假设": "简述", "修改原因": "简述", "预期": "简述", "下一步": "简述"}]})
+    if cfg["方向"] == LONG_ONLY:
+        info["硬约束"] = "只允许side=1，禁止买ETF卖开期货。"
+        info["选项"] = dict(OPTIONS,side=[1])
+        info["格式"]["候选"][0]["规则"] = dict(HOLD)
+        if not any(t.get("规则") == HOLD for t in rows):
+            info["首项要求"] = "第一个候选必须完整照写当月持有参数，其他项可研究单向择时。"
+            info["当月持有参数"] = HOLD
+    else:
+        info["选项"] = dict(OPTIONS, factor=[v for v in OPTIONS["factor"] if v != "当月持有"])
+    return ("days 为1至最大窗口的整数。收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
+            "时段按成交分钟，合约按匿名顺序，仅供归因。敏感性依次为字段、原值、新值、验证评分差。"
+            +json.dumps(info, ensure_ascii=False, allow_nan=False))
+
+
+def decode_batch(text, limit, warmup, long_only=False, require_hold=False):
+    try:
+        if not isinstance(text, str):
+            raise ValueError()
+        text = text.strip()
+        if text.startswith("```"):
+            text = text.partition("\n")[2].removesuffix("```").strip()
+        if len(text) > 65536:
+            raise ValueError()
+        body = json.loads(text)
+        items = body.get("候选", [body]) if isinstance(body, dict) else body
+        if not isinstance(items, list) or not items:
+            raise ValueError()
+    except (ValueError, RecursionError, AttributeError):
+        return [dict(状态="格式无效", 原因="未返回有效候选列表")]
+    result = []
+    for item in items[:limit]:
+        try:
+            rule = validate(item.get("规则", item))
+            if (long_only and rule["side"] != 1) or (not long_only and rule == HOLD):
+                result.append(dict(状态="格式无效", 原因="违反研究方向"))
+                continue
+            if require_hold and not result and rule != HOLD:
+                result.append(dict(状态="格式无效", 原因="未按要求生成当月持有"))
+                continue
+            if rule["days"] > warmup:
+                result.append(dict(状态="格式无效", 原因="预热不足", 规则=rule))
+                continue
+            note = {k: " ".join(item[k].split())[:80].translate(str.maketrans("[]<>", "［］＜＞")) for k in ("假设", "修改原因", "预期", "下一步") if isinstance(item.get(k), str)}
+            result.append(dict(规则=rule, 依据=note))
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            result.append(dict(状态="格式无效", 原因="规则字段、选项或范围错误"))
+    return result

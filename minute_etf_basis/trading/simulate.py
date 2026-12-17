@@ -58,13 +58,17 @@ def point(root, rows, p, pos, cfg=Settings()):
                 profile=front.loc[front.trade_date.eq(day), "expected"].to_numpy(), **risk(stages, t, p))
 
 
-def simulate(root, data, last, p, settings=None, progress=None):
+def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None):
     product, first = data.期货.iloc[0][:2], data.日期.iloc[0]
     etf = PRODUCTS[product][1][:6]
     cfg = replace(settings or Settings(), share_unit=100, quota=p.initial_cash, roll_mode=p.roll,
                   open_cutoff=p.open_end)
     book = Book(cfg)
-    front, calendar, raw = history(root, product, first, last)
+    if prepared is None:
+        front, calendar, raw = history(root, product, first, last)
+        sessions = market_days(root, [product], first, last)
+    else:
+        (front, calendar, raw), sessions = prepared
     if (set(data.日期) | {last})-set(raw.trade_date):
         raise ValueError("信号或估值日缺行情")
     by_time = {}
@@ -73,7 +77,7 @@ def simulate(root, data, last, p, settings=None, progress=None):
     base, previous = p.initial_shares, None
     orders, instructions, audit, holdings = [], [], [], []
     completed, cancelled = {}, set()
-    for day, mapping, stream in market_days(root, [product], first, last):
+    for day, mapping, stream in sessions:
         if progress:
             progress(day)
         bars = front.loc[front.trade_date.eq(day)]

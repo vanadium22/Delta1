@@ -9,6 +9,10 @@ from tempfile import TemporaryDirectory
 
 from ..app_settings import local_path, save_credentials, stored_password
 
+def system_prompt():
+    return Path(__file__).with_name("system.md").read_text(encoding="utf8")
+
+
 ENDPOINT = "https://swhysc.copilot.qq.com"
 LEVELS = ("low", "medium", "high", "xhigh", "max")
 
@@ -52,7 +56,7 @@ def request(key, model="", effort="default", prompt=""):
         endpoint = {"endpoint": ENDPOINT}
         options = {}
         if model:
-            options.update(model=model, max_turns=1, system_prompt="仅输出一个 JSON 对象，不使用工具。")
+            options.update(model=model, max_turns=1, system_prompt=system_prompt())
             if effort in LEVELS:
                 endpoint["alwaysThinkingEnabled"] = True
                 options["effort"] = effort

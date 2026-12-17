@@ -10,7 +10,8 @@ from ..signals import TIMES
 
 DEFAULT = dict(factor="指数", slots=["00", "01"], side=-1, days=5, entry=85, exit=50,
                session="全天", size=.25, sizing="固定")
-OPTIONS = {"factor": ["指数", "ETF", "期限差"], "side": [-1, 1], "session": ["全天", "上午", "下午"],
+HOLD = dict(DEFAULT, factor="当月持有", slots=["00"], side=1, days=1)
+OPTIONS = {"factor": ["指数", "ETF", "期限差", "指数点差", "ETF点差", "速度回归", "速度趋势", "均线偏离", "当月持有"], "side": [-1, 1], "session": ["全天", "上午", "下午"],
            "sizing": ["固定", "阶梯", "波动降仓"]}
 SLOTS = ("00", "01", "02", "03")
 
@@ -39,6 +40,8 @@ def validate(spec):
             raise ValueError("阈值或仓位数值无效")
     if not 0 <= spec["exit"] < spec["entry"] <= 100 or not 0 < spec["size"] <= 1:
         raise ValueError("阈值或仓位越界")
+    if spec["factor"] == "当月持有" and spec != HOLD:
+        raise ValueError("当月持有只接受标准单向基准参数")
     return spec
 
 
@@ -51,15 +54,37 @@ def decode(text):
     return validate(json.loads(text))
 
 
-def signals(market, product, start, end, spec):
-    """Trade deviations from the distribution of completed previous days."""
-    validate(spec)
-    col = "etf_annualized_pct" if spec["factor"] == "ETF" else "index_annualized_pct"
-    bars = market.loc[market.trade_date.le(end) & market.slot.isin(spec["slots"])]
-    values = bars.pivot(index="minute_end", columns="slot", values=col).sort_index()[spec["slots"]]
-    if spec["factor"] == "期限差":
+def features(market, end, factor, slots):
+    col = {"ETF": "etf_annualized_pct", "ETF点差": "etf_basis_points",
+           "指数点差": "index_basis_points"}.get(factor, "index_annualized_pct")
+    bars = market.loc[market.trade_date.le(end) & market.slot.isin(slots)]
+    values = bars.pivot(index="minute_end", columns="slot", values=col).sort_index()[list(slots)]
+    if factor == "期限差":
         values = values.sub(values.mean(axis=1, skipna=False), axis=0)
-    values *= -spec["side"]
+    if factor in ("速度回归", "速度趋势", "均线偏离"):
+        sessions = values.groupby([values.index.date, values.index.hour >= 12])
+        if factor == "均线偏离":
+            values = values - sessions.transform(lambda x: x.shift().rolling(20).mean())
+        else:
+            values = sessions.diff(5) * (-1 if factor == "速度趋势" else 1)
+    return values
+
+
+def signals(market, product, start, end, spec, cache=None):
+    validate(spec)
+    if spec == HOLD:
+        bars = market.loc[market.slot.eq("00") & market.trade_date.between(start, end)].sort_values("minute_end")
+        times = bars.minute_end.dt.strftime("%H:%M")
+        if bars.empty or any(tuple(group) != TIMES for _, group in times.groupby(bars.trade_date)):
+            raise ValueError("当月行情分钟网格不完整")
+        first = ~bars.contract.duplicated()
+        return pd.DataFrame({"日期": bars.trade_date, "时间": times, "期货": product+"00",
+                             "ETF": PRODUCTS[product][1][:6], "信号": np.where(first, 1., np.nan),
+                             "目标仓位": np.where(first, spec["size"], np.nan), "指标": np.nan,
+                             "原因": np.where(first, "当月首次卖ETF买期货", ""),
+                             "允许交易合约": product+"00"}).reset_index(drop=True)
+    args = end, spec["factor"], tuple(spec["slots"])
+    values = (cache(*args) if cache else features(market, *args)) * -spec["side"]
     days = spec["days"]
     blocks = []
     history = []
@@ -105,4 +130,6 @@ def signals(market, product, start, end, spec):
                                flag, level, score, reason))
         history.append(matrix)
         history = history[-days:]
-    return pd.DataFrame(blocks, columns=["日期", "时间", "期货", "ETF", "信号", "目标仓位", "指标", "原因"])
+    result = pd.DataFrame(blocks, columns=["日期", "时间", "期货", "ETF", "信号", "目标仓位", "指标", "原因"])
+    result["允许交易合约"] = ",".join(product+s for s in spec["slots"])
+    return result

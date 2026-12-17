@@ -4,6 +4,7 @@
   "business_guide": "分钟基差业务与开发说明.md",
   "plugin_examples": ["05_单合约模板", "06_多合约动态选约", "07_分位阶梯", "08_自动研究规则"],
   "research_guide": "AI_RESEARCH.md",
+  "research": {"checkpoint": 2, "prompt": "lab/system.md", "batch": 6, "top": 3, "workers": 2},
   "diagnostics": "local-filtered-log-v1",
   "date_alignment": "in-range-trading-days-v2",
   "portfolio_defaults": {"follow": "有限跟随", "roll": "同步", "reversal": "按比例", "forbid_mixed": false},
