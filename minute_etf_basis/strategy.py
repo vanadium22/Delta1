@@ -14,6 +14,7 @@ from .decision import Policy, Position, balance, decide
 from .execution import Settings, schedule
 from .liquidity import history_start, volume_profile
 from .research import read_minutes
+from .sessions import resolve
 from .signals import COLUMNS, TIMES, INTENT_COLUMNS, normalize_intents, normalize_signals
 
 
@@ -157,6 +158,7 @@ def generate(root, first, last, strategy):
     if first > last:
         raise ValueError("开始日不能晚于结束日")
     front = read_minutes(output_directory(root), strategy.product, history_start(first, strategy.window), last, "00")
+    first, last = resolve(front, first, last, strategy.product, strategy.window)
     frame = intentions(front, strategy)
     frame = frame.loc[frame.日期.ge(str(first))].reset_index(drop=True)
     if frame.empty:
@@ -173,6 +175,10 @@ def run_intents(root, data, policy=Policy(), settings=None, *, through=None, pro
     last = through or signals.日期.iloc[-1]
     if last < signals.日期.iloc[-1]:
         raise ValueError("估值结束日早于末条初步信号")
+    if through and through != signals.日期.iloc[-1]:
+        product = signals.期货.iloc[0][:2]
+        start = signals.日期.iloc[-1]
+        _, last = resolve(read_minutes(root, product, start, through, "00"), start, through, product)
     if (len(signals.columns) > 5 or not signals.期货.str.endswith("00").all()
             or any(getattr(policy, k) != getattr(Policy(), k) for k in
                    ("follow", "roll", "reversal", "long_limit", "short_limit", "forbid_mixed",

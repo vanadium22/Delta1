@@ -10,6 +10,8 @@ import pandas as pd
 from .app_settings import local_path, output_directory
 from .basis import PRODUCTS
 from .decision import Policy
+from .diagnostics import log
+from .research import coverage
 from .plugins.forms import OPTIONS, PluginForm, advanced, policy_args
 from .plugins.runner import generate_plugin, metadata
 from .strategy_runner import available
@@ -157,6 +159,7 @@ class Panel(ttk.Frame):
             try:
                 command()
             except Exception as exc:
+                log(type(self).__name__, label, error=exc)
                 self.notice.set(f"操作失败 · {exc}")
         widget = ttk.Button(bar or self.bar, text=label, command=guarded, style=style)
         widget.pack(side="left", padx=3)
@@ -166,14 +169,21 @@ class Panel(ttk.Frame):
     def root_path(self):
         return output_directory(self.directory().strip())
 
+    def coverage(self, product):
+        root = self.root_path()
+        self.start(lambda _: coverage(root, product), self.notice.set)
+
     def start(self, task, done):
         queue = Queue()
 
         def work():
             try:
+                log(type(self).__name__, "任务启动")
                 result = task(lambda day: queue.put(("progress", day)))
+                log(type(self).__name__, "任务完成")
                 queue.put(("result", result))
             except Exception as exc:
+                log(type(self).__name__, "操作中止", error=exc)
                 queue.put(("error", str(exc)))
 
         def poll():
@@ -246,6 +256,7 @@ class InitialPanel(Panel):
         self.picker.pack(side="left")
         self.picker.bind("<<ComboboxSelected>>", self.choose)
         self.button("导入初步信号", self.load, bar=controls)
+        self.button("查看行情范围", lambda: self.coverage(self.fields["pair"].get()[:2]), bar=controls)
         form = ttk.Frame(self)
         form.pack(fill="x")
         pairs = [key+" / "+value[1][:6] for key, value in PRODUCTS.items()]
@@ -367,8 +378,10 @@ class InitialPanel(Panel):
         show(self.views[1], self.lines)
         self.draw()
         warning = "历史不足，未计算阈值。" if "样本数" in self.lines and self.lines.样本数.eq(0).all() else ""
+        if self.data.attrs.get("预热缺少"):
+            warning = f"预热少 {self.data.attrs['预热缺少']} 个交易日，开始阶段可能无信号。"
         counts = events.信号.value_counts()
-        self.notice.set(f"买基差 {counts.get(-1, 0)} 行，卖基差 {counts.get(1, 0)} 行，减平 {counts.get(0, 0)} 行。"
+        self.notice.set(f"{self.data.日期.min()} 至 {self.data.日期.max()}，买基差 {counts.get(-1, 0)} 行，卖基差 {counts.get(1, 0)} 行，减平 {counts.get(0, 0)} 行。"
                         f"预览前 2,000 行，导出共 {len(self.data)} 行。{warning}")
         self.enable()
 

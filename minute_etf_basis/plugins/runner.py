@@ -15,6 +15,8 @@ from ..liquidity import history_start
 from ..research import read_minutes
 from ..signals import TIMES, normalize_intents, symbol
 from ..strategy_runner import DIRECTORY, available, _key, _read, _write
+from ..sessions import resolve
+from ..diagnostics import log
 
 
 def metadata(name):
@@ -64,19 +66,21 @@ def generate_plugin(root, name, product, first, last, values):
     allowed = codes(product, params["允许交易合约"])
     start = date.fromisoformat(first)
     warmup = max(spec["预热"], params.get("窗口", 0))
+    log("策略", "准备模板", 策略=name, 品种=product, 预热要求=warmup, 计算合约=calc, 允许交易合约=allowed)
     raw = read_minutes(root, product, history_start(start, warmup), last).sort_values(["minute_end", "series"])
     raw = raw.assign(actual=raw.contract.str.removesuffix(".CFE"))
     if set(spec["行情"])-set(raw):
         raise ValueError("策略所需行情字段缺失")
     grouped = raw.groupby("minute_end")
-    if (raw.duplicated(["minute_end", "series"]).any() or not grouped.series.nunique().eq(4).all()
-            or not grouped.actual.nunique().eq(4).all()
-            or grouped[["etf_close", "etf_volume_shares", "index_close"]].nunique(dropna=False).gt(1).any().any()):
-        raise ValueError("四档行情缺失、重复或共享价量不一致")
+    invalid = (grouped.size().ne(4) | grouped.series.nunique().ne(4) | grouped.actual.nunique().ne(4)
+               | grouped[["etf_close", "etf_volume_shares", "index_close"]].nunique(dropna=False).gt(1).any(axis=1))
+    if invalid.any():
+        when = str(invalid[invalid].index[0])
+        log("行情", "四档行情缺失、重复或共享价量不一致", 首个异常=when, 异常分钟=int(invalid.sum()))
+        raise ValueError(f"{product} {when} 四档行情缺失、重复或共享价量不一致")
     front = raw.loc[raw.series.eq(product+"00")]
+    first, last = resolve(front, first, last, product, warmup)
     grid = front.loc[front.trade_date.ge(first)]
-    if {first, last}-set(grid.trade_date) or not grid.groupby("trade_date").size().eq(len(TIMES)).all():
-        raise ValueError("起止日期或分钟网格缺行情")
     config = SimpleNamespace(product=product, etf=PRODUCTS[product][1][:6], calc=calc,
                              allowed=allowed, params=params, first=first, last=last)
     path = local_path(DIRECTORY / (name+".py"))
@@ -92,6 +96,7 @@ def generate_plugin(root, name, product, first, last, values):
     use_cache = spec.get("缓存", True)
     result = _read(cache, checksum) if use_cache else None
     hit = result is not None
+    log("策略", "模板生成", 策略=name, 复用=hit, 计算合约=calc, 允许交易合约=allowed)
     if not hit:
         namespace = {"__name__": name, "__file__": str(path)}
         exec(compile(source, str(path), "exec"), namespace)
@@ -108,5 +113,6 @@ def generate_plugin(root, name, product, first, last, values):
         result["指标"] = pd.to_numeric(result["指标"], errors="coerce")
     if not hit and use_cache:
         _write(result, cache, checksum)
-    result.attrs.update(策略=name, 策略参数=json.dumps(params, ensure_ascii=False), 信号缓存=key, 已复用=hit)
+    result.attrs.update(策略=name, 策略参数=json.dumps(params, ensure_ascii=False), 信号缓存=key, 已复用=hit,
+                        预热缺少=max(0, warmup-int(front.loc[front.trade_date.lt(first), "trade_date"].nunique())))
     return result

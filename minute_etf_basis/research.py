@@ -8,6 +8,7 @@ import pandas as pd
 from .app_settings import local_path, output_directory
 from .basis import PRODUCTS, minute_labels
 from .sample import contract_map
+from .diagnostics import log
 
 
 def _path(root, product, month):
@@ -65,6 +66,22 @@ def volume_columns(frame):
     return frame
 
 
+def coverage(root, product):
+    if product not in PRODUCTS:
+        raise ValueError("请选择品种")
+    base = local_path(output_directory(root)/"parquet"/product)
+    days = set()
+    for year in sorted(base.glob("[0-9][0-9][0-9][0-9]")):
+        for month in local_path(year).glob("[01][0-9]"):
+            path = local_path(month/"minutes.parquet")
+            if path.is_file():
+                days.update(pd.read_parquet(path, engine="pyarrow", columns=["trade_date"]).trade_date.unique())
+    if not days:
+        return f"{product} 当前目录没有本地行情"
+    log("行情", "本地覆盖", 品种=product, 首日=min(days), 末日=max(days), 交易日数=len(days))
+    return f"{product} 本地行情 {min(days)} 至 {max(days)}，共 {len(days)} 日。区间内缺口在生成时校验。"
+
+
 def read_minutes(root, product, first, last, slot=None, *, columns=None):
     """Read local sessions inclusively, with Shanghai timestamps and unadjusted contracts."""
     root = output_directory(root)
@@ -72,6 +89,7 @@ def read_minutes(root, product, first, last, slot=None, *, columns=None):
     if product not in PRODUCTS or first > last or slot not in (None, "00", "01", "02", "03"):
         raise ValueError("请核对品种、起止日期和两位档位")
     filters = [("trade_date", ">=", str(first)), ("trade_date", "<=", str(last))]
+    log("行情", "读取分钟分区", detail=True, 品种=product, 档位=slot, 起始=str(first), 结束=str(last))
     if slot is not None:
         filters.append(("slot", "=", slot))
     parts = []
@@ -81,5 +99,8 @@ def read_minutes(root, product, first, last, slot=None, *, columns=None):
             part = pd.read_parquet(path, engine="pyarrow", filters=filters, columns=columns)
             parts.append(volume_columns(part) if columns is None else part)
     if not parts:
-        raise FileNotFoundError("所选范围没有本地分区，请先在 App 下载并处理")
+        if columns is not None:
+            raise FileNotFoundError("所选范围没有本地分区")
+        log("行情", "没有本地分区", 品种=product, 起始=str(first), 结束=str(last))
+        raise FileNotFoundError("所选范围没有本地分区。"+coverage(root, product))
     return pd.concat(parts, ignore_index=True)

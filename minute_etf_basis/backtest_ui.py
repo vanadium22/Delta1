@@ -107,7 +107,7 @@ class BacktestPanel(Panel):
         self.picker.configure(postcommand=lambda: self.picker.configure(values=available()))
         self.picker.pack(side="left", padx=6)
         self.picker.bind("<<ComboboxSelected>>", self.choose)
-        ttk.Label(box, text="匹配已存信号时自动复用").pack(side="left")
+        self.button("查看行情范围", lambda: self.coverage(self.config_vars["product"].get()), bar=box)
         self.config_box = ttk.Frame(parent)
         self.config_anchor = box
         self.config_vars = {}
@@ -357,7 +357,10 @@ class BacktestPanel(Panel):
             warning += "日历不足的日期已暂停新增仓位，请补齐日历核对强平。"
         if result["订单"].撤单分钟.ne("").any():
             warning += "含中途撤单，导出后用撤单回放.csv 复核。"
-        self.notice.set(f"回测完成。{source}{warning}各表最多预览 2,000 行，导出包含全部记录。")
+        days = result["每日"].日期
+        if "预热缺少" in result["参数"] and result["参数"].预热缺少.iloc[0]:
+            warning += f"预热少 {result['参数'].预热缺少.iloc[0]} 个交易日。"
+        self.notice.set(f"回测完成，实际 {days.min()} 至 {days.max()}，共 {len(days)} 日。{source}{warning}各表最多预览 2,000 行，导出包含全部记录。")
 
     def export(self):
         if "每日" not in self.result:

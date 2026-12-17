@@ -18,6 +18,8 @@ from .range_history import export_range
 from .app_settings import DEFAULT_HOME, DEFAULT_OUTPUT, Settings, credential_fields, local_path, output_directory
 from .basis import PRODUCTS
 from .chart import BasisChart
+from .lab.panels import Lab, Logs
+from .diagnostics import log
 from .backtest_ui import BacktestPanel
 from .strategy_ui import InitialPanel, TradePanel
 from .sample import REPO
@@ -34,6 +36,7 @@ FONT = "Microsoft YaHei UI"
 class App:
     def __init__(self, root, home=DEFAULT_HOME):
         self.root = root
+        root.report_callback_exception = self.callback_error
         self.settings = Settings(home)
         self.events = Queue()
         self.stop = Event()
@@ -52,7 +55,6 @@ class App:
         tabs = ttk.Notebook(root)
         tabs.pack(fill="both", expand=True, padx=18, pady=14)
         work = ttk.Frame(tabs, padding=15, style="Panel.TFrame")
-        accounts = ttk.Frame(tabs, padding=18, style="Panel.TFrame")
         tabs.add(work, text="下载与处理")
         self.chart = BasisChart(tabs, lambda: self.directory.get())
         tabs.add(self.chart, text="基差走势")
@@ -64,8 +66,16 @@ class App:
         tabs.add(InitialPanel(tabs, directory, trade, backtest), text="初步信号")
         tabs.add(trade, text="交易信号")
         tabs.add(backtest, text="回测")
-        tabs.add(accounts, text="账号设置")
         self.build_work(work)
+        self.lab = Lab(tabs, directory, self.settings, backtest)
+        tabs.add(self.lab, text="AI 研究")
+        tabs.add(self.lab.library, text="策略库")
+        settings_tabs = ttk.Notebook(tabs)
+        tabs.add(settings_tabs, text="设置")
+        accounts = ttk.Frame(settings_tabs, padding=12, style="Panel.TFrame")
+        settings_tabs.add(accounts, text="行情账号")
+        settings_tabs.add(self.lab.credentials(settings_tabs), text="模型密钥")
+        settings_tabs.add(Logs(settings_tabs, self.settings, directory), text="运行日志与诊断")
         self.build_accounts(accounts)
         self.download_progress = tk.StringVar()
         ttk.Label(header, textvariable=self.download_progress, background="#122c46",
@@ -360,6 +370,7 @@ class App:
         except VPNCancelled:
             self.scan(output, "已停止下载，已保留完成的批次。")
         except Exception as exc:
+            log("下载", "行情更新中止", error=exc)
             self.scan(output, error_message(exc))
         else:
             self.events.put(("result", result))
@@ -377,7 +388,16 @@ class App:
         self.cancel_button.configure(state="disabled")
         self.status.set("正在停止，等待当前操作完成并保存已返回的行情。")
 
+    def callback_error(self, kind, exc, trace):
+        log("桌面", "界面回调失败", error=exc)
+        messagebox.showerror("操作中止", f"{kind.__name__}，请在设置中查看运行日志与诊断。")
+
     def close(self):
+        if self.lab.running:
+            self.lab.stop.set()
+            self.status.set("正在等待当前研究请求或交易日结束并保存进度。")
+            self.root.after(500, self.close)
+            return
         if self.running:
             self.closing = True
             self.cancel()
@@ -465,7 +485,9 @@ class App:
     def show_session(self, coverage, latest, item):
         self.clear_review()
         for product in item.summary.get("missing_anchors", []):
-            self.gaps.insert("", "end", values=(product, "ETF 换算锚点", "全天"))
+            anchor = item.summary.get("reference", {}).get(product, {})
+            title = "缺 ETF 单位净值" if pd.isna(anchor.get("etf_unit_nav")) else "缺指数换算锚点"
+            self.gaps.insert("", "end", values=(product, title, anchor.get("anchor_date", "全天")))
         for code, audit in coverage:
             need_volume = code.endswith(".CFE") or code in {pair[1] for pair in PRODUCTS.values()}
             for field, title in (("missing_labels", "缺行情"), ("invalid_close_labels", "无效收盘"),

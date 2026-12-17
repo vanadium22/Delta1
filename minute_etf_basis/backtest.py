@@ -200,6 +200,10 @@ def run_backtest(source, root, settings=None, *, through=None, progress=None):
     last = date.fromisoformat(str(through)).isoformat() if through else signals.日期.iloc[-1]
     if last < signals.日期.iloc[-1]:
         raise ValueError("估值结束日早于末条指令")
+    if through and last != signals.日期.iloc[-1]:
+        from .sessions import resolve
+        start = signals.日期.iloc[-1]
+        _, last = resolve(read_minutes(root, products[0], start, last, "00"), start, last, products[0])
     book, orders = Book(cfg), []
     for day, mapping, stream in market_days(root, products, first, last):
         if progress:

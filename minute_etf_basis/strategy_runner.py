@@ -16,6 +16,8 @@ from .liquidity import history_start
 from .research import read_minutes
 from .signals import TIMES, normalize_intents
 from .strategy import BatchStrategy, run_intents
+from .sessions import resolve
+from .diagnostics import log
 
 
 DIRECTORY = Path(__file__).with_name("strategy")
@@ -77,20 +79,21 @@ def saved_intents(root, name, first, last, config):
     if name not in available():
         raise ValueError("请选择 strategy 目录中的现有策略")
     path = local_path(DIRECTORY / (name+".py"))
+    log("策略", "准备旧版策略", 策略=name, 品种=config.product, 窗口=config.window)
     source = path.read_bytes()
     first, last = date.fromisoformat(first), date.fromisoformat(last)
     if first > last:
         raise ValueError("起始日不能晚于结束日")
     front = read_minutes(root, config.product, history_start(first, config.window), last, "00")
     front = front.sort_values("minute_end", ignore_index=True)
+    first, last = resolve(front, first, last, config.product, config.window)
     days = front.loc[front.trade_date.ge(str(first)), "trade_date"].unique()
-    if str(first) not in days or str(last) not in days:
-        raise ValueError("起止日须为已有行情的交易日")
     key = _key(name, source, first, last, config, front)
     csv = local_path(root / ".minute_etf_basis" / "signals" / name / (key+".csv"))
     checksum = local_path(csv.with_suffix(".sha256"))
     data = _read(csv, checksum)
     hit = data is not None
+    log("策略", "旧版策略", 策略=name, 复用=hit)
     if not hit:
         data = _generate(path, source, front, config)
         data = data.loc[data.日期.between(str(first), str(last))].reset_index(drop=True)
@@ -117,7 +120,7 @@ def run_saved(root, name, first, last, config, policy, settings, through=None, p
         policy = replace(policy, batch_by_base=True, open_start=config.open_start,
                          open_end=config.open_end)
     out = run_intents(root, data, policy, settings, through=through, progress=progress, sell_signals=sell)
-    out["参数"] = out["参数"].assign(策略=name, 信号缓存=key, 已复用=hit, 信号结束日=last,
+    out["参数"] = out["参数"].assign(策略=name, 信号缓存=key, 已复用=hit, 信号结束日=data.日期.iloc[-1],
                                   窗口=config.window, 低分位=min(config.entry, config.exit),
                                   高分位=max(config.entry, config.exit))
     if name in BATCH:

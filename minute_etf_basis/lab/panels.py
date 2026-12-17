@@ -1,0 +1,407 @@
+"""Desktop adapters. All Tk updates run on the main thread."""
+import json
+import os
+from queue import Empty, Queue
+from threading import Event, Thread
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from .. import diagnostics as diag
+from ..app_settings import local_path, output_directory, stored_password
+from ..backtest_ui import PARAMETERS
+from ..execution import Settings
+from ..strategy_ui import editor
+from . import experiment as lab
+from . import provider
+from .rules import plugin_parameters
+
+
+class Logs(ttk.Frame):
+    def __init__(self, parent, settings, directory):
+        super().__init__(parent, padding=8)
+        self.settings = settings
+        self.directory = directory
+        diag.configure(settings)
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
+        debug = self.debug = tk.BooleanVar(value=settings.data.get("debug", False))
+        ttk.Checkbutton(bar, text="Debug", variable=debug, command=self.toggle).pack(side="left")
+        self.area, self.level = tk.StringVar(), tk.StringVar()
+        self.modules = ttk.Combobox(bar, textvariable=self.area, width=16, state="readonly")
+        self.modules.pack(side="left")
+        ttk.Combobox(bar, textvariable=self.level, values=["", "INFO", "DEBUG", "ERROR"],
+                     width=7, state="readonly").pack(side="left")
+        for title, command in [("复制最近错误", self.copy), ("导出诊断包", self.export), ("日志目录", self.open)]:
+            ttk.Button(bar, text=title, command=command).pack(side="left", padx=3)
+        button(bar, "检查月度索引", self.audit)
+        ttk.Label(self, text="本次运行最近 2,000 条，可筛选后导出。磁盘保留当前及上一份日志，每份约 2 MB。").pack(anchor="w", pady=6)
+        self.box = ScrolledText(self, height=14, state="disabled", wrap="word")
+        self.box.pack(fill="both", expand=True)
+        self.last = None
+        self.refresh()
+
+    def audit(self):
+        root = local_path(output_directory(self.directory())/"parquet")
+        files = sorted(root.glob("[0-9][0-9][0-9][0-9]-[01][0-9].json"))
+        summary = diag.inspect_indexes(lab.load(p) for p in files)
+        self.area.set("行情")
+        self.level.set("")
+        messagebox.showinfo("月度索引（未核对明细）",
+            f"{summary['首日']} 至 {summary['末日']}，{summary['交易日数']} 日，完整 {summary['完整日']} 日。\n"
+            f"日期断点 {len(summary['日期断点'])} 处，缺净值或无记录 {len(summary['缺净值或无记录'])} 日。\n详情见行情日志。")
+
+    def toggle(self):
+        self.settings.update(debug=self.debug.get())
+        diag.configure(self.settings)
+
+    def open(self):
+        path = local_path(self.settings.home/"diagnostics")
+        path.mkdir(parents=True, exist_ok=True)
+        os.startfile(path)
+
+    def copy(self):
+        errors = diag.read(level="ERROR")
+        if not errors:
+            return messagebox.showinfo("诊断", "本次运行暂无错误")
+        data = diag.read()
+        self.clipboard_clear()
+        i = max(j for j, item in enumerate(data) if item["级别"] == "ERROR")
+        self.clipboard_append(json.dumps(data[max(0, i-8):i+1], ensure_ascii=False, indent=2))
+
+    def export(self):
+        path = filedialog.asksaveasfilename(defaultextension=".zip", initialfile="minute-diagnostics.zip")
+        if path:
+            diag.export(path, diag.read(self.area.get(), self.level.get()))
+            messagebox.showinfo("诊断", "已导出筛选的运行记录和版本信息。")
+
+    def refresh(self):
+        if self.winfo_ismapped():
+            self.modules.configure(values=[""]+sorted({r["模块"] for r in diag.read()}))
+            items = diag.read(self.area.get(), self.level.get())
+            if items != self.last:
+                self.last = items
+                self.box.configure(state="normal")
+                self.box.delete("1.0", "end")
+                self.box.insert("end", "\n".join(json.dumps(r, ensure_ascii=False) for r in items))
+                self.box.see("end")
+                self.box.configure(state="disabled")
+        self.after(900, self.refresh)
+
+
+def button(parent, label, action):
+    def guarded():
+        try:
+            action()
+        except Exception as exc:
+            diag.log("研究", label, error=exc)
+            messagebox.showerror(label, str(exc))
+    b = ttk.Button(parent, text=label, command=guarded)
+    b.pack(side="left", padx=3)
+    return b
+
+
+class Lab(ttk.Frame):
+    def __init__(self, tabs, directory, settings, backtest):
+        super().__init__(tabs, padding=10)
+        self.directory, self.settings, self.backtest = directory, settings, backtest
+        self.running, self.seed = False, None
+        self.stop, self.queue = Event(), Queue()
+        self.seed_end = ""
+        self.status = tk.StringVar(value="先在设置中验证企业模型，再选择研究范围。")
+        ttk.Label(self, text="自动研究  ·  按时间切分样本，锁定参数后仅做一次留出检验",
+                  style="Heading.TLabel").pack(anchor="w")
+        form = ttk.Frame(self)
+        form.pack(fill="x", pady=6)
+        self.fields = editor(form, [
+            (("品种","组合",["IF","IH","IC","IM"]), ("起始","起始日",""), ("结束","结束日","")),
+            (("方向","研究方向",["综合","基差择时","跨期限选约","仓位调整","波动过滤"]),
+             ("轮次","最多轮次","6"), ("分钟","每次运行分钟","60")),
+            (("训练%","训练 %","60"), ("验证%","验证 %","20"), ("调用上限","总调用上限","12")),
+            (("最少成交日","每段最少成交日","3"), ("回撤上限","最大回撤 %","5"),)
+        ])
+        row = ttk.Frame(self)
+        row.pack(fill="x")
+        self.model = self.combo(row, "主模型", 23)
+        self.effort = self.combo(row, "推理", 8)
+        self.review = self.combo(row, "交叉复核", 20)
+        self.model.bind("<<ComboboxSelected>>", self.levels)
+        self.models(settings.data.get("research_models", {}))
+        self.note = tk.StringVar(value="新建研究，使用回测页的交易参数和模拟费用。")
+        ttk.Label(self, textvariable=self.note, wraplength=770).pack(anchor="w", pady=5)
+        ttk.Label(self, text="企业模型仅接收规则和训练、验证的分档反馈。留出结果不反馈。网络调用可能计费，暂停在当前请求或交易日结束后生效。",
+                  wraplength=770).pack(anchor="w")
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", pady=6)
+        button(bar, "开始连续研究", self.begin)
+        button(bar, "暂停并保存", self.stop.set)
+        button(bar, "清除起点", self.clear)
+        button(bar, "查看行情范围", self.coverage)
+        button(bar, "查看策略库", lambda: tabs.select(self.library))
+        ttk.Label(self, textvariable=self.status, wraplength=765).pack(anchor="w", pady=3)
+        self.trace = ScrolledText(self, height=6, state="disabled")
+        self.trace.pack(fill="both", expand=True)
+        self.library = Library(tabs, self)
+        self.after(200, self.poll)
+
+    @staticmethod
+    def combo(parent, label, width):
+        ttk.Label(parent, text=label).pack(side="left")
+        box = ttk.Combobox(parent, width=width, state="readonly")
+        box.pack(side="left", padx=5)
+        return box
+
+    def models(self, names):
+        self.catalog = names
+        self.model.configure(values=list(names))
+        self.review.configure(values=["无"]+list(names))
+        self.review.set("无")
+        default = self.settings.data.get("research_model")
+        self.model.set(default if default in names else next((m for m in names if m=="kimi-k3.1-pro"), next(iter(names), "")))
+        self.levels()
+
+    def levels(self, *_):
+        values = self.catalog.get(self.model.get(), ["default"])
+        self.effort.configure(values=values)
+        self.effort.set("max" if "max" in values else values[0])
+
+    def credentials(self, parent):
+        box = ttk.Frame(parent, padding=14)
+        ttk.Label(box, text="公司 CodeBuddy API 密钥", style="Heading.TLabel").pack(anchor="w")
+        key = tk.StringVar()
+        ttk.Entry(box, textvariable=key, width=58, show="●").pack(anchor="w", pady=8)
+        row = ttk.Frame(box)
+        row.pack(anchor="w")
+        def connect():
+            if self.running:
+                raise ValueError("请等待当前任务结束")
+            value = key.get()
+            key.set("")
+            self.launch(lambda: ("models", provider.connect(self.settings, value)))
+            self.status.set("正在获取企业授权模型…")
+
+        def remove():
+            if self.running:
+                raise ValueError("请先暂停研究")
+            if messagebox.askyesno("本机凭据", "删除当前 Windows 用户保存的研究密钥？"):
+                provider.key_file(self.settings).unlink(missing_ok=True)
+                self.settings.update(research_models={})
+                self.models({})
+                self.status.set("已删除研究密钥")
+
+        button(row, "验证并加密保存 / 刷新模型", connect)
+        button(row, "删除密钥", remove)
+        ttk.Label(box, textvariable=self.status, wraplength=690).pack(anchor="w", pady=12)
+        ttk.Label(box, text="验证成功才保存。留空使用已保存密钥。凭据仅供当前 Windows 用户使用。\n若提示缺少 SDK，请在公司电脑运行 install_research_sdk.cmd 后重启。").pack(anchor="w")
+        return box
+
+    def clear(self):
+        self.seed = None
+        self.seed_end = ""
+        self.note.set("新建研究，使用回测页的交易参数和模拟费用。")
+
+    def coverage(self):
+        from ..research import coverage
+        if self.running:
+            return
+        root, product = self.directory(), self.fields["品种"].get()
+        self.launch(lambda: ("coverage", coverage(root, product)))
+
+    def config(self):
+        v = {k: field.get().strip() for k, field in self.fields.items()}
+        for k in ("轮次", "分钟", "调用上限", "训练%", "验证%", "最少成交日"):
+            v[k] = int(v[k])
+        v["回撤上限"] = float(v["回撤上限"])/100
+        return dict(v, 模型=self.model.get(), 推理=self.effort.get(),
+                    复核模型="" if self.review.get() == "无" else self.review.get(), 起点=self.seed, 已看至=self.seed_end)
+
+    def begin(self, resume=None):
+        if self.running:
+            raise ValueError("已有任务正在执行")
+        root = output_directory(self.directory())
+        cfg = lab.load(resume)["配置"] if resume else self.config()
+        if not cfg["模型"] or cfg["模型"] not in self.catalog:
+            raise ValueError("请先在设置中获取可用模型")
+        key = stored_password(provider.key_file(self.settings))
+        self.settings.update(research_model=cfg["模型"])
+        panel = self.backtest
+        p = panel.policy.values()
+        options = {k: float(panel.inputs[k].get())/scale for k, _, scale in PARAMETERS if k not in ("quota","share_unit")}
+        settings = Settings(**options, sync=panel.sync.get(), fast=panel.fast.get())
+        def ask(name, question):
+            level = cfg["推理"] if cfg["推理"] in self.catalog.get(name, []) else "default"
+            return provider.request(key, name, level, question)
+        def report(path, text):
+            self.queue.put(("progress", text))
+        self.launch(lambda: ("done", lab.run(root, cfg, p, settings, ask, report, self.stop, resume)))
+        self.master.select(self)
+        self.status.set("读取行情，检查样本区间…")
+
+    def launch(self, work):
+        self.running = True
+        self.stop.clear()
+        def worker():
+            try:
+                self.queue.put(work())
+            except Exception as exc:
+                diag.log("研究", "任务中止", error=exc)
+                self.queue.put(("error", str(exc)))
+        Thread(target=worker, daemon=True).start()
+
+    def poll(self):
+        try:
+            while True:
+                kind, data = self.queue.get_nowait()
+                if kind == "progress":
+                    self.trace.configure(state="normal")
+                    self.trace.insert("end", data+"\n")
+                    self.trace.see("end")
+                    self.trace.configure(state="disabled")
+                    self.status.set(data)
+                else:
+                    self.running = False
+                    if kind == "models":
+                        self.models(data)
+                        self.status.set(f"已验证并保存，可选模型 {len(data)} 个。")
+                    elif kind == "coverage":
+                        self.status.set(data)
+                    elif kind == "error":
+                        self.status.set("操作中止 · "+data)
+                    elif kind == "done":
+                        self.library.refresh(data)
+        except Empty:
+            pass
+        finally:
+            self.after(200, self.poll)
+
+
+class Library(ttk.Frame):
+    def __init__(self, tabs, ctrl):
+        super().__init__(tabs, padding=9)
+        self.ctrl, self.items = ctrl, {}
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
+        self.only = tk.BooleanVar()
+        ttk.Checkbutton(bar, text="仅通过筛选", variable=self.only, command=self.refresh).pack(side="left")
+        button(bar, "刷新", self.refresh)
+        button(bar, "续跑任务", lambda: ctrl.begin(self.chosen()[0]))
+        button(bar, "以此规则继续研究", self.seed)
+        button(bar, "载入回测参数", self.apply)
+        button(bar, "打开结果目录", self.open)
+        cols = ("研究", "组合", "轮次", "因子", "状态", "验证收益", "留出收益", "留出回撤", "双倍滑点")
+        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=8, selectmode="browse")
+        for k in cols:
+            self.tree.heading(k, text=k)
+            self.tree.column(k, width=130 if k == "研究" else 76, anchor="center", minwidth=42)
+        self.tree.pack(fill="x", pady=6)
+        self.tree.bind("<<TreeviewSelect>>", self.show)
+        self.chart = tk.Canvas(self, background="#f5f8fa", height=135, highlightthickness=0)
+        self.chart.pack(fill="x")
+        self.chart.bind("<Configure>", self.show)
+        self.text = ScrolledText(self, height=9, wrap="word")
+        self.text.pack(fill="both", expand=True)
+        self.bind("<Map>", lambda _: self.refresh())
+
+    def refresh(self, selected=None):
+        self.items.clear()
+        self.tree.delete(*self.tree.get_children())
+        self.text.delete("1.0", "end")
+        self.chart.delete("all")
+        root = lab.folder(self.ctrl.directory())
+        focus = None
+        for path in sorted(root.glob("*.json"), reverse=True):
+            try:
+                state = lab.load(path)
+                product = state["配置"]["品种"]
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                diag.log("研究", "记录不可读", error=exc)
+                continue
+            for trial in state["试验"] or [dict(轮次=0, 状态="尚无结果")]:
+                locked = state.get("锁定轮次") == trial["轮次"]
+                status = state["状态"] if locked or state["状态"] in ("运行中","暂停","中断") else trial["状态"]
+                if self.only.get() and status != "通过筛选":
+                    continue
+                valid = trial.get("验证", {})
+                test = state.get("留出", {}) if locked else {}
+                stress = state.get("压力", {}) if locked else {}
+                def pct(s, k="收益"):
+                    return f"{s[k]:.2%}" if s else "—"
+                key = self.tree.insert("", "end", values=(path.stem[:15], product, trial["轮次"],
+                    trial.get("规则", {}).get("factor", "—"), status, pct(valid), pct(test), pct(test, "回撤"), pct(stress)))
+                self.items[key] = path, state, trial, test, stress
+                if path == selected and locked:
+                    focus = key
+        if self.items:
+            self.tree.selection_set(focus or next(iter(self.items)))
+        else:
+            self.text.insert("end", "暂无符合条件的策略。通过筛选仅表明历史模拟达到门槛。")
+
+    def chosen(self):
+        ids = self.tree.selection()
+        if not ids or ids[0] not in self.items:
+            raise ValueError("请先选中一行研究记录")
+        return self.items[ids[0]]
+
+    def show(self, *_):
+        if not self.tree.selection():
+            return
+        path, state, trial, test, stress = self.chosen()
+        c = self.chart
+        c.delete("all")
+        series = test or trial.get("验证")
+        if series:
+            nav = [1.]+series["净值"]
+            bottom, top = min(nav), max(nav)
+            w = max(100, c.winfo_width()-32)
+            coords = [(16+i*w/(len(nav)-1), 116-83*(x-bottom)/(top-bottom or 1)) for i, x in enumerate(nav)]
+            c.create_line(*coords, fill="#007c78", width=2)
+            title = "留出" if test else "验证"
+            c.create_text(16, 12, anchor="w", text=f"{title}净值   {series['日期'][0]} 至 {series['日期'][-1]}    终值 {nav[-1]:.5f}    最大回撤 {series['回撤']:.2%}")
+        lines = [f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
+                 f"样本   {state['区间']}    主模型 {state['配置']['模型']}    本轮 {trial.get('模型','—')}",
+                 f"累计调用 {state['调用']} 次，已报告 {state['tokens']} tokens，缺少用量 {state['未报用量']} 次。"]
+        for phase, s in (("训练", trial.get("训练")), ("验证", trial.get("验证")), ("留出", test), ("压力", stress)):
+            if s:
+                sharpe = "—" if s["夏普"] is None else f"{s['夏普']:.2f}"
+                lines.append(f"{phase}   收益 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   夏普 {sharpe}   成交 {s['成交日']}/{s['交易日']} 日   费用滑点 {s['费用滑点']:.2f} 元")
+        if test:
+            for label, s in state.get("对照", {}).items():
+                lines.append(f"验证对照 · {label}   收益 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   峰值占用 {s['峰值占用']:,.0f} 元")
+        lines += [f"报告   {path.with_suffix('.md')}", "筛选仅供研究，重复使用同一留出区间会降低独立性。"]
+        self.text.delete("1.0", "end")
+        self.text.insert("end", "\n".join(lines))
+
+    def apply(self):
+        _, state, trial, _, _ = self.chosen()
+        panel = self.ctrl.backtest
+        if panel.busy or "规则" not in trial:
+            raise ValueError("请等待回测结束并选择有效规则")
+        panel.picker.set("08_自动研究规则")
+        panel.choose()
+        for key, value in plugin_parameters(trial["规则"]).items():
+            panel.plugin.fields[key].set(value)
+        panel.config_vars["product"].set(state["配置"]["品种"])
+        start, end = state["区间"]["验证"]
+        panel.config_vars["first"].set(start)
+        panel.config_vars["last"].set(end)
+        panel.notice.set("已载入本轮策略及验证日期。交易参数与费用沿用当前页面，请核对后回测。")
+        self.master.select(panel)
+
+    def seed(self):
+        _, state, trial, _, _ = self.chosen()
+        if "规则" not in trial:
+            raise ValueError("该轮没有可用规则")
+        ctrl = self.ctrl
+        ctrl.seed = lab.validate(trial["规则"])
+        ctrl.seed_end = state["区间"]["留出" if "留出" in state else "验证"][1]
+        ctrl.fields["品种"].set(state["配置"]["品种"])
+        ctrl.note.set(f"第一轮复验所选规则，后续轮次继续优化。留出段须晚于 {ctrl.seed_end}。")
+        self.master.select(ctrl)
+
+    def open(self):
+        path, state, _, test, _ = self.chosen()
+        root = output_directory(self.ctrl.directory())
+        dest = local_path(state["导出"]) if test else path.parent
+        if not dest.is_relative_to(root) or not dest.is_dir():
+            raise ValueError("未找到本地结果目录")
+        os.startfile(dest)
