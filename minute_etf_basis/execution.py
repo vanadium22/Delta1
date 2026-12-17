@@ -1,7 +1,7 @@
 """Per-minute scheduling, shared volume and optional paired execution."""
 from collections import defaultdict
 from dataclasses import dataclass, fields
-from math import isfinite
+from math import gcd, isfinite
 
 import pandas as pd
 
@@ -28,11 +28,15 @@ class Settings:
     future_tax: float = 0
     share_unit: int = 1
     open_cutoff: str = "15:00"
+    roll_mode: str = "独立"
 
     def __post_init__(self):
         for field in fields(self):
             value = getattr(self, field.name)
-            if field.name == "open_cutoff":
+            if field.name == "roll_mode":
+                if value not in ("同步", "独立", "先平后开", "先开后平"):
+                    raise ValueError("换月方式无效")
+            elif field.name == "open_cutoff":
                 if value not in TIMES:
                     raise ValueError("开仓截止须为交易分钟")
             elif field.name in ("fast", "sync"):
@@ -91,9 +95,7 @@ class Order:
             elapsed = TIMES.index(t) - TIMES.index(self.start) + 1
             target = (self.size // self.unit * elapsed // n) * self.unit
             remaining = max(0, target - self.filled)
-            if self.code not in ETF:
-                return remaining
-            rate = cfg.etf_limit
+            rate = cfg.etf_limit if self.code in ETF else 1.
         else:
             rate = cfg.fast_rate if fast else self.rate
         volume = bar[1]
@@ -138,9 +140,14 @@ def schedule(frame, mapping, cfg):
         if any(o.side.endswith("开") for o in futures):
             for order in orders:
                 order.fast_end = min(order.fast_end, cfg.open_cutoff)
-        if cfg.sync and etfs and futures:
-            if len(orders) != 2 or ETF[etfs[0].code] != futures[0].code[:2]:
-                raise ValueError(f"{key} 同步组须由同品种的一条期货与一条 ETF 指令组成")
+        roll = (cfg.roll_mode != "独立" and len({o.code[:2] for o in futures}) == 1
+                and {o.side[-1] for o in futures} == {"开", "平"} and len({o.sign for o in futures}) == 2)
+        if roll:
+            futures.sort(key=lambda o: o.side.endswith("开") == (cfg.roll_mode != "先开后平"))
+            batches.append(futures + etfs)
+        elif cfg.sync and etfs and futures:
+            if len(etfs) != 1 or any(ETF[etfs[0].code] != o.code[:2] for o in futures):
+                raise ValueError(f"{key} 同步组须由同品种期货与一条 ETF 指令组成")
             batches.append(futures + etfs)
         else:
             batches.extend([o] for o in orders)
@@ -159,7 +166,16 @@ def execute(batches, book, t, bars, cfg):
                     order.reason = "可平持仓不足"
                     qty = available
             amounts.append(qty)
-        if len(orders) == 2:
+        if (len(orders) >= 2 and orders[1].code not in ETF and cfg.roll_mode in ("先平后开", "先开后平")
+                and {o.side[-1] for o in orders if o.code not in ETF} == {"开", "平"}):
+            if any(o.filled < o.size and o.side[-1] == orders[0].side[-1] for o in orders):
+                amounts = [qty if o.side[-1] == orders[0].side[-1] else 0 for o, qty in zip(orders, amounts)]
+        elif len(orders) > 2:
+            # Advance the group only to a common executable whole-unit fraction.
+            steps = gcd(*(o.size//o.unit for o in orders))
+            count = min(qty//(o.size//steps) for qty, o in zip(amounts, orders))
+            amounts = [count*(o.size//steps) for o in orders]
+        elif len(orders) == 2:
             future, etf = orders
             # Largest cumulative whole-lot target supported by both legs.
             lots = min(future.filled + amounts[0], (etf.filled + amounts[1]) * future.size // etf.size)

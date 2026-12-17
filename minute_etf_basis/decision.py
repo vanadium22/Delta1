@@ -36,8 +36,29 @@ class Policy:
     batch_by_base: bool = False
     open_start: str = "09:32"
     open_end: str = "15:00"
+    follow: str = "有限跟随"
+    reversal: str = "按比例"
+    roll: str = "同步"
+    long_limit: float | None = None
+    short_limit: float | None = None
+    forbid_mixed: bool = False
+    min_net: float | None = None
+    cooldown: int = 0
+    daily_count: int = 0
+    daily_ratio: float = 0.
 
     def __post_init__(self):
+        if (self.follow not in ("完全跟随", "有限跟随", "完全不跟随")
+                or self.reversal not in ("按比例", "先全平", "直接反转")
+                or self.roll not in ("同步", "先平后开", "先开后平", "独立")):
+            raise ValueError("未知持仓跟随、反向或换月模式")
+        for value, bound in ((self.long_limit, 1-self.min_ratio), (self.short_limit, self.max_ratio-1)):
+            if value is not None and not 0 <= value <= bound+1e-12:
+                raise ValueError("期货额度只能收紧")
+        if (any(type(v) is not int or v < 0 for v in (self.cooldown, self.daily_count))
+                or not isfinite(self.daily_ratio) or self.daily_ratio < 0
+                or self.min_net is not None and not isfinite(self.min_net)):
+            raise ValueError("频率或成本门槛无效")
         if self.open_start not in TIMES or self.open_end not in TIMES or self.open_start > self.open_end:
             raise ValueError("开仓时段须为有序的交易分钟")
         if (type(self.no_open_days) is not int or type(self.force_days) is not int

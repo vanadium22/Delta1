@@ -1,0 +1,207 @@
+"""Shared point-in-time and minute replay adapters."""
+from dataclasses import replace
+from datetime import date
+
+import pandas as pd
+
+from ..backtest import Book, market_days, results
+from ..basis import PRODUCTS
+from ..execution import MULTIPLIER, Settings, schedule
+from ..liquidity import history_start, volume_profile
+from ..research import read_minutes
+from ..signals import COLUMNS, TIMES, normalize_signals
+from ..strategy import restrictions, session_calendar, force_minute
+from .portfolio import Inventory, clean, next_stage, plan
+
+
+def history(root, product, first, last):
+    raw = read_minutes(root, product, history_start(date.fromisoformat(first)), last)
+    front = volume_profile(raw.loc[raw.series.eq(product+"00")].sort_values("minute_end"))
+    calendar = session_calendar(root, front, product, date.fromisoformat(last))
+    return front, calendar, raw.loc[raw.trade_date.ge(first)]
+
+
+def context(data, mapping, calendar, day, p):
+    contracts = data.drop_duplicates("series")
+    stages = {mapping[r.series]: restrictions(calendar, day, r.expiry, p) for r in contracts.itertuples()}
+    return stages
+
+
+def risk(stages, t, p):
+    return dict(blocked={c for c, (_, block, _) in stages.items() if block},
+                reserved={c for c, (pre, _, name) in stages.items() if pre or name == "到期日"},
+                urgent={c for c, (pre, _, name) in stages.items()
+                        if name == "到期日" or pre and t is not None and t >= force_minute(p)})
+
+
+def permissions(events, mapping):
+    if not events or "允许交易合约" not in events[0]:
+        return ()
+    return tuple(mapping.get(c, c) for c in events[0]["允许交易合约"].split(","))
+
+
+def point(root, rows, p, pos, cfg=Settings()):
+    day, t, product = rows.日期.iloc[0], rows.时间.iloc[0], rows.期货.iloc[0][:2]
+    front, calendar, data = history(root, product, day, day)
+    bars = data.loc[data.minute_end.dt.strftime("%H:%M").eq(t)]
+    mapping = dict(zip(bars.series, bars.contract.str.removesuffix(".CFE")))
+    if set(pos.lots)-set(mapping.values()):
+        raise ValueError("持仓实际合约缺行情")
+    stages = context(bars, mapping, calendar, day, p)
+    events = clean(rows.to_dict("records"), mapping)
+    if events and events[0].get("档位") and bars.etf_close.iloc[0] > 0:
+        unit = bars.index_close.iloc[0]*MULTIPLIER[product]/bars.etf_close.iloc[0]
+        events = next_stage(events, pos.progress or {}, set(), pos.base, p.fraction, unit)
+    return plan(p, pos, events, product=product, day=day, minute=t, allowed=permissions(events, mapping),
+                price=bars.etf_close.iloc[0], index=bars.index_close.iloc[0], cfg=cfg,
+                quotes=dict(zip(bars.contract.str.removesuffix(".CFE"), bars.future_close)),
+                profile=front.loc[front.trade_date.eq(day), "expected"].to_numpy(), **risk(stages, t, p))
+
+
+def simulate(root, data, last, p, settings=None, progress=None):
+    product, first = data.期货.iloc[0][:2], data.日期.iloc[0]
+    etf = PRODUCTS[product][1][:6]
+    cfg = replace(settings or Settings(), share_unit=100, quota=p.initial_cash, roll_mode=p.roll,
+                  open_cutoff=p.open_end)
+    book = Book(cfg)
+    front, calendar, raw = history(root, product, first, last)
+    if (set(data.日期) | {last})-set(raw.trade_date):
+        raise ValueError("信号或估值日缺行情")
+    by_time = {}
+    for row in data.to_dict("records"):
+        by_time.setdefault((row["日期"], row["时间"]), []).append(row)
+    base, previous = p.initial_shares, None
+    orders, instructions, audit, holdings = [], [], [], []
+    completed, cancelled = {}, set()
+    for day, mapping, stream in market_days(root, [product], first, last):
+        if progress:
+            progress(day)
+        bars = front.loc[front.trade_date.eq(day)]
+        profile, indices = bars.expected.to_numpy(), bars.index_close.to_numpy()
+        stages = context(raw.loc[raw.trade_date.eq(day)], mapping, calendar, day, p)
+        batches, today = [], []
+        group, traded = 1, 0
+        active, ticket, filled_etf, repairing = [], [], 0, False
+        last_shares = book.net(etf)
+
+        def step(t):
+            nonlocal base, traded, group, last_shares, active, ticket, filled_etf, repairing, previous
+            i = TIMES.index(t) if t else -1
+            if t:
+                previous = (indices[i], stream[t][etf][0], {c: v[0] for c, v in stream[t].items()})
+            if previous is None:
+                return
+            index, price, quotes = previous
+            if base is None:
+                if pd.isna(price) or price <= 0:
+                    return
+                base = p.base(price)
+            net = book.net(etf)
+            if net != last_shares:
+                side = 1 if net > last_shares else -1
+                if traded and traded != side:
+                    raise ValueError("ETF 当日方向冲突")
+                traded = side
+                if ticket and ticket[0].get("档位") and not repairing:
+                    key = ticket[0]["档位"]
+                    completed[key] = completed.get(key, 0)+abs(net-last_shares)
+                last_shares = net
+            lots = {c: book.net(c) for c in stages if book.net(c)}
+            checks = risk(stages, t, p)
+            forced = bool(checks["urgent"] & lots.keys() or checks["urgent"] and not lots and net)
+            records = by_time.get((day, t), [])
+            events = clean(records, mapping)
+            pending = [o for o in active if not o.cancelled_at and o.filled < o.size and
+                       (t < o.end or cfg.fast and t < o.fast_end)]
+            if active and pd.notna(index) and pd.notna(price) and price > 0:
+                for o in active:
+                    if o.side.endswith("开") and o.filled and not repairing:
+                        if len(today) == filled_etf:
+                            today.append((TIMES.index(o.start), 0))
+                        today[-1] = (today[-1][0], sum(x.filled for x in active if x.side.endswith("开"))
+                                     * index*MULTIPLIER[product]/price/base)
+                        break
+            if events and ticket and (events[0]["信号"] != ticket[0]["信号"]
+                                      or events[0].get("交易意图") in ("减少", "全部平仓")):
+                cancelled.update(completed)
+                cancelled.update(r["档位"] for r in ticket if "档位" in r)
+            if events and events[0].get("档位") and price > 0:
+                events = next_stage(events, completed, cancelled, base, p.fraction, index*MULTIPLIER[product]/price)
+            changed = events and ticket and [(r["code"], r["信号"], r.get("目标仓位")) for r in events] != [
+                (r["code"], r["信号"], r.get("目标仓位")) for r in ticket]
+            if ticket and ticket[0].get("档位") and records and not any(pd.notna(r["信号"]) for r in records):
+                changed = True
+            if pending:
+                if not changed and not (forced and not all(o.side.endswith("平") or o.code == etf for o in pending)):
+                    return
+                for o in pending:
+                    if t < o.start:
+                        instructions[:] = [row for row in instructions if row[:3] != (day, o.group, o.code)]
+                        for batch in batches:
+                            if o in batch:
+                                batch.remove(o)
+                    o.cancelled_at = t
+                batches[:] = [b for b in batches if b]
+            repair = bool(active and not repairing and any(o.filled < o.size for o in active)
+                          and any(o.filled for o in active) and not forced)
+            active = []
+            if not forced and not repair and not events:
+                return
+            prior = {c: sum(q for d, q, _ in book.lots[c, 1 if n > 0 else -1] if d < day) for c, n in lots.items()}
+            pos = Inventory(base, base+net, lots, traded, today=tuple(today), prior_lots=prior)
+            args = dict(product=product, day=day, minute=t, index=index, price=price, quotes=quotes,
+                        profile=profile, group=group, cfg=cfg, **checks)
+            selected = ticket if repair else events
+            unavailable = {c for c, (_, v) in stream[t].items() if pd.isna(v) or v <= 0} if t else set()
+            result = plan(p, pos, selected, repair=repair, allowed=permissions(selected, mapping),
+                          unavailable=unavailable, **args)
+            if repair and not result.rows and events:
+                repair = False
+                result = plan(p, pos, events, allowed=permissions(events, mapping), **args)
+            target = lots.copy()
+            shares = base+net
+            for _, _, code, side, qty, *_ in result.rows:
+                change = qty if side.startswith("买") else -qty
+                if code == etf:
+                    shares += change
+                else:
+                    target[code] = target.get(code, 0)+change
+            audit.append(dict(日期=day, 时间=t or "开盘前", 当前持仓=str(lots), ETF实仓=base+net,
+                              目标持仓=str(target), ETF目标=shares, ETF净调整=shares-base-net,
+                              处理=result.reason, 交易组=group if result.rows else None))
+            if result.rows:
+                frame = result.orders()
+                next_batches = schedule(frame, mapping, cfg)
+                active = [o for batch in next_batches for o in batch]
+                if not repair:
+                    ticket = events
+                repairing = repair
+                filled_etf = len(today)
+                batches.extend(next_batches)
+                instructions.extend(result.rows)
+                group += frame.交易组.nunique()
+
+        step(None)
+        book.session(day, stream, batches, step)
+        if base is None:
+            raise ValueError("无有效底仓价格")
+        orders.extend(o.record() for b in batches for o in b)
+        for code, (_, _, stage) in stages.items():
+            if stage == "到期日" and book.net(code):
+                raise ValueError(f"{day} {code} 到期未清 {book.net(code)} 手")
+        if any(s[2] == "到期日" for s in stages.values()) and not any(book.net(c) for c in stages) and book.net(etf):
+            raise ValueError(f"{day} 到期未清 ETF {book.net(etf)} 份")
+        holdings.append(dict(日期=day, ETF底仓=base, ETF实仓=base+book.net(etf), ETF偏离=book.net(etf),
+                             实际持仓=str({c: book.net(c) for c in stages if book.net(c)}),
+                             临期阶段="日历不足" if any(s[2] == "日历不足" for s in stages.values()) else str(stages),
+                             临期未清=any(pre and book.net(c) for c, (pre, _, _) in stages.items())))
+    frame = pd.DataFrame(instructions, columns=COLUMNS)
+    out = results(book, orders, normalize_signals(frame) if len(frame) else frame)
+    out.update(组合=pd.DataFrame(holdings), 初步信号=data, 决策=pd.DataFrame(audit))
+    out["参数"] = out["参数"].assign(**{"交易_"+k: v for k, v in vars(p).items()})
+    out["参数"] = out["参数"].assign(**data.attrs)
+    out["参数"] = out["参数"].assign(版本="v1", 开始日=first, 结束日=last, 行数=len(frame),
+                                   组数=len(frame[["日期", "交易组"]].drop_duplicates()),
+                                   委托手数=frame.loc[frame.标的.ne(etf), "数量"].sum(),
+                                   委托份额=frame.loc[frame.标的.eq(etf), "数量"].sum())
+    return out

@@ -173,6 +173,14 @@ def run_intents(root, data, policy=Policy(), settings=None, *, through=None, pro
     last = through or signals.日期.iloc[-1]
     if last < signals.日期.iloc[-1]:
         raise ValueError("估值结束日早于末条初步信号")
+    if (len(signals.columns) > 5 or not signals.期货.str.endswith("00").all()
+            or any(getattr(policy, k) != getattr(Policy(), k) for k in
+                   ("follow", "roll", "reversal", "long_limit", "short_limit", "forbid_mixed",
+                    "min_net", "cooldown", "daily_count", "daily_ratio"))):
+        from .trading.simulate import simulate
+        if sell_signals is not None:
+            raise ValueError("旧版双侧脚本请沿用原交易参数或改用新版阶梯脚本")
+        return simulate(root, signals, last, policy, settings, progress)
     return run_strategy(root, signals.日期.iloc[0], last, None, policy, settings,
                         progress=progress, imported=signals, sell_signals=sell_signals)
 

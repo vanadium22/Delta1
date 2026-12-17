@@ -11,6 +11,8 @@ from .basis import PRODUCTS
 from .strategy import BatchStrategy, Strategy, run_intents
 from .strategy_runner import BATCH, available, run_saved
 from .strategy_ui import Panel, PolicyForm, display, show, table
+from .plugins.forms import PluginForm, toolbar
+from .plugins.runner import generate_plugin, metadata
 from .signals import EXAMPLE, normalize_signals, write_signals, ratio
 
 
@@ -39,6 +41,7 @@ class BacktestPanel(Panel):
         self.result, self.inputs = {}, {}
         self.kind, self.data = None, pd.DataFrame()
         self.sync, self.fast = tk.BooleanVar(), tk.BooleanVar()
+        self.roll_mode = tk.StringVar(value="独立")
         self.end = tk.StringVar()
         ttk.Style(self).configure("Run.Primary.TButton", padding=(17, 11),
                                   font=("Microsoft YaHei UI", 12, "bold"))
@@ -71,6 +74,9 @@ class BacktestPanel(Panel):
         ttk.Label(row, textvariable=self.context, wraplength=410).pack(side="left", padx=6)
         self.preview = table(page)
         self.settings()
+        for var in [*self.policy.fields.values(), self.policy.add, *self.inputs.values(),
+                    self.sync, self.fast, self.end, self.roll_mode]:
+            var.trace_add("write", self.invalidate)
         self.summary = tk.StringVar()
         plot = self.pages["净值"]
         for page in (plot, self.pages["绩效"]):
@@ -83,6 +89,15 @@ class BacktestPanel(Panel):
         self.grid_view = table(self.grid_page)
         self.navigation()
         self.enable()
+
+    def invalidate(self, *_):
+        if self.result:
+            self.result = {}
+            self.summary.set("")
+            self.canvas.delete("all")
+            self.navigation()
+            self.enable()
+            self.notice.set("参数已更改，请重新运行。")
 
     def build_picker(self, parent):
         box = ttk.Frame(parent)
@@ -112,6 +127,7 @@ class BacktestPanel(Panel):
             self.controls.append(field)
             var.trace_add("write", self.changed)
         self.extra = ttk.Frame(self.config_box)
+        self.plugin = PluginForm(self.config_box, self.changed)
         self.batch_vars = {}
         for i, (key, title, default) in enumerate((
                 ("sell_entry", "卖开分位", "85"), ("sell_exit", "卖平分位", "20"),
@@ -129,6 +145,13 @@ class BacktestPanel(Panel):
 
     def choose(self, event=None):
         self.config_box.pack(after=self.config_anchor, fill="x")
+        self.plugin.select(self.picker.get())
+        self.plugin.grid(row=3, columnspan=6, sticky="w")
+        for w in self.controls[4:7]+[self.labels[k] for k in ("window", "entry", "exit")]:
+            if self.plugin.fields:
+                w.grid_remove()
+            else:
+                w.grid()
         staged = self.picker.get() in BATCH
         self.policy.batch_mode(staged)
         self.labels["entry"].configure(text="买开分位" if staged else "低分位")
@@ -161,7 +184,17 @@ class BacktestPanel(Panel):
         ttk.Label(row, text="估值至（选填 YYYY-MM-DD）").pack(side="left")
         ttk.Entry(row, width=12, textvariable=self.end).pack(side="left")
         self.policy = PolicyForm(params)
+        def groups():
+            items = {"交易": dict(self.policy.fields, add=self.policy.add),
+                     "费用": dict(self.inputs, sync=self.sync, fast=self.fast)}
+            if self.picker.get() and self.plugin.fields:
+                items["策略/"+self.picker.get()] = self.plugin.fields
+            return items
+        toolbar(row, groups)
         self.direct_fields = ttk.Frame(params)
+        ttk.Label(self.direct_fields, text="回放换月方式").grid(row=1, column=0)
+        ttk.Combobox(self.direct_fields, textvariable=self.roll_mode, state="readonly",
+                     values=["独立", "同步", "先平后开", "先开后平"]).grid(row=1, column=1)
         defaults = Settings()
         for i, (key, label, scale) in enumerate(PARAMETERS):
             page = self.direct_fields if i < 2 else self.pages["费用"]
@@ -264,7 +297,9 @@ class BacktestPanel(Panel):
         policy = self.policy.values() if joint else None
         if name:
             v = {k: field.get().strip() for k, field in self.config_vars.items()}
-            if name in BATCH:
+            if metadata(name):
+                config = self.plugin.values()
+            elif name in BATCH:
                 extra = {k: field.get().strip() for k, field in self.batch_vars.items()}
                 config = BatchStrategy(v["product"], int(v["window"]), float(v["entry"]),
                                        float(v["exit"]), extra["start"], extra["end"],
@@ -275,7 +310,8 @@ class BacktestPanel(Panel):
         options = {k: int(self.inputs[k].get()) if scale == 1 else
                    ratio(self.inputs[k].get().strip()+"%") if scale == 100 else float(self.inputs[k].get())/scale
                    for k, _, scale in PARAMETERS if not joint or k not in ("quota", "share_unit")}
-        cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get())
+        cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get(),
+                       roll_mode=policy.roll if joint else self.roll_mode.get())
         root, end, data = self.root_path(), self.end.get().strip(), self.data
         self.output = root
         self.result = {}
@@ -287,6 +323,9 @@ class BacktestPanel(Panel):
             field.state(["disabled"])
 
         def task(report):
+            if name and isinstance(config, dict):
+                signals = generate_plugin(root, name, v["product"], v["first"], v["last"], config)
+                return run_intents(root, signals, policy, cfg, through=end, progress=report)
             if name:
                 return run_saved(root, name, v["first"], v["last"], config, policy, cfg, end, report)
             if joint:

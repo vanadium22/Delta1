@@ -1,0 +1,1 @@
+"""Trusted local strategy adapters."""

@@ -124,16 +124,16 @@ INTENT_COLUMNS = "日期 时间 期货 ETF 信号".split()
 
 
 def normalize_intents(frame):
-    if list(frame.columns) != INTENT_COLUMNS or frame.empty:
+    if list(frame.columns[:5]) != INTENT_COLUMNS or frame.empty or not frame.columns.is_unique:
         raise ValueError("初步信号须含日期、时间、期货、ETF、信号五列及至少一行")
     data = frame.copy()
     data["日期"] = data.日期.map(lambda d: date.fromisoformat(str(
         d.date() if isinstance(d, datetime) else d)).isoformat())
     data["时间"] = data.时间.map(minute)
     pair = str(data.期货.iloc[0])
-    if (pair[:2] not in PRODUCTS or pair != pair[:2]+"00" or not data.期货.eq(pair).all()
+    if (pair[:2] not in PRODUCTS or not data.期货.astype(str).str.fullmatch(pair[:2]+r"(?:0[0-3]|[0-9]{2}(?:0[1-9]|1[0-2]))").all()
             or not data.ETF.astype(str).eq(PRODUCTS[pair[:2]][1][:6]).all()):
-        raise ValueError("每次仅接受一个 00 合约与匹配的 ETF")
+        raise ValueError("每次仅接受同品种 00–03 或实际合约与匹配的 ETF")
     data["期货"] = data.期货.astype(str)
     data["ETF"] = data.ETF.astype(str)
     raw = data.信号.replace({"": None, "NaN": None, "nan": None})
@@ -141,8 +141,13 @@ def normalize_intents(frame):
     if (raw.notna() & ~values.isin([-1, 0, 1])).any():
         raise ValueError("初步信号只允许 -1、0、1 或空值")
     data["信号"] = values.astype(float)
-    if data.duplicated(["日期", "时间"]).any():
-        raise ValueError("同一决策分钟不能重复")
+    for col in ("目标仓位", "本次比例", "分配比例", "预期收益"):
+        if col in data:
+            data[col] = pd.to_numeric(data[col].replace("", None), errors="raise")
+            if col != "预期收益" and not data[col].dropna().between(0, 1).all():
+                raise ValueError(f"{col} 应为 0 至 1 的小数")
+    if data.duplicated(["日期", "时间", "期货"]).any():
+        raise ValueError("同一决策分钟合约不能重复")
     return data.sort_values(["日期", "时间"], ignore_index=True)
 
 
@@ -169,6 +174,6 @@ def read_inputs(paths):
     if any(list(f) != columns or f.empty for f in frames):
         raise ValueError("请分别导入同一种格式的非空文件")
     data = pd.concat(frames, ignore_index=True)
-    if columns == INTENT_COLUMNS:
+    if columns[:5] == INTENT_COLUMNS:
         return "初步信号", normalize_intents(data)
     return "指令", replay_inputs(data)

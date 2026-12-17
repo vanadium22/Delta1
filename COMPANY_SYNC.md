@@ -18,7 +18,7 @@
 | basis_trade_ledger | 基差记账、今日成交和敞口、指数实际持仓、ETF 融券额度、逐笔基差、对冲数量及估值 | [台账交接](basis_trade_ledger/PROJECT_HANDOFF.md) |
 | index_tracking_error | 本地浏览器、Excel 导入、指数跟踪误差和目标篮子 | [跟踪误差交接](index_tracking_error/PROJECT_HANDOFF.md) |
 | index_strategy | 历史 / 实时采集与兼容桌面工具 | [采集接口](index_strategy/instant_dld/README.md) |
-| minute_etf_basis | 独立 Windows App，月度下载、断点补缺、离线走势、每日指令 v1、双腿成交量、00 分位信号、持仓决策与两种回测入口 | [分钟基差交接](minute_etf_basis/PROJECT_HANDOFF.md) |
+| minute_etf_basis | 独立 Windows App，月度下载、断点补缺、离线走势、每日指令 v1、双腿成交量、00 分位及多合约策略、持仓决策与两种回测入口 | [业务说明](minute_etf_basis/分钟基差业务与开发说明.md) · [分钟基差交接](minute_etf_basis/PROJECT_HANDOFF.md) |
 | shared_data | 公共目录、数据登记与原有迁移 | [公共数据说明](SHARED_DATA.md) |
 
 ## 最近发布

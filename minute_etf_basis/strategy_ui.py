@@ -1,5 +1,6 @@
 """Offline adapters shared by the three desktop workspaces."""
 from queue import Queue, Empty
+import json
 from threading import Thread
 from tkinter import ttk, filedialog
 import tkinter as tk
@@ -9,6 +10,11 @@ import pandas as pd
 from .app_settings import local_path, output_directory
 from .basis import PRODUCTS
 from .decision import Policy
+from .plugins.forms import OPTIONS, PluginForm, advanced, policy_args
+from .plugins.runner import generate_plugin, metadata
+from .strategy_runner import available
+from .trading.portfolio import Inventory
+from .trading.simulate import point
 from .signals import read_inputs, read_table, write_signals, ratio
 from .strategy import Strategy, generate, SNAPSHOT, snapshot, decide_at
 
@@ -87,6 +93,9 @@ class PolicyForm(ttk.Frame):
         for key in ("open", "close"):
             self.fields[key].trace_add("write", duration_labels)
         self.add = tk.BooleanVar(value=True)
+        for key, value in OPTIONS.items():
+            self.fields[key] = tk.StringVar(value=value[0] if isinstance(value, list) else value)
+        ttk.Button(self, text="多合约、频率与方案", command=lambda: advanced(self)).grid(row=11, columnspan=4)
         ttk.Checkbutton(self, text="允许同向加仓", variable=self.add).grid(row=8, column=2, columnspan=2)
         ttk.Label(self, wraplength=510, text="买基差＝买 ETF、卖期货（−1），卖基差＝卖 ETF、买期货（1）。"
                   "0–100 只卖，100–200 只买，100–100 禁开。\nTWAP 用历史量估时，历史不足或仅期货才用备用分钟。GPercent 用固定执行分钟。").grid(row=10, column=0, columnspan=4, sticky="w")
@@ -120,7 +129,7 @@ class PolicyForm(ttk.Frame):
         v = {k: f.get().strip() for k, f in self.fields.items()}
         if self.staged:
             v.update(amount="", lots="", fraction="100", reduce="100")
-        return Policy(initial_cash=float(v["cash"] or 10000)*10000,
+        return Policy(**policy_args(self.fields), initial_cash=float(v["cash"] or 10000)*10000,
                         initial_shares=int(v["shares"]) if v["shares"] else None,
                         order_cash=float(v["amount"] or 10000)*10000, lots=int(v["lots"]) if v["lots"] else None,
                         fraction=ratio(v["fraction"]+"%"), reduce=ratio(v["reduce"]+"%"), add=self.add.get(),
@@ -228,10 +237,21 @@ class InitialPanel(Panel):
         self.button("导出初步信号", lambda: self.save("初步信号", self.data))
         self.button("导出分位", lambda: self.save("分位", self.lines))
         self.enable()
-        self.notice.set("连续 00 分位策略 · 日期格式 YYYY-MM-DD，请提前准备历史窗口行情。")
+        self.notice.set("日期格式 YYYY-MM-DD，先准备历史窗口行情。新版脚本可自行指定合约。")
+        controls = ttk.Frame(self)
+        controls.pack(fill="x")
+        self.picker = ttk.Combobox(controls, state="readonly", width=25)
+        self.picker.set("原有 00 分位策略")
+        self.picker.configure(postcommand=self.refresh)
+        self.picker.pack(side="left")
+        self.picker.bind("<<ComboboxSelected>>", self.choose)
+        self.button("导入初步信号", self.load, bar=controls)
         form = ttk.Frame(self)
         form.pack(fill="x")
-        pairs = [key+"00 / "+value[1][:6] for key, value in PRODUCTS.items()]
+        pairs = [key+" / "+value[1][:6] for key, value in PRODUCTS.items()]
+        self.plugin = PluginForm(self, self.invalidate)
+        self.plugin.pack(fill="x")
+        self.form = form
         self.fields = editor(form, [
             (("pair", "组合", pairs), ("spot", "年化口径", ["指数", "ETF 折算"]), ("window", "窗口（日）", "60")),
             (("first", "起始日", ""), ("last", "结束日", ""), ("entry", "开仓分位", "15")),
@@ -248,25 +268,80 @@ class InitialPanel(Panel):
             tabs.add(page, text=title)
             self.views.append(table(page))
 
+        self.chart = tk.Canvas(tabs, background="white")
+        tabs.add(self.chart, text="指标与信号")
+        self.chart.bind("<Configure>", self.draw)
+
+    def refresh(self):
+        names = ["原有 00 分位策略"]
+        for name in available():
+            try:
+                if metadata(name):
+                    names.append(name)
+            except (ValueError, SyntaxError) as exc:
+                self.notice.set(f"{name} · {exc}")
+        self.picker.configure(values=names)
+
+    def choose(self, *_):
+        self.invalidate()
+        self.plugin.select(None if self.picker.get() == "原有 00 分位策略" else self.picker.get())
+        for w in self.form.winfo_children():
+            info = w.grid_info()
+            if not info:
+                w.grid()
+                info = w.grid_info()
+            if self.plugin.name and (int(info["row"]), int(info["column"])//2) not in ((0, 0), (1, 0), (1, 1)):
+                w.grid_remove()
+
+    def receive(self, kind, data):
+        if kind != "初步信号":
+            raise ValueError("请导入初步信号")
+        self.ready((data, data))
+
+    def draw(self, *_):
+        c = self.chart
+        c.delete("all")
+        if self.data.empty:
+            return
+        series = pd.to_numeric(self.data.get("指标", self.data.信号), errors="coerce").reset_index(drop=True)
+        lo, hi = series.min(), series.max()
+        last = None
+        step = max(1, len(series)//max(1, c.winfo_width()*2))
+        for i, val in series.iloc[::step].items():
+            if pd.isna(val):
+                last = None
+                continue
+            x = 15+(c.winfo_width()-30)*i/max(1, len(series)-1)
+            y = 15+(c.winfo_height()-30)*(hi-val)/(hi-lo or 1)
+            if last:
+                c.create_line(*last, x, y, fill="#29718e")
+            last = x, y
+            flag = self.data.信号.iloc[i]
+            if pd.notna(flag):
+                c.create_oval(x-3, y-3, x+3, y+3, fill={1:"#bd452f", -1:"#168256", 0:"#7050a4"}[flag])
+
     def invalidate(self, *_):
         self.revision += 1
         if not self.data.empty:
             self.data = pd.DataFrame()
+            self.chart.delete("all")
             for view in self.views:
                 show(view, self.data)
             self.enable()
             self.notice.set("参数已更改，请重新生成初步信号。")
 
     def enable(self):
-        for b in self.buttons[1:]:
+        for b in self.buttons[1:5]:
             b.configure(state="disabled" if self.data.empty else "normal")
 
     def run(self):
         v = {k: f.get().strip() for k, f in self.fields.items()}
-        strategy = Strategy(v["pair"][:2], "index" if v["spot"] == "指数" else "etf",
-                            int(v["window"]), float(v["entry"]), float(v["exit"]))
+        strategy = (Strategy(v["pair"][:2]) if self.plugin.name else
+                    Strategy(v["pair"][:2], "index" if v["spot"] == "指数" else "etf",
+                             int(v["window"]), float(v["entry"]), float(v["exit"])))
         root = self.root_path()
         self.data = pd.DataFrame()
+        self.chart.delete("all")
         for view in self.views:
             show(view, self.data)
         revision = self.revision
@@ -277,16 +352,24 @@ class InitialPanel(Panel):
             else:
                 self.notice.set("参数已更改，请重新生成初步信号。")
 
-        self.start(lambda _: generate(root, v["first"], v["last"], strategy), ready)
+        name, params = self.plugin.name, self.plugin.values()
+        def task(_):
+            if not name:
+                return generate(root, v["first"], v["last"], strategy)
+            frame = generate_plugin(root, name, strategy.product, v["first"], v["last"], params)
+            return frame, frame
+        self.start(task, ready)
 
     def ready(self, result):
         self.data, self.lines = result
         events = self.data.dropna(subset=["信号"])
         show(self.views[0], events)
         show(self.views[1], self.lines)
-        warning = "历史不足，未计算阈值。" if self.lines.样本数.eq(0).all() else ""
-        self.notice.set(f"{self.data.期货.iloc[0]} · {len(events)} 次触发，预览前 2,000 行。"
-                        f"发送和导出含全部 {len(self.data)} 分钟。{warning}")
+        self.draw()
+        warning = "历史不足，未计算阈值。" if "样本数" in self.lines and self.lines.样本数.eq(0).all() else ""
+        counts = events.信号.value_counts()
+        self.notice.set(f"买基差 {counts.get(-1, 0)} 行，卖基差 {counts.get(1, 0)} 行，减平 {counts.get(0, 0)} 行。"
+                        f"预览前 2,000 行，导出共 {len(self.data)} 行。{warning}")
         self.enable()
 
 
@@ -362,13 +445,14 @@ class TradePanel(Panel):
 
     def select_day(self, event=None):
         self.rows = self.data.loc[self.data.日期.eq(self.day.get())].set_index("时间", drop=False)
-        self.minute.configure(values=list(self.rows.index))
+        self.minute.configure(values=list(self.rows.index.unique()))
         events = self.rows.dropna(subset=["信号"])
         self.minute.set((events if len(events) else self.rows).index[0])
         self.select_minute()
 
     def select_minute(self, event=None):
-        row = self.rows.loc[self.minute.get()]
+        self.multi_snapshot = None
+        row = self.rows.loc[[self.minute.get()]].iloc[0]
         self.notice.set("请填写所选分钟的持仓快照。切换时点会清空原快照。")
         self.event.set(f"{row.期货} / {row.ETF} · 信号 {display('信号', row.信号)}")
         for k, var in self.fields.items():
@@ -379,16 +463,19 @@ class TradePanel(Panel):
         path = filedialog.askopenfilename(filetypes=[("持仓快照", "*.csv *.xlsx")])
         if path:
             data = read_table(path)
-            snapshot(data)
-            for k, v in data.iloc[0].items():
+            for _, part in data.groupby(data.index):
+                snapshot(part[SNAPSHOT])
+            for k, v in data[SNAPSHOT].iloc[0].items():
                 self.fields[k].set(str(v))
+            self.multi_snapshot = data if len(data) > 1 or len(data.columns) > len(SNAPSHOT) else None
             self.notice.set("快照已载入，请确认与所选分钟一致。")
 
     def run(self):
         self.invalidate()
         frame = pd.DataFrame([{k: v.get() for k, v in self.fields.items()}])
         contract, pos = snapshot(frame)
-        row = self.rows.loc[self.minute.get()]
+        rows = self.rows.loc[[self.minute.get()]]
+        row = rows.iloc[0]
         root, policy, revision = self.root_path(), self.policy.values(), self.revision
 
         def ready(decision):
@@ -401,4 +488,24 @@ class TradePanel(Panel):
             self.notice.set(f"{row.日期} {row.时间} · {decision.reason} · {len(self.orders)} 条指令。"
                             "直接回测从空仓开始，不带入持仓快照。")
 
-        self.start(lambda _: decide_at(root, row, policy, contract, pos), ready)
+        if (self.multi_snapshot is not None or len(rows.columns) > 5 or not rows.期货.str.endswith("00").all()
+                or any(getattr(policy, k) != getattr(Policy(), k) for k in policy_args(self.policy.fields))):
+            data = self.multi_snapshot if self.multi_snapshot is not None else frame
+            if self.multi_snapshot is not None and any(str(data.iloc[0][k]) != frame.iloc[0][k] for k in SNAPSHOT):
+                raise ValueError("多行快照已修改，请更新文件后重新导入，以保持各行一致")
+            positions = [snapshot(data.loc[[i], SNAPSHOT]) for i in data.index]
+            lots = {c: v.futures for c, v in positions}
+            if len(lots) != len(data) or any((v.base, v.shares, v.traded) != (pos.base, pos.shares, pos.traded)
+                                           for _, v in positions):
+                raise ValueError("请核对重复合约及共享 ETF 快照")
+            info = data.iloc[0]
+            working = json.loads(info.get("委托明细", "") or "[]")
+            completed = json.loads(info.get("档位已成交份额", "") or "{}")
+            prior = (dict(zip(data.实际合约, data.昨仓手数.astype(int))) if "昨仓手数" in data else None)
+            inv = Inventory(pos.base, pos.shares, lots, pos.traded,
+                            int(data.可用份额.iloc[0]) if "可用份额" in data else None,
+                            any(v.pending for _, v in positions) and not working,
+                            prior_lots=prior, progress=completed, working=tuple(working))
+            self.start(lambda _: point(root, rows, policy, inv), ready)
+        else:
+            self.start(lambda _: decide_at(root, row, policy, contract, pos), ready)
