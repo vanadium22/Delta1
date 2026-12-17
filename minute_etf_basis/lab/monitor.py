@@ -6,7 +6,8 @@ from tkinter.scrolledtext import ScrolledText
 from time import monotonic
 
 from . import experiment as lab
-from .feedback import counts, rank, score
+from .feedback import annual_text, counts, rank, score
+from ..backtest import annualized
 from .provider import system_prompt
 
 
@@ -56,14 +57,21 @@ def overview(state, seconds):
         f"最近响应 {state.get('最近响应','—')}    最近有效回测 {state.get('最近有效','—')}", *alerts])
 
 
+def history_lines(state):
+    days = next((t["验证"].get("交易日") for t in state["试验"] if "验证" in t), None)
+    rounds = state.get("轮报", [])
+    return {"历史年化": [r["历史年化"] if "历史年化" in r else annualized(r.get("历史收益"), days) for r in rounds],
+            "历史评分": [r["历史评分"] for r in rounds]}
+
+
 def ranking(state):
-    lines = ["全局验证排名  ·  收益减最大回撤，含待优化方案"]
+    lines = ["全局验证排名  ·  累计收益减最大回撤，含待优化方案。年化按 252 交易日复合"]
     if state.get("锁定编号"):
         lines.append(f"锁定 #{state['锁定编号']}  {state['状态']}  {'、'.join(state.get('终检原因',[]))}")
     for i,t in enumerate(rank(state["试验"])[:state["配置"].get("保留数",3)],1):
         m = t["验证"]
         lines.append(f"{i}   #{t.get('编号','—')} 第{t['轮次']}轮 {t['规则']['factor']}  "
-                     f"收益 {m['收益']:.3%}  回撤 {m['回撤']:.3%}  评分 {score(t):.3%}  {t['状态']}")
+                     f"年化 {annual_text(m)}  累计 {m['收益']:.3%}  回撤 {m['回撤']:.3%}  评分 {score(t):.3%}  {t['状态']}")
     for r in reversed(state.get("轮报", [])):
         c = r["统计"]
         rates = "  ".join(f"{k} {c[k]/c['生成']:.1%}" if c["生成"] else f"{k} —" for k in ("有效","重复","失败"))
@@ -71,7 +79,7 @@ def ranking(state):
         lines += ["", f"第{r['轮次']}轮  {r['方向']}  {rates}  较上轮 {delta}  {r['提醒']}"]
         for idx in r["排名"][:3]:
             t = state["试验"][idx-1]
-            lines.append(f"  #{idx} {t['规则']['factor']} 评分 {score(t):.3%}  {t.get('原因') or t['状态']}")
+            lines.append(f"  #{idx} {t['规则']['factor']} 年化 {annual_text(t['验证'])} 评分 {score(t):.3%}  {t.get('原因') or t['状态']}")
         lines.append("下一步  "+r["计划"])
     return "\n".join(lines)
 
@@ -147,7 +155,7 @@ class Monitor(tk.Toplevel):
                 text = "磁盘记录为运行中，本窗口未连接到执行线程。"
             self.phase.configure(text=text)
             display(self.log, "\n".join(self.ctrl.events if live else s.get("日志",[])), True)
-            curve(self.canvas,{k:[r[k] for r in s.get("轮报",[])] for k in ("历史收益","历史评分")},"历轮验证最高值")
+            curve(self.canvas, history_lines(s),"历轮验证最高值")
         except (OSError, ValueError) as exc:
             self.phase.configure(text=str(exc))
         finally:

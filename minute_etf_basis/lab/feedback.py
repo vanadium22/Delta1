@@ -2,14 +2,28 @@
 import json
 import math
 
+from ..backtest import annualized
 from .rules import DEFAULT, HOLD, OPTIONS, validate
 
 LONG_ONLY = "只卖ETF买期货"
 
 DIRECTIONS = ("综合", "基差择时", "跨期限选约", "仓位调整", "波动过滤", "速度趋势", "均线偏离", LONG_ONLY)
 DEFAULTS = {"候选数": 6, "保留数": 3, "探索%": 50, "并行": 2, "Token预算": 0, "停滞轮数": 4}
-FIELDS = ("收益", "回撤", "夏普", "成交笔数", "成交日", "开仓信号", "退出信号", "指令行",
+FIELDS = ("交易日", "收益", "回撤", "夏普", "成交笔数", "成交日", "开仓信号", "退出信号", "指令行",
           "完整周期", "周期胜率", "盈亏比", "平均占用率", "平均ETF偏离率", "费用率", "滑点率")
+
+
+def annual(m):
+    if not m:
+        return None
+    if "年化收益" in m:
+        return m["年化收益"]
+    return annualized(m.get("收益"), m.get("交易日") or len(m.get("净值", [])))
+
+
+def annual_text(m):
+    value = annual(m)
+    return "—" if value is None else f"{value:.3%}"
 
 
 def statistics(out):
@@ -74,7 +88,7 @@ def counts(rows):
 
 
 def number(x):
-    return round(x, 7) if type(x) in (int, float) and math.isfinite(x) else None
+    return round(float(x), 7) if isinstance(x, (int, float)) and math.isfinite(x) else None
 
 
 def public_feedback(trial):
@@ -92,6 +106,7 @@ def public_feedback(trial):
         if name in trial:
             s = trial[name]
             part = data[name] = {k: number(s[k]) for k in FIELDS if k in s}
+            part["年化收益"] = number(annual(s))
             part["限制"] = {k: number(v) for k, v in s.get("决策摘要", {}).items() if k in safe_reasons}
             part["分组已实现"] = {
                 k if k in ("上午", "下午") else f"合约{i}": [number(n), number(r)]
@@ -161,7 +176,7 @@ def prompt(state, review=False, count=None):
             info["当月持有参数"] = HOLD
     else:
         info["选项"] = dict(OPTIONS, factor=[v for v in OPTIONS["factor"] if v != "当月持有"])
-    return ("days 为1至最大窗口的整数。收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
+    return ("days 为1至最大窗口的整数。年化收益按252交易日复合，收益字段为区间累计值，收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
             "时段按成交分钟，合约按匿名顺序，仅供归因。敏感性依次为字段、原值、新值、验证评分差。"
             +json.dumps(info, ensure_ascii=False, allow_nan=False))
 

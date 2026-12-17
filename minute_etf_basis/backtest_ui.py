@@ -343,7 +343,7 @@ class BacktestPanel(Panel):
             show(self.preview, self.data)
         stats = result["绩效"].iloc[0]
         self.summary.set("    ".join(f"{k.replace('额度', '底仓').replace('实际', '峰值占用')} {display(k, stats[k])}" for k in
-                         ("净损益", "额度累计收益率", "实际累计收益率", "额度最大回撤", "实际最大回撤", "周期胜率")))
+                         ("净损益", "额度年化收益率", "实际年化收益率", "额度最大回撤", "实际最大回撤", "周期胜率")))
         self.draw()
         self.navigation()
         self.enable()

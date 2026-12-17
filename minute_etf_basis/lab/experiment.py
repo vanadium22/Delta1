@@ -21,7 +21,7 @@ from ..sessions import interval_info, resolve
 from ..signals import normalize_intents
 from ..trading.simulate import history, simulate
 from .rules import DEFAULT, HOLD, features, signals, validate
-from .feedback import (DEFAULTS, LONG_ONLY, counts, decode_batch, objective, prompt, public_feedback,
+from .feedback import (DEFAULTS, LONG_ONLY, annual, annual_text, counts, decode_batch, objective, prompt, public_feedback,
                        rank, reasons, score, sensitivity, statistics)
 from dashboard.marketdata.bars import _writer_lock
 
@@ -63,7 +63,9 @@ def metrics(out):
     d, trades = out["每日"], out["成交"]
     r = d.额度收益率
     vol = r.std()
-    return dict(**statistics(out), 收益=float(d.额度净值.iloc[-1]-1), 回撤=float(d.额度回撤.max()),
+    performance = out["绩效"].iloc[0]
+    return dict(**statistics(out), 年化收益=performance.额度年化收益率, 峰值口径年化收益=performance.实际年化收益率,
+                收益=float(d.额度净值.iloc[-1]-1), 回撤=float(d.额度回撤.max()),
                 ETF损益=float(d.ETF损益.sum()), 期货损益=float(d.期货损益.sum()),
                 平均峰值占用=float(d.最大占用.mean()), 峰值口径收益=float(d.实际净值.iloc[-1]-1),
                 夏普=float(r.mean()/vol*252**.5) if vol > 1e-12 else None,
@@ -95,13 +97,13 @@ def summary(state):
     cfg = state["配置"]
     lines = ["# 分钟基差自动研究", "", f"**{state['状态']}**　{cfg['品种']} · {cfg['方向']}。"
              f"共记录 {len(state.get('轮报',state['试验']))} 轮，模型调用 {state['调用']} 次，已报告 {state['tokens']} tokens。",
-             "", "仅为历史模拟，筛选门槛不代表未来有效。每段独立从中性仓开始。", ""]
+             "", "仅为历史模拟，筛选门槛不代表未来有效。每段独立从中性仓开始。按全部样本交易日复合年化（252 日），短期折算不代表未来收益。评分仍为验证累计收益减最大回撤。", ""]
     for k, (a, b) in state["区间"].items():
         lines.append(f"- {k}　{a} 至 {b}")
-    lines.extend(["", "| 轮次 | 状态 | 训练收益 | 验证收益 | 验证回撤 | 规则 |", "|---|---|---|---|---|---|"])
+    lines.extend(["", "| 轮次 | 状态 | 训练年化 | 验证年化 | 验证回撤 | 规则 |", "|---|---|---|---|---|---|"])
     for t in state["试验"]:
         train, valid = t.get("训练"), t.get("验证")
-        values = [f"{m[k]:.3%}" if m else "—" for m, k in [(train,"收益"), (valid,"收益"), (valid,"回撤")]]
+        values = [annual_text(train), annual_text(valid), f"{valid['回撤']:.3%}" if valid else "—"]
         lines.append("| "+" | ".join([str(t["轮次"])+" #"+str(t.get("编号","—")), t["状态"], *values,
                                       json.dumps(t.get("规则"), ensure_ascii=False)])+" |")
     if "留出" in state:
@@ -110,17 +112,19 @@ def summary(state):
             if k not in state:
                 continue
             m = state[k]
-            lines.append(f"- {k}　收益 {m['收益']:.3%}，回撤 {m['回撤']:.3%}，成交 {m['成交日']} 日，"
+            lines.append(f"- {k}　年化 {annual_text(m)}，累计 {m['收益']:.3%}，回撤 {m['回撤']:.3%}，成交 {m['成交日']} 日，"
                          f"净损益 {m['净损益']:,.2f} 元，费用及滑点 {m['费用滑点']:,.2f} 元。")
         lines.extend(["", "压力情形将两腿滑点同时加倍。下表只使用验证段，每次只改变一项设置。",
-                      "", "| 验证对照 | 收益 | 回撤 | 峰值名义占用（元） |", "|---|---|---|---|"])
+                      "", "| 验证对照 | 年化收益 | 回撤 | 峰值名义占用（元） |", "|---|---|---|---|"])
         for k, m in state.get("对照", {}).items():
-            lines.append(f"| {k} | {m['收益']:.3%} | {m['回撤']:.3%} | {m['峰值占用']:,.0f} |")
+            lines.append(f"| {k} | {annual_text(m)} | {m['回撤']:.3%} | {m['峰值占用']:,.0f} |")
     if state.get("对照"):
         base = state["对照"]["锁定规则"]
         for label, m in state["对照"].items():
             if label != "锁定规则":
-                lines.append(f"\n验证改为{label}，收益变化 {m['收益']-base['收益']:+.3%}，"
+                a, b = annual(m), annual(base)
+                delta = "—" if a is None or b is None else f"{100*(a-b):+.3f} 个百分点"
+                lines.append(f"\n验证改为{label}，年化收益变化 {delta}，"
                              f"回撤变化 {m['回撤']-base['回撤']:+.3%}。")
     lines.extend(round_text(state))
     lines.extend(["", "## WorkBuddy 复核", "",
@@ -466,6 +470,7 @@ def finish_round(state, n, direction, limit):
     state["排行榜"] = [t["编号"] for t in all_best[:keep]]
     history.append(dict(轮次=n, 方向=direction, 统计=count, 提醒="，".join(alerts), 计划=plan,
                         排名=[t["编号"] for t in top[:keep]], 本轮评分=best, 历史评分=record,
+                        历史年化=max((v for t in all_best if (v := annual(t["验证"])) is not None), default=None),
                         历史收益=max((t["验证"]["收益"] for t in all_best), default=None),
                         变化=best-previous if best is not None and previous is not None else None,
                         敏感性=sensitivity(batch)))
@@ -473,7 +478,7 @@ def finish_round(state, n, direction, limit):
 
 def round_text(state):
     lines = ["", "## 验证排名与逐轮诊断", "",
-             f"按验证收益减回撤排序，含未达标结果。全局编号 {state.get('排行榜', [])}。"
+             f"按验证累计收益减最大回撤排序，含未达标结果。全局编号 {state.get('排行榜', [])}。"
              f"锁定编号 {state.get('锁定编号','—')}。{'、'.join(state.get('终检原因', []))}。{state.get('结束原因','')}",
              "占用率为日峰值名义金额均值除额度。分组列为成交笔数与已实现扣费损益占额度比例，未分配浮盈。"]
     for r in state.get("轮报", []):
@@ -489,7 +494,7 @@ def round_text(state):
             for k in ("训练", "验证"):
                 if k in t:
                     m = t[k]
-                    lines.append(f"  {k}收益 {m['收益']:.3%}，回撤 {m['回撤']:.3%}，开仓信号 {m.get('开仓信号','—')}，"
+                    lines.append(f"  {k}年化 {annual_text(m)}，累计 {m['收益']:.3%}，回撤 {m['回撤']:.3%}，开仓信号 {m.get('开仓信号','—')}，"
                                  f"指令 {m.get('指令行','—')} 行，成交 {m['成交笔数']} 笔/{m['成交日']} 日，"
                                  f"平均占用率 {m.get('平均占用率','—')}，周期胜率 {m.get('周期胜率','—')}。")
             if t["编号"] in r["排名"]:

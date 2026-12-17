@@ -1,6 +1,7 @@
 """Offline simulation of explicit instructions. No connection or broker operations."""
 from collections import defaultdict, deque
 from datetime import date
+from math import expm1, isfinite, log1p
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -226,6 +227,16 @@ def run_backtest(source, root, settings=None, *, through=None, progress=None):
     return results(book, orders, signals)
 
 
+def annualized(total, days):
+    """Compound over all observed trading days, including flat and idle days."""
+    if not days or days < 1 or total is None or not isfinite(total) or total <= -1:
+        return None
+    try:
+        return expm1(log1p(total) * 252 / days)
+    except OverflowError:
+        return None
+
+
 def results(book, orders, signals):
     cfg = book.cfg
     daily = pd.DataFrame(book.daily)
@@ -233,9 +244,11 @@ def results(book, orders, signals):
              "滑点成本": book.slippage, "已平周期": len(book.cycles),
              "周期胜率": (sum(c["净损益"] > 0 for c in book.cycles)/len(book.cycles)
                           if book.cycles else None)}
-    for prefix in ("实际", "额度"):
+    stats["交易日"] = len(daily)
+    for prefix in ("额度", "实际"):
         nav = daily[prefix+"净值"] = (1+daily[prefix+"收益率"]).cumprod()
         drawdown = daily[prefix+"回撤"] = 1-nav/nav.cummax().clip(lower=1)
+        stats[prefix+"年化收益率"] = annualized(nav.iloc[-1]-1, len(daily)) if nav.min() > 0 else None
         stats[prefix+"累计收益率"] = nav.iloc[-1]-1
         stats[prefix+"最大回撤"] = drawdown.max()
     order_table = pd.DataFrame(orders, columns=(

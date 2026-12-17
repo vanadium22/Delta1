@@ -119,6 +119,10 @@ class LabTests(TestCase):
         self.assertEqual(result["tokens"], 146)
         self.assertTrue(all(len(r["排名"]) == 3 for r in result["轮报"]))
         self.assertIn("历史前三", prompts[-1][1])
+        self.assertIn("年化收益", prompts[-1][1])
+        report = path.with_suffix(".md").read_text(encoding="utf8")
+        for label in ("训练年化", "验证年化", "留出　年化", "压力　年化", "验证累计收益"):
+            self.assertIn(label, report)
         self.assertIn("滑点率", prompts[-1][1])
         self.assertNotIn("净损益", prompts[-1][1])
         self.assertEqual(result["前缀检查"], "一致")
@@ -365,3 +369,36 @@ class LabTests(TestCase):
         self.assertEqual(hold["规则"],rules.HOLD)
         self.assertEqual(hold["验证"]["开仓信号"],1)
         self.assertEqual(state["轮报"][0]["统计"]["有效"],3)
+
+    def test_annual_display_preserves_rank_and_old_records(self):
+        from ..backtest import annualized
+        from ..lab.feedback import annual, annual_text, rank
+        from ..lab.monitor import history_lines
+        self.assertAlmostEqual(annualized(.1,126),.21)
+        self.assertAlmostEqual(annualized(-.19,504),-.1)
+        self.assertEqual(annualized(0,10),0)
+        self.assertIsNone(annualized(.1,0))
+        self.assertIsNone(annualized(-1,5))
+        self.assertEqual(annual_text({}),"—")
+        a = dict(收益=.10, 回撤=.06, 交易日=126, 成交日=3)
+        b = dict(收益=.06, 回撤=.01, 交易日=126)
+        self.assertAlmostEqual(annual(a),.21)
+        rows = [dict(验证=a), dict(验证=b)]
+        self.assertEqual(rank(rows)[0]["验证"],b)
+        curve = history_lines(dict(试验=rows, 轮报=[dict(历史收益=.10, 历史评分=.05)]))
+        self.assertAlmostEqual(curve["历史年化"][0],.21)
+        self.assertEqual(curve["历史评分"],[.05])
+        self.assertNotIn("年化收益",a)
+
+    def test_annual_backtest_both_denominators(self):
+        intent = rules.signals(self.raw.query("product=='IF'"),"IF","2026-12-08","2026-12-09",self.rule)
+        out = run_intents(self.root,intent,self.policy,Settings())
+        stats = out["绩效"].iloc[0]
+        for name in ("额度","实际"):
+            expected = out["每日"][name+"净值"].iloc[-1]**126-1
+            self.assertAlmostEqual(stats[name+"年化收益率"], expected)
+        metrics = experiment.metrics(out)
+        self.assertEqual(metrics["年化收益"],stats.额度年化收益率)
+        self.assertEqual(metrics["峰值口径年化收益"],stats.实际年化收益率)
+        sent = experiment.public_feedback(dict(状态="候选", 验证=metrics))
+        self.assertAlmostEqual(sent["验证"]["年化收益"],metrics["年化收益"],places=6)

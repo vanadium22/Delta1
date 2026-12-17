@@ -15,7 +15,7 @@ from ..strategy_ui import editor
 from . import experiment as lab
 from . import provider
 from .rules import plugin_parameters
-from .feedback import DIRECTIONS, LONG_ONLY, reasons
+from .feedback import DIRECTIONS, LONG_ONLY, annual_text, reasons
 from .monitor import Monitor, curve
 
 
@@ -305,7 +305,7 @@ class Library(ttk.Frame):
         button(actions, "复制参数", self.copy_rule)
         button(actions, "导出所选结果", self.export_rule)
         button(actions, "任务监控与报告", lambda: Monitor(ctrl, self.chosen()[0]))
-        cols = ("研究", "组合", "轮次", "因子", "状态", "验证收益", "留出收益", "留出回撤", "双倍滑点")
+        cols = ("研究", "组合", "轮次", "因子", "状态", "验证年化", "留出年化", "留出回撤", "压力年化")
         area = ttk.Frame(self)
         area.pack(fill="x", pady=6)
         self.tree = ttk.Treeview(area, columns=cols, show="headings", height=8, selectmode="browse")
@@ -347,10 +347,9 @@ class Library(ttk.Frame):
                 valid = trial.get("验证", {})
                 test = state.get("留出", {}) if locked else {}
                 stress = state.get("压力", {}) if locked else {}
-                def pct(s, k="收益"):
-                    return f"{s[k]:.2%}" if s else "—"
+                drawdown = f"{test['回撤']:.2%}" if test else "—"
                 key = self.tree.insert("", "end", values=(path.stem[:15], product, str(trial["轮次"])+" #"+str(trial.get("编号","—")),
-                    trial.get("规则", {}).get("factor", "—"), status, pct(valid), pct(test), pct(test, "回撤"), pct(stress)))
+                    trial.get("规则", {}).get("factor", "—"), status, annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
                 self.items[key] = path, state, trial, test, stress
                 if path == selected and locked:
                     focus = key
@@ -389,13 +388,13 @@ class Library(ttk.Frame):
         for phase, s in (("训练", trial.get("训练")), ("验证", trial.get("验证")), ("留出", test), ("压力", stress)):
             if s:
                 sharpe = "—" if s["夏普"] is None else f"{s['夏普']:.2f}"
-                lines.append(f"{phase}   收益 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   夏普 {sharpe}   成交 {s['成交日']}/{s['交易日']} 日   费用滑点 {s['费用滑点']:.2f} 元")
+                lines.append(f"{phase}   年化 {annual_text(s)}   累计 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   夏普 {sharpe}   成交 {s['成交日']}/{s['交易日']} 日   费用滑点 {s['费用滑点']:.2f} 元")
                 lines.append(f"开仓信号 {s.get('开仓信号','旧版未记')}   指令行 {s.get('指令行','—')}   成交 {s['成交笔数']} 笔   "
                              f"平均占用率 {s.get('平均占用率','—')}   周期胜率 {s.get('周期胜率','—')}   "
                              f"{'、'.join(reasons(s,state['配置']))}   {s.get('决策摘要',{})}")
         if test:
             for label, s in state.get("对照", {}).items():
-                lines.append(f"验证对照 · {label}   收益 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   峰值占用 {s['峰值占用']:,.0f} 元")
+                lines.append(f"验证对照 · {label}   年化 {annual_text(s)}   累计 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   峰值占用 {s['峰值占用']:,.0f} 元")
         lines += [f"报告   {path.with_suffix('.md')}", "筛选仅供研究，重复使用同一留出区间会降低独立性。"]
         self.text.delete("1.0", "end")
         self.text.insert("end", "\n".join(lines))
