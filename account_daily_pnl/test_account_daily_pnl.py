@@ -324,8 +324,10 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(first_mail, app.read_json(result))
             self.assertEqual(latest_report(self.outputs)[0], pointer)
             with patch("account_daily_pnl.swap_report.check_swap", return_value={**swap, "date": earlier}):
-                self.assertEqual(app.main([*args[:-1], str(self.root / "missing.json")]), 2)
-                self.assertFalse((self.root / "missing.json").exists())
+                self.assertEqual(app.main([*args[:-1], str(self.root / "missing.json")]), 0)
+                notice = app.read_json(self.root / "missing.json")["mail"]
+                self.assertIn(f"收益互换日报({day})-D1.xlsx", notice["body"])
+                self.assertEqual(notice["attachments"], [])
                 self.assertEqual(latest_report(self.outputs)[0], pointer)
         info = app.read_json(self.outputs / INDEX_REPORT)
         series = info["swap_business"]["groups"]["lending"]["history"]

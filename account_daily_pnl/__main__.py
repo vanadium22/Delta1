@@ -334,7 +334,7 @@ def run(args, root, outputs, now):
     calendar_root = root / "calendar"
     calendar_root.mkdir(parents=True, exist_ok=True)
     days, _ = trading_days("2025-12-30", now.date(), calendar_root)
-    target = report_target(days, date_text(args.date) if args.date else None)
+    target = report_target(days, date_text(args.date) if args.date else getattr(args, "report_cutoff", None))
     unified = target >= REPORTING_START and not (args.only_day or args.prepare or args.skip_strategy)
     days = [day for day in days if day <= target]
     report_calendar = [BASE_DAY, *days]
@@ -411,7 +411,8 @@ def run(args, root, outputs, now):
         missing = [name for name, ready in (("收益互换", swap.get("date") == target),
                                             ("策略台", target in strategy_source[0])) if not ready]
         if missing:
-            print(f"统一截止日 {target} 缺少{'、'.join(missing)}日报，暂停生成汇总和发送。", flush=True)
+            args.missing_reports = missing
+            print(f"统一截止日 {target} 缺少{'、'.join(missing)}日报，暂缓正式汇总。", flush=True)
             return 2
     if automatic:
         first_missing = next((index for index, day in enumerate(days)
@@ -419,6 +420,7 @@ def run(args, root, outputs, now):
         if first_missing < len(days):
             print(f"账户数据待补：自 {days[first_missing]} 起流水归档不连续。", flush=True)
             if target >= REPORTING_START:
+                args.missing_reports = [f"flows/{days[first_missing]}.xlsx"]
                 return 2
             days = days[:first_missing]
         if not days:
@@ -480,6 +482,7 @@ def run(args, root, outputs, now):
         atomic_json(outputs / REPORT_NAME, index_report)
     if not account_day and (automatic or company_run or getattr(args, "scheduled", False)
                             or getattr(args, "setup_daily", False)):
+        args.missing_reports = ["场内账户"]
         print("账户日报已保存，所需交易日的盈亏仍有缺项。", flush=True)
         return 2
     strategy_day = None
@@ -491,12 +494,14 @@ def run(args, root, outputs, now):
                                        account_positions=positions, swap_exposure=index_report["exposure_by_day"],
                                        chart_start=chart_start, chart_calendar=report_calendar)
         if not strategy_day:
+            args.missing_reports = ["策略台"]
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2
         if unified:
             pending = incomplete_reports(target, strategy_day, index_report)
             if pending or account_day != target:
-                print(f"统一截止日 {target} 待补：{'、'.join(pending) or '场内账户'}。暂停发送。", flush=True)
+                args.missing_reports = pending or ["场内账户"]
+                print(f"统一截止日 {target} 待补：{'、'.join(args.missing_reports)}。暂缓正式汇总。", flush=True)
                 return 2
     manual_pending = manual_review & review_pending
     if manual_pending:
@@ -562,7 +567,19 @@ def main(argv=None):
             from .resend import show_resend
             return show_resend(REPO, args.output.resolve(), args.work_root)
         with file_lock(args.data / ".writer.lock", timeout=3):
-            result = run(args, args.data.resolve(), args.output.resolve(), datetime.now(ZoneInfo("Asia/Shanghai"))) or 0
+            now = datetime.now(ZoneInfo("Asia/Shanghai"))
+            if args.wa_output and not (args.date or args.setup_daily or args.refresh_flow_date or args.refresh_flow_range):
+                from .delivery import WorkQueue, prepare_delivery
+
+                calendar_root = args.data / "calendar"
+                calendar_root.mkdir(parents=True, exist_ok=True)
+                calendar, _ = trading_days("2025-12-30", now.date(), calendar_root)
+                if report_target(calendar) >= REPORTING_START:
+                    from_workbench = (args.wa_output.name == "result.json"
+                                      and args.wa_output.parent.parent.name == "work_runs")
+                    queue = WorkQueue(args.wa_output) if from_workbench else None
+                    return prepare_delivery(args, args.data.resolve(), args.output.resolve(), now, calendar, run, queue)
+            result = run(args, args.data.resolve(), args.output.resolve(), now) or 0
             manual_report = (args.company_run and not any((args.only_day, args.prepare, args.skip_strategy, args.make_seed,
                              args.register_only, args.date, args.setup_daily, args.chart_start)))
             if result == 0 and (args.wa_output or manual_report):
