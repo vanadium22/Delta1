@@ -225,7 +225,10 @@ class Lab(ttk.Frame):
         if self.running:
             raise ValueError("已有任务正在执行")
         root = output_directory(self.directory())
-        cfg = lab.load(resume)["配置"] if resume else self.config()
+        previous = lab.load(resume) if resume else {}
+        if previous.get("来源") == "WorkBuddy":
+            raise ValueError("WorkBuddy 任务请使用命令行继续训练或按已锁定名单续验")
+        cfg = previous["配置"] if resume else self.config()
         if not cfg["模型"] or cfg["模型"] not in self.catalog:
             raise ValueError("请先在设置中获取可用模型")
         key = stored_password(provider.key_file(self.settings))
@@ -349,7 +352,7 @@ class Library(ttk.Frame):
                 stress = state.get("压力", {}) if locked else {}
                 drawdown = f"{test['回撤']:.2%}" if test else "—"
                 key = self.tree.insert("", "end", values=(path.stem[:15], product, str(trial["轮次"])+" #"+str(trial.get("编号","—")),
-                    trial.get("规则", {}).get("factor", "—"), status, annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
+                    trial.get("规则", {}).get("factor", trial.get("策略名","—")), status, annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
                 self.items[key] = path, state, trial, test, stress
                 if path == selected and locked:
                     focus = key
@@ -372,17 +375,17 @@ class Library(ttk.Frame):
         path, state, trial, test, stress = self.chosen()
         c = self.chart
         c.delete("all")
-        series = test or trial.get("验证")
+        series = test or trial.get("验证") or trial.get("训练")
         if series:
             nav = [1.]+series["净值"]
-            title = "留出" if test else "验证"
+            title = "留出" if test else ("验证" if trial.get("验证") else "训练")
             peak, dd = 1., []
             for v in nav:
                 peak = max(peak, v)
                 dd.append(1-v/peak)
             curve(c, {"累计收益":[v-1 for v in nav], "回撤":dd}, title+" · 每日")
         lines = [f"任务 {state['状态']}   {trial.get('来源','旧记录')}   {trial.get('原因','')}  {trial.get('依据','')}",
-                 f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
+                 trial.get("脚本") or f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
                  f"样本   {state['区间']}    主模型 {state['配置']['模型']}    本轮 {trial.get('模型','—')}",
                  f"累计调用 {state['调用']} 次，已报告 {state['tokens']} tokens，缺少用量 {state['未报用量']} 次。"]
         for phase, s in (("训练", trial.get("训练")), ("验证", trial.get("验证")), ("留出", test), ("压力", stress)):
@@ -401,10 +404,11 @@ class Library(ttk.Frame):
         self.text.insert("end", "\n".join(lines))
 
     def copy_rule(self):
-        rule = self.chosen()[2].get("规则")
+        trial = self.chosen()[2]
+        rule = trial.get("脚本") or trial.get("规则")
         if rule:
             self.clipboard_clear()
-            self.clipboard_append(json.dumps(rule, ensure_ascii=False))
+            self.clipboard_append(rule if isinstance(rule,str) else json.dumps(rule, ensure_ascii=False))
 
     def export_rule(self):
         _, state, trial, test, stress = self.chosen()
@@ -418,6 +422,8 @@ class Library(ttk.Frame):
     def apply(self):
         _, state, trial, _, _ = self.chosen()
         panel = self.ctrl.backtest
+        if "脚本" in trial:
+            raise ValueError("自定义脚本仅在 WorkBuddy 命令行执行，可复制参数查看源码")
         if panel.busy or "规则" not in trial:
             raise ValueError("请等待回测结束并选择有效规则")
         panel.picker.set("08_自动研究规则")
@@ -434,7 +440,7 @@ class Library(ttk.Frame):
     def seed(self):
         _, state, trial, _, _ = self.chosen()
         if "规则" not in trial:
-            raise ValueError("该轮没有可用规则")
+            raise ValueError("仅标准规则可作 API 起点。自定义脚本请在 WorkBuddy 策略目录继续优化")
         ctrl = self.ctrl
         ctrl.seed = lab.validate(trial["规则"])
         if ctrl.seed["factor"] in ("当月持有", "初步信号00") or state["配置"]["方向"] == LONG_ONLY:

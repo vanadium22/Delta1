@@ -7,6 +7,7 @@
   "new_ui_twap_at_close": true,
   "default_pair_sync": true,
   "performance": {"annualization_trading_days": 252, "ranking": "validation_cumulative_minus_max_drawdown"},
+  "workbuddy": {"guide": "WORKBUDDY.md", "entry": "python -B -s -X utf8 -m minute_etf_basis.workbuddy", "holdout": false},
   "research_guide": "AI_RESEARCH.md",
   "research": {"checkpoint": 2, "prompt": "lab/system.md", "batch": 6, "top": 3, "workers": 2},
   "diagnostics": "local-filtered-log-v1",

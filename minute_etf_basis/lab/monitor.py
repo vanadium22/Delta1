@@ -9,6 +9,7 @@ from . import experiment as lab
 from .feedback import annual_text, counts, rank, score
 from ..backtest import annualized
 from .provider import system_prompt
+from ..workbuddy import report as workbuddy_report, training_order
 
 
 def curve(canvas, series, title):
@@ -37,6 +38,10 @@ def curve(canvas, series, title):
 def overview(state, seconds):
     cfg, batch = state["配置"], state.get("当前", {})
     rounds, rows = state.get("轮报", []), state["试验"]
+    if state.get("来源") == "WorkBuddy":
+        return (f"WorkBuddy IM00  第 {cfg['轮次']} 轮  {state['状态']}  已记录 {len(rows)} 套  "
+                f"训练完成 {sum('训练' in t for t in rows)}  验证完成 {sum('验证' in t for t in rows)}  "
+                f"耗时 {seconds:.0f} 秒  外部模型用量未接入")
     n = len(rounds)
     eta = f"约 {seconds/n*(cfg['轮次']-n):.0f} 秒（按轮估算）" if n and n < cfg["轮次"] else "—"
     total = counts(rows)
@@ -58,6 +63,18 @@ def overview(state, seconds):
 
 
 def history_lines(state):
+    if state.get("来源") == "WorkBuddy":
+        lines = {"训练年化":[], "训练评分":[]}
+        best = None
+        for n in range(1,state["配置"]["轮次"]+1):
+            for t in state["试验"]:
+                if t["轮次"] == n and "训练" in t:
+                    m = t["训练"]
+                    if best is None or m["收益"]-m["回撤"] > best["收益"]-best["回撤"]:
+                        best = m
+            lines["训练年化"].append(best["年化收益"] if best else None)
+            lines["训练评分"].append(best["收益"]-best["回撤"] if best else None)
+        return lines
     days = next((t["验证"].get("交易日") for t in state["试验"] if "验证" in t), None)
     rounds = state.get("轮报", [])
     return {"历史年化": [r["历史年化"] if "历史年化" in r else annualized(r.get("历史收益"), days) for r in rounds],
@@ -66,11 +83,17 @@ def history_lines(state):
 
 def ranking(state):
     lines = ["全局验证排名  ·  累计收益减最大回撤，含待优化方案。年化按 252 交易日复合"]
+    if state.get("来源") == "WorkBuddy":
+        lines = ["训练排名  ·  累计收益减最大回撤，含待优化方案"]
+        for t in training_order(state)[:10]:
+            m = t["训练"]
+            lines.append(f"#{t['编号']} {t['策略名']}  年化 {annual_text(m)}  回撤 {m['回撤']:.3%}")
+        lines += ["", "验证排名  ·  仅锁定名单，未经终检"]
     if state.get("锁定编号"):
         lines.append(f"锁定 #{state['锁定编号']}  {state['状态']}  {'、'.join(state.get('终检原因',[]))}")
     for i,t in enumerate(rank(state["试验"])[:state["配置"].get("保留数",3)],1):
         m = t["验证"]
-        lines.append(f"{i}   #{t.get('编号','—')} 第{t['轮次']}轮 {t['规则']['factor']}  "
+        lines.append(f"{i}   #{t.get('编号','—')} 第{t['轮次']}轮 {t.get('规则',{}).get('factor',t.get('策略名','—'))}  "
                      f"年化 {annual_text(m)}  累计 {m['收益']:.3%}  回撤 {m['回撤']:.3%}  评分 {score(t):.3%}  {t['状态']}")
     for r in reversed(state.get("轮报", [])):
         c = r["统计"]
@@ -79,7 +102,7 @@ def ranking(state):
         lines += ["", f"第{r['轮次']}轮  {r['方向']}  {rates}  较上轮 {delta}  {r['提醒']}"]
         for idx in r["排名"][:3]:
             t = state["试验"][idx-1]
-            lines.append(f"  #{idx} {t['规则']['factor']} 年化 {annual_text(t['验证'])} 评分 {score(t):.3%}  {t.get('原因') or t['状态']}")
+            lines.append(f"  #{idx} {t.get('规则',{}).get('factor',t.get('策略名','—'))} 年化 {annual_text(t['验证'])} 评分 {score(t):.3%}  {t.get('原因') or t['状态']}")
         lines.append("下一步  "+r["计划"])
     return "\n".join(lines)
 
@@ -145,7 +168,11 @@ class Monitor(tk.Toplevel):
                 display(self.board, ranking(s))
                 display(self.instructions, "方向  "+s.get("当前",{}).get("方向",s["配置"]["方向"])+"\n"+system_prompt()
                         +"\n\n最近请求正文（仅含允许反馈的字段）\n"+s.get("最近请求正文","尚未请求"))
-                display(self.report, lab.summary(s) if s.get("版本")==2 else "旧版报告见原目录")
+                if s.get("来源") == "WorkBuddy":
+                    display(self.instructions, "IM00 本地策略研究。仅训练和锁定验证，任务说明见 WORKBUDDY.md。")
+                    display(self.report, workbuddy_report(s))
+                else:
+                    display(self.report, lab.summary(s) if s.get("版本")==2 else "旧版报告见原目录")
             s = self.state_data
             live = self.ctrl.active == path and self.ctrl.running
             seconds = s.get("耗秒",0)+(monotonic()-self.asof if live else 0)
@@ -155,7 +182,7 @@ class Monitor(tk.Toplevel):
                 text = "磁盘记录为运行中，本窗口未连接到执行线程。"
             self.phase.configure(text=text)
             display(self.log, "\n".join(self.ctrl.events if live else s.get("日志",[])), True)
-            curve(self.canvas, history_lines(s),"历轮验证最高值")
+            curve(self.canvas, history_lines(s),"历轮训练领先方案" if s.get("来源")=="WorkBuddy" else "历轮验证最高值")
         except (OSError, ValueError) as exc:
             self.phase.configure(text=str(exc))
         finally:
