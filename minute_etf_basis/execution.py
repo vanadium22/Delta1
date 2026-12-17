@@ -29,6 +29,12 @@ class Settings:
     share_unit: int = 1
     open_cutoff: str = "15:00"
     roll_mode: str = "独立"
+    twap_at_close: bool = False
+
+    def slippage(self, spot, algo, fast=False):
+        if self.twap_at_close and algo == "TWAP" and not fast:
+            return 0.
+        return self.etf_slip if spot else self.future_slip
 
     def __post_init__(self):
         for field in fields(self):
@@ -39,7 +45,7 @@ class Settings:
             elif field.name == "open_cutoff":
                 if value not in TIMES:
                     raise ValueError("开仓截止须为交易分钟")
-            elif field.name in ("fast", "sync"):
+            elif field.name in ("fast", "sync", "twap_at_close"):
                 if type(value) is not bool:
                     raise ValueError("开关须为布尔值")
             elif field.name == "quota":

@@ -3,14 +3,16 @@ import json
 import math
 
 from ..backtest import annualized
-from .rules import DEFAULT, HOLD, OPTIONS, validate
+from .. import dividends
+from .rules import DEFAULT, FRONT, HOLD, OPTIONS, validate
 
 LONG_ONLY = "只卖ETF买期货"
 
 DIRECTIONS = ("综合", "基差择时", "跨期限选约", "仓位调整", "波动过滤", "速度趋势", "均线偏离", LONG_ONLY)
 DEFAULTS = {"候选数": 6, "保留数": 3, "探索%": 50, "并行": 2, "Token预算": 0, "停滞轮数": 4}
 FIELDS = ("交易日", "收益", "回撤", "夏普", "成交笔数", "成交日", "开仓信号", "退出信号", "指令行",
-          "完整周期", "周期胜率", "盈亏比", "平均占用率", "平均ETF偏离率", "费用率", "滑点率")
+          "完整周期", "周期胜率", "盈亏比", "平均占用率", "平均ETF偏离率", "费用率", "滑点率",
+          "红利差额率", "年化双腿成交额倍数", "持仓日占比", "持仓日平均偏离", "盈利月占比", "最差月损益率", "ETF成交率")
 
 
 def annual(m):
@@ -31,6 +33,11 @@ def statistics(out):
     quota = float(d.额度本金.iloc[0])
     pnl = out["周期"].净损益
     pos = out["组合"]
+    deviation = (pos.ETF偏离.abs()/pos.ETF底仓).fillna(0)
+    held = deviation[deviation > 0]
+    monthly = d.groupby(d.日期.str[:7]).净损益.sum()/quota
+    orders = out["订单"]
+    spot = orders[orders.方向.isin(["买入","卖出"])]
     groups = {}
     for key, t in trades.groupby(trades.分钟.astype(str).lt("12:00")):
         groups["上午" if key else "下午"] = t
@@ -50,7 +57,11 @@ def statistics(out):
                 周期胜率=float((pnl > 0).mean()) if len(pnl) else None,
                 盈亏比=float(-pnl[pnl > 0].mean()/pnl[pnl < 0].mean()) if pnl.min()<0<pnl.max() else None,
                 平均占用率=float(d.最大占用.mean()/quota),
-                平均ETF偏离率=float((pos.ETF偏离.abs()/pos.ETF底仓).fillna(0).mean()),
+                平均ETF偏离率=float(deviation.mean()), 持仓日占比=len(held)/len(pos),
+                持仓日平均偏离=float(held.mean()) if len(held) else None,
+                红利差额率=float(d.分红损益.sum()/quota), 年化双腿成交额倍数=float(trades.成交额.sum()/quota*252/len(d)),
+                盈利月占比=float((monthly>0).mean()), 最差月损益率=float(monthly.min()),
+                ETF成交率=float(spot.成交.sum()/spot.数量.sum()) if spot.数量.sum() else None,
                 费用率=float((d.手续费+d.印花税).sum()/quota), 滑点率=float(d.滑点成本.sum()/quota),
                 分组已实现=breakdown, 回撤序列=d.额度回撤.tolist())
 
@@ -141,6 +152,58 @@ def objective(state):
     return direction
 
 
+def diagnose(trial, cfg):
+    """Only categorical observations derived from training and validation may leave the lab."""
+    if "验证" not in trial:
+        return []
+    a, b = trial["训练"], trial["验证"]
+    issues = []
+    for m in (a,b):
+        if not m["成交日"]:
+            issues.append("未成交，区分未触发与交易限制")
+            continue
+        cost = m.get("费用率",0)+m.get("滑点率",0)
+        if cost and cost >= abs(m["收益"]):
+            issues.append("成本超过净收益绝对值，扩大开平间距并比较换手")
+        if m.get("红利差额率",0) < 0:
+            issues.append("相对底仓少收红利，核对跨除息持仓影响")
+        if m.get("ETF成交率") is not None and m["ETF成交率"] < .9:
+            issues.append("ETF未足额成交，优先减量或换时段")
+        if m.get("持仓日占比",1) < .5:
+            issues.append("多数交易日空仓，检查机会稀疏程度，勿强行增加交易")
+        if m.get("盈利月占比",1) < .5:
+            issues.append("盈利月不足一半，检查收益集中及最差月份")
+        if m["回撤"] > cfg["回撤上限"]:
+            issues.append("回撤超限，先减仓")
+    if (a["收益"]>0) != (b["收益"]>0):
+        issues.append("训练与验证盈亏方向不同，先验证跨期稳定性")
+    return list(dict.fromkeys(issues))
+
+
+def next_control(rows, cfg):
+    """Change just one variable of an observed rule, keeping the model budget untouched."""
+    seen = [t["规则"] for t in rows if "规则" in t]
+    for t in rank(rows):
+        spec = t["规则"]
+        if cfg["方向"] == LONG_ONLY and spec["side"] != 1:
+            continue
+        observations = diagnose(t, cfg)
+        changes = []
+        for issue in observations:
+            if issue.startswith(("回撤", "ETF未")):
+                changes.append(("size",spec["size"]/2,issue,"降低回撤或减少撤余"))
+            if issue.startswith("成本") and spec["factor"] not in ("初步信号00","当月持有"):
+                changes.extend([("exit",max(0,spec["exit"]-15),issue,"减少过早退出和重复开仓"),
+                                ("entry",min(99,spec["entry"]+5),issue,"减少边缘交易")])
+        for key, value, why, expected in changes:
+            candidate = dict(spec, **{key:value})
+            if candidate in seen or not candidate["exit"] < candidate["entry"]:
+                continue
+            return dict(规则=validate(candidate), 来源="历史对照", 参照编号=t["编号"],
+                        依据={"假设":why, "修改原因":f"只改 {key}，从 {spec[key]} 到 {value}",
+                              "预期":expected,"下一步":"对照两段净收益、换手和回撤，若恶化则放弃此修改"})
+
+
 def prompt(state, review=False, count=None):
     cfg = DEFAULTS | state["配置"]
     rows = state["试验"]
@@ -156,10 +219,19 @@ def prompt(state, review=False, count=None):
     feedback = []
     for t in recent:
         item = public_feedback(t)
+        item["不足与待检验改动"] = diagnose(t, cfg)
+        if "改动检验" in t:
+            item["改动效果"] = {p:{k:number(t["改动检验"][p].get(k)) for k in
+                ("年化收益","回撤","年化双腿成交额倍数","费用率","滑点率")} for p in ("训练","验证")}
         item["未达标"] = {p: reasons(t[p], cfg) for p in ("训练", "验证") if p in t}
         feedback.append(item)
     passed = [t for t in top if t["状态"] == "候选"]
-    info = dict(领先合格规则=public_feedback(passed[0]) if passed else None, 任务="独立复核并改进" if review else "提出差异化规则", 方向=objective(state),
+    shortfalls = {}
+    for t in rows:
+        for issue in diagnose(t,cfg):
+            shortfalls[issue] = shortfalls.get(issue,0)+1
+    info = dict(分红已加载=bool(dividends.DISTRIBUTIONS), 普通TWAP免滑点=bool(state.get("撮合",{}).get("twap_at_close")),
+                两腿同步=bool(state.get("撮合",{}).get("sync")), 历史问题频次=shortfalls, 领先合格规则=public_feedback(passed[0]) if passed else None, 任务="独立复核并改进" if review else "提出差异化规则", 方向=objective(state),
                 总数=count, 探索=explore, 局部优化=count-explore, 最大窗口=int(state["最大窗口"]),
                 最少成交日=int(cfg["最少成交日"]), 回撤上限=float(cfg["回撤上限"]),
                 起点=validate(cfg["起点"]) if cfg.get("起点") else None,
@@ -176,7 +248,12 @@ def prompt(state, review=False, count=None):
             info["当月持有参数"] = HOLD
     else:
         info["选项"] = dict(OPTIONS, factor=[v for v in OPTIONS["factor"] if v != "当月持有"])
-    return ("days 为1至最大窗口的整数。年化收益按252交易日复合，收益字段为区间累计值，收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
+    if int(state["最大窗口"]) >= 30:
+        info["初步信号00参数"] = FRONT
+    else:
+        info["选项"] = dict(info["选项"],factor=[v for v in info["选项"]["factor"] if v != "初步信号00"])
+    return ("以低频择机和扣费后跨期稳定为目标，结合历史问题频次及单参数对照提出可证伪的修正。"
+            "days 为1至最大窗口的整数。年化收益按252交易日复合，收益字段为区间累计值，收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
             "时段按成交分钟，合约按匿名顺序，仅供归因。敏感性依次为字段、原值、新值、验证评分差。"
             +json.dumps(info, ensure_ascii=False, allow_nan=False))
 
@@ -200,7 +277,7 @@ def decode_batch(text, limit, warmup, long_only=False, require_hold=False):
     for item in items[:limit]:
         try:
             rule = validate(item.get("规则", item))
-            if (long_only and rule["side"] != 1) or (not long_only and rule == HOLD):
+            if (long_only and rule["side"] != 1) or (not long_only and rule["factor"] == "当月持有"):
                 result.append(dict(状态="格式无效", 原因="违反研究方向"))
                 continue
             if require_hold and not result and rule != HOLD:

@@ -47,6 +47,8 @@ def preset(groups, mode):
             raise ValueError("方案版本不兼容")
         updates = []
         for name, values in data["settings"].items():
+            if name == "费用" and "twap_at_close" in groups.get(name, {}):
+                values.setdefault("twap_at_close", False)
             if name not in groups or values.keys()-groups[name].keys():
                 raise ValueError("请先选择对应策略及参数版本")
             if name.startswith("策略/"):

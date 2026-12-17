@@ -308,7 +308,7 @@ class Audit(TestCase):
 
         save_month(self.root, [session(10, 9)])
         panel = Mock(kind="初步信号", controls=[], picker=field("01_指数低分位开多"),
-                     end=field(""), sync=field(False), fast=field(False))
+                     end=field(""), sync=field(False), fast=field(False), twap_at_close=field(True))
         panel.config_vars = {k: field(v) for k, v in dict(product="IF", window="1", first="2026-12-10",
                               last="2026-12-10", entry="15", exit="80").items()}
         panel.inputs = {k: field(str(getattr(Settings(), k)*scale)) for k, _, scale in PARAMETERS}

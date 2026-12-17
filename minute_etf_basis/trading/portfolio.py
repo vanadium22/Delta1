@@ -279,7 +279,7 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
             fee += value*(prior*cfg.close_fee+(abs(d)-prior)*cfg.today_fee)/abs(d)
         if d < 0:
             tax += value*(cfg.etf_tax if c == etf else cfg.future_tax)
-        slip += value*(cfg.etf_slip if c == etf else cfg.future_slip)
+        slip += value*cfg.slippage(c == etf, algo)
     expected = events[0].get("预期收益") if events else None
     if opening and not repair and p.min_net is not None and (expected is None or not isfinite(amount)
             or not isfinite(fee) or not isfinite(expected)

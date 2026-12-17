@@ -10,6 +10,7 @@ import pandas as pd
 
 from .app_settings import output_directory
 from .basis import PRODUCTS
+from . import dividends
 from .execution import MULTIPLIER, Settings, execute, schedule
 from .research import read_minutes, validate_day
 from .sample import contract_map
@@ -23,6 +24,7 @@ class Book:
     def __init__(self, cfg):
         self.cfg = cfg
         self.lots = defaultdict(deque)
+        self.distributions = []
         self.fills, self.positions, self.daily, self.cycles = [], [], [], []
         self.cash = [0., 0.]
         self.marked = [0., 0.]
@@ -38,7 +40,7 @@ class Book:
         cfg = self.cfg
         spot = code in ETF
         mult = 1 if spot else MULTIPLIER[code[:2]]
-        price = close * (1 + sign * (cfg.etf_slip if spot else cfg.future_slip))
+        price = close * (1 + sign * cfg.slippage(spot, order.algo, t > order.end))
         value = price * qty * mult
         slip = abs(price-close) * qty * mult
         tax = value * (cfg.etf_tax if spot else cfg.future_tax) if sign < 0 else 0.
@@ -115,6 +117,18 @@ class Book:
 
     def session(self, day, stream, batches, after_minute=None):
         fees, tax, slip = self.fees, self.tax, self.slippage
+        dividend = 0.
+        for ex, record, code, rate in dividends.DISTRIBUTIONS:
+            if day != ex or not self.daily or code not in stream[TIMES[0]]:
+                continue
+            if self.daily[-1]["日期"] != record:
+                raise ValueError(f"{code} 分红登记日 {record} 缺少收盘持仓")
+            shares = self.net(code)
+            amount = shares*rate
+            self.distributions.append(dict(登记日=record, 除息日=day, ETF=code, 登记日偏离份数=shares,
+                                           每份分红=rate, 分红损益=amount))
+            dividend += amount
+        self.cash[1] += dividend
         self.peak = self.last_gross
         for t in TIMES:
             bars = stream[t]
@@ -127,7 +141,7 @@ class Book:
         future, etf = [v-old for v, old in zip(marked, self.marked)]
         self.marked, self.last_gross = marked, gross
         net = future+etf-(self.fees-fees)-(self.tax-tax)
-        self.daily.append({"日期": day, "期货损益": future, "ETF损益": etf, "手续费": self.fees-fees,
+        self.daily.append({"日期": day, "期货损益": future, "ETF损益": etf, "ETF价差损益": etf-dividend, "分红损益": dividend, "手续费": self.fees-fees,
                            "印花税": self.tax-tax, "滑点成本": self.slippage-slip, "净损益": net,
                            "收盘敞口": exposure, "最大占用": peak, "额度本金": self.cfg.quota,
                            "实际收益率": net/peak if peak else 0., "额度收益率": net/self.cfg.quota})
@@ -245,6 +259,11 @@ def results(book, orders, signals):
              "周期胜率": (sum(c["净损益"] > 0 for c in book.cycles)/len(book.cycles)
                           if book.cycles else None)}
     stats["交易日"] = len(daily)
+    stats["分红损益"] = daily.分红损益.sum()
+    stats["分红版本"] = dividends.VERSION
+    stats["分红覆盖"] = (dividends.STATUS if not dividends.DISTRIBUTIONS else
+                       "已覆盖" if dividends.FIRST <= daily.日期.iloc[0] <= daily.日期.iloc[-1] <= dividends.LAST
+                       else f"仅覆盖 {dividends.FIRST} 至 {dividends.LAST}，区间外须补核")
     for prefix in ("额度", "实际"):
         nav = daily[prefix+"净值"] = (1+daily[prefix+"收益率"]).cumprod()
         drawdown = daily[prefix+"回撤"] = 1-nav/nav.cummax().clip(lower=1)
@@ -255,7 +274,8 @@ def results(book, orders, signals):
         "日期 交易组 组键 标的 实际标的 方向 数量 开始 结束 预计分钟 首笔成交 末笔成交 成交分钟数 成交 撤销 末次限制 算法 参与率 快速成交 成交率 状态 撤单分钟"
     ).split())
     stats["撤余订单数"] = int(order_table.撤销.gt(0).sum())
-    return {"绩效": pd.DataFrame([stats]), "每日": daily, "订单": order_table,
+    distribution = pd.DataFrame(book.distributions, columns="登记日 除息日 ETF 登记日偏离份数 每份分红 分红损益".split())
+    return {"绩效": pd.DataFrame([stats]), "每日": daily, "订单": order_table, "分红": distribution,
             "成交": pd.DataFrame(book.fills, columns=FILL_COLUMNS),
             "持仓": pd.DataFrame(book.positions, columns="日期 实际标的 持仓 成本 收盘价 名义市值 浮动损益".split()),
             "周期": pd.DataFrame(book.cycles, columns="开仓日 开始 平仓日 结束 净损益".split()), "指令": signals, "参数": pd.DataFrame([vars(cfg)])}

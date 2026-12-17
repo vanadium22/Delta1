@@ -6,6 +6,7 @@ from tkinter import ttk, filedialog
 
 import pandas as pd
 
+from . import dividends
 from .backtest import Settings, export_results, run_backtest
 from .basis import PRODUCTS
 from .strategy import BatchStrategy, Strategy, run_intents
@@ -28,7 +29,7 @@ PARAMETERS = [
 
 GROUPS = {
     "回测设置": {"输入": "信号导入", "参数": "回测参数", "费用": "成交与费用"},
-    "收益分析": {"绩效": "绩效总览", "净值": "净值曲线", "每日": "每日收益", "周期": "周期统计", "组合": "组合表现"},
+    "收益分析": {"绩效": "绩效总览", "净值": "净值曲线", "每日": "每日收益", "分红": "分红明细", "周期": "周期统计", "组合": "组合表现"},
     "交易明细": {"指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
     "持仓分析": {"持仓": "持仓明细", "资金": "资金占用", "敞口": "净敞口"},
     "决策追溯": {"初步信号": "初步信号", "决策": "决策记录"},
@@ -41,6 +42,7 @@ class BacktestPanel(Panel):
         self.result, self.inputs = {}, {}
         self.kind, self.data = None, pd.DataFrame()
         self.sync, self.fast = tk.BooleanVar(), tk.BooleanVar()
+        self.twap_at_close = tk.BooleanVar(value=True)
         self.roll_mode = tk.StringVar(value="独立")
         self.end = tk.StringVar()
         ttk.Style(self).configure("Run.Primary.TButton", padding=(17, 11),
@@ -75,7 +77,7 @@ class BacktestPanel(Panel):
         self.preview = table(page)
         self.settings()
         for var in [*self.policy.fields.values(), self.policy.add, *self.inputs.values(),
-                    self.sync, self.fast, self.end, self.roll_mode]:
+                    self.sync, self.fast, self.twap_at_close, self.end, self.roll_mode]:
             var.trace_add("write", self.invalidate)
         self.summary = tk.StringVar()
         plot = self.pages["净值"]
@@ -186,7 +188,7 @@ class BacktestPanel(Panel):
         self.policy = PolicyForm(params)
         def groups():
             items = {"交易": dict(self.policy.fields, add=self.policy.add),
-                     "费用": dict(self.inputs, sync=self.sync, fast=self.fast)}
+                     "费用": dict(self.inputs, sync=self.sync, fast=self.fast, twap_at_close=self.twap_at_close)}
             if self.picker.get() and self.plugin.fields:
                 items["策略/"+self.picker.get()] = self.plugin.fields
             return items
@@ -206,8 +208,10 @@ class BacktestPanel(Panel):
         for i, (text, value) in enumerate((("两腿同步成交", self.sync), ("强制快速成交至 14:57", self.fast))):
             ttk.Checkbutton(page, text=text, variable=value).grid(row=5, column=i*2, columnspan=2,
                                                                    sticky="w", pady=8)
-        ttk.Label(page, text="GPercent 使用指令参与率。费用与滑点按万分之填写，融券利息暂不计。",
-                  wraplength=510).grid(row=6, column=0, columnspan=4, sticky="w")
+        ttk.Checkbutton(page, text="TWAP 按各分钟收盘价成交，不另加滑点", variable=self.twap_at_close
+                        ).grid(row=6, column=0, columnspan=4, sticky="w")
+        ttk.Label(page, text=dividends.STATUS+"。勾选时滑点仅用于 GPercent 和快速补单。费用与滑点按万分之填写。融券利息暂不计。",
+                  wraplength=510).grid(row=7, column=0, columnspan=4, sticky="w")
 
     def navigation(self):
         self.nav.delete(*self.nav.get_children())
@@ -311,7 +315,7 @@ class BacktestPanel(Panel):
                    ratio(self.inputs[k].get().strip()+"%") if scale == 100 else float(self.inputs[k].get())/scale
                    for k, _, scale in PARAMETERS if not joint or k not in ("quota", "share_unit")}
         cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get(),
-                       roll_mode=policy.roll if joint else self.roll_mode.get())
+                       twap_at_close=self.twap_at_close.get(), roll_mode=policy.roll if joint else self.roll_mode.get())
         root, end, data = self.root_path(), self.end.get().strip(), self.data
         self.output = root
         self.result = {}

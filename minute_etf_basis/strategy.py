@@ -423,7 +423,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                          "撤余原因": "、".join(dict.fromkeys(o["末次限制"] for o in day_orders if o["撤销"])),
                          "临期禁开": restricted, "临期未清": pre and residual,
                          "下个交易日": calendar.get(day) or "无日历",
-                         **{k: book.daily[-1][k] for k in ("期货损益", "ETF损益", "净损益", "收盘敞口")}})
+                         **{k: book.daily[-1][k] for k in ("期货损益", "ETF损益", "分红损益", "净损益", "收盘敞口")}})
     data = pd.DataFrame(instructions, columns=COLUMNS)
     result = results(book, orders, normalize_signals(data) if len(data) else data)
     result["组合"] = pd.DataFrame(holdings)

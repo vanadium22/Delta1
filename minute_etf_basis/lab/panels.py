@@ -134,7 +134,7 @@ class Lab(ttk.Frame):
         self.models(settings.data.get("research_models", {}))
         self.note = tk.StringVar(value="新建研究，使用回测页的交易参数和模拟费用。")
         ttk.Label(self, textvariable=self.note, wraplength=770).pack(anchor="w", pady=5)
-        ttk.Label(self, text="企业模型仅接收规则和训练、验证的脱敏统计。留出结果不反馈。网络调用可能计费，暂停在当前请求或交易日结束后生效。",
+        ttk.Label(self, text=lab.dividends.STATUS+"。企业模型仅接收规则和训练、验证的脱敏统计。留出结果不反馈。网络调用可能计费，暂停在当前请求或交易日结束后生效。",
                   wraplength=770).pack(anchor="w")
         bar = ttk.Frame(self)
         bar.pack(fill="x", pady=6)
@@ -233,7 +233,7 @@ class Lab(ttk.Frame):
         panel = self.backtest
         p = panel.policy.values()
         options = {k: float(panel.inputs[k].get())/scale for k, _, scale in PARAMETERS if k not in ("quota","share_unit")}
-        settings = Settings(**options, sync=panel.sync.get(), fast=panel.fast.get())
+        settings = Settings(**options, sync=panel.sync.get(), fast=panel.fast.get(), twap_at_close=panel.twap_at_close.get())
         def ask(name, question):
             level = cfg["推理"] if cfg["推理"] in self.catalog.get(name, []) else "default"
             return provider.request(key, name, level, question)
@@ -389,6 +389,7 @@ class Library(ttk.Frame):
             if s:
                 sharpe = "—" if s["夏普"] is None else f"{s['夏普']:.2f}"
                 lines.append(f"{phase}   年化 {annual_text(s)}   累计 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   夏普 {sharpe}   成交 {s['成交日']}/{s['交易日']} 日   费用滑点 {s['费用滑点']:.2f} 元")
+                lines.append(f"分红损益 {s.get('分红损益','旧版未计')} 元　{s.get('分红覆盖','')}")
                 lines.append(f"开仓信号 {s.get('开仓信号','旧版未记')}   指令行 {s.get('指令行','—')}   成交 {s['成交笔数']} 笔   "
                              f"平均占用率 {s.get('平均占用率','—')}   周期胜率 {s.get('周期胜率','—')}   "
                              f"{'、'.join(reasons(s,state['配置']))}   {s.get('决策摘要',{})}")
@@ -436,7 +437,7 @@ class Library(ttk.Frame):
             raise ValueError("该轮没有可用规则")
         ctrl = self.ctrl
         ctrl.seed = lab.validate(trial["规则"])
-        if ctrl.seed == lab.HOLD or state["配置"]["方向"] == LONG_ONLY:
+        if ctrl.seed["factor"] in ("当月持有", "初步信号00") or state["配置"]["方向"] == LONG_ONLY:
             ctrl.fields["方向"].set(LONG_ONLY)
         ctrl.seed_end = state["区间"]["留出" if "留出" in state else "验证"][1]
         ctrl.fields["品种"].set(state["配置"]["品种"])

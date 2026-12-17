@@ -77,6 +77,9 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
     base, previous = p.initial_shares, None
     orders, instructions, audit, holdings = [], [], [], []
     completed, cancelled = {}, set()
+    # ETF is shared. Only the actual futures in the final close define its residual's expiry.
+    closing = set()
+    carry = set()
     for day, mapping, stream in sessions:
         if progress:
             progress(day)
@@ -112,6 +115,11 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 last_shares = net
             lots = {c: book.net(c) for c in stages if book.net(c)}
             checks = risk(stages, t, p)
+            if not net and not lots:
+                closing.clear()
+                carry.clear()
+            if not lots:
+                checks["urgent"] = (checks["urgent"] & closing) | carry
             forced = bool(checks["urgent"] & lots.keys() or checks["urgent"] and not lots and net)
             records = by_time.get((day, t), [])
             events = clean(records, mapping)
@@ -174,6 +182,11 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                               目标持仓=str(target), ETF目标=shares, ETF净调整=shares-base-net,
                               处理=result.reason, 交易组=group if result.rows else None))
             if result.rows:
+                if any(target.values()):
+                    closing.clear()
+                    carry.clear()
+                elif lots:
+                    closing.update(lots)
                 frame = result.orders()
                 next_batches = schedule(frame, mapping, cfg)
                 active = [o for batch in next_batches for o in batch]
@@ -193,12 +206,20 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
         for code, (_, _, stage) in stages.items():
             if stage == "到期日" and book.net(code):
                 raise ValueError(f"{day} {code} 到期未清 {book.net(code)} 手")
-        if any(s[2] == "到期日" for s in stages.values()) and not any(book.net(c) for c in stages) and book.net(etf):
-            raise ValueError(f"{day} 到期未清 ETF {book.net(etf)} 份")
+        if not any(book.net(c) for c in stages) and book.net(etf) and closing:
+            expired = [c for c in closing if c not in stages or stages[c][2] == "到期日"]
+            if expired:
+                raise ValueError(f"{day} {expired} 到期未清 ETF {book.net(etf)} 份")
+            # The order expires today. Tomorrow create a new ETF-only risk reduction
+            # from the actual book before accepting any new exposure.
+            carry.update(closing)
+        else:
+            carry.clear()
         holdings.append(dict(日期=day, ETF底仓=base, ETF实仓=base+book.net(etf), ETF偏离=book.net(etf),
                              实际持仓=str({c: book.net(c) for c in stages if book.net(c)}),
                              临期阶段="日历不足" if any(s[2] == "日历不足" for s in stages.values()) else str(stages),
-                             临期未清=any(pre and book.net(c) for c, (pre, _, _) in stages.items())))
+                             待恢复ETF份数=-book.net(etf) if carry else 0,
+                             临期未清=any(pre and (book.net(c) or c in carry) for c, (pre, _, _) in stages.items())))
     frame = pd.DataFrame(instructions, columns=COLUMNS)
     out = results(book, orders, normalize_signals(frame) if len(frame) else frame)
     out.update(组合=pd.DataFrame(holdings), 初步信号=data, 决策=pd.DataFrame(audit))

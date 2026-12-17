@@ -11,7 +11,8 @@ from ..signals import TIMES
 DEFAULT = dict(factor="指数", slots=["00", "01"], side=-1, days=5, entry=85, exit=50,
                session="全天", size=.25, sizing="固定")
 HOLD = dict(DEFAULT, factor="当月持有", slots=["00"], side=1, days=1)
-OPTIONS = {"factor": ["指数", "ETF", "期限差", "指数点差", "ETF点差", "速度回归", "速度趋势", "均线偏离", "当月持有"], "side": [-1, 1], "session": ["全天", "上午", "下午"],
+FRONT = dict(DEFAULT, factor="初步信号00", slots=["00"], side=1, days=30, entry=75, exit=10)
+OPTIONS = {"factor": ["指数", "ETF", "期限差", "指数点差", "ETF点差", "速度回归", "速度趋势", "均线偏离", "当月持有", "初步信号00"], "side": [-1, 1], "session": ["全天", "上午", "下午"],
            "sizing": ["固定", "阶梯", "波动降仓"]}
 SLOTS = ("00", "01", "02", "03")
 
@@ -40,8 +41,10 @@ def validate(spec):
             raise ValueError("阈值或仓位数值无效")
     if not 0 <= spec["exit"] < spec["entry"] <= 100 or not 0 < spec["size"] <= 1:
         raise ValueError("阈值或仓位越界")
-    if spec["factor"] == "当月持有" and spec != HOLD:
-        raise ValueError("当月持有只接受标准单向基准参数")
+    if spec["factor"] == "当月持有" and spec != dict(HOLD, size=spec["size"]):
+        raise ValueError("当月持有仅允许改变目标比例")
+    if spec["factor"] == "初步信号00" and spec != dict(FRONT, size=spec["size"]):
+        raise ValueError("初步信号00 采用30日指数年化25/90，方向调整后填75/10，固定仓位")
     return spec
 
 
@@ -72,7 +75,18 @@ def features(market, end, factor, slots):
 
 def signals(market, product, start, end, spec, cache=None):
     validate(spec)
-    if spec == HOLD:
+    if spec["factor"] == "初步信号00":
+        from ..strategy import Strategy, intentions
+        front = market.loc[market.slot.eq("00") & market.trade_date.le(end)]
+        series = intentions(front, Strategy(product=product, window=30, entry=25, exit=90))
+        frame = series.loc[series.日期.ge(start)].reset_index(drop=True)
+        if frame.empty or frame.历史日数.min() < 30:
+            raise ValueError("初步信号00 需要30个完整交易日预热")
+        frame["目标仓位"] = frame.信号 * spec["size"]
+        frame["允许交易合约"] = product+"00"
+        frame["原因"] = frame.信号.map({1: "指数年化低于等于25分位", 0: "指数年化高于等于90分位"})
+        return frame
+    if spec["factor"] == "当月持有":
         bars = market.loc[market.slot.eq("00") & market.trade_date.between(start, end)].sort_values("minute_end")
         times = bars.minute_end.dt.strftime("%H:%M")
         if bars.empty or any(tuple(group) != TIMES for _, group in times.groupby(bars.trade_date)):

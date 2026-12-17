@@ -282,6 +282,8 @@ class LabTests(TestCase):
     def test_feature_prefix(self):
         market = self.raw.query("product == 'IF'").copy()
         for factor in rules.OPTIONS["factor"]:
+            if factor == "初步信号00":
+                continue  # Requires 30 full sessions. Tested on its own grid.
             rule = rules.HOLD if factor == "当月持有" else dict(self.rule, factor=factor, slots=["00","01"])
             baseline = rules.signals(market,"IF","2026-12-08","2026-12-09",rule)
             changed = market.copy()
@@ -289,6 +291,25 @@ class LabTests(TestCase):
                          "index_basis_points","etf_basis_points"]] = -500.
             actual = rules.signals(changed,"IF","2026-12-08","2026-12-09",rule)
             pd.testing.assert_frame_equal(actual.iloc[:120],baseline.iloc[:120])
+
+    def test_dividend_upgrade(self):
+        stop = Event()
+        stop.set()
+        cfg = dict(self.config, 最少成交日=3, 调用上限=1)
+        path = experiment.run(self.root, cfg, self.policy, Settings(), None, lambda *_:None, stop)
+        old = experiment.load(path)
+        del old["分红版本"], old["撮合"]["twap_at_close"]
+        old.update(调用=1, 试验=[dict(编号=1, 轮次=1, 规则=self.rule, 状态="模拟异常", 模型="test")])
+        experiment.finish_round(old, 1, "单向", "旧任务")
+        experiment.save(path, old)
+        stop.clear()
+        experiment.run(self.root, cfg, self.policy, Settings(), None, lambda *_:None, stop, path)
+        new = experiment.load(path)
+        self.assertEqual(experiment.load(path.with_suffix(".pre-dividend.bak")), old)
+        self.assertEqual(new["调用"], 1)
+        self.assertIn("分红损益", new["试验"][0]["验证"])
+        self.assertNotIn("留出", new)
+        self.assertEqual(new["排行榜"], [1])
 
     def test_v1_resume_and_preserve(self):
         stop = Event()
