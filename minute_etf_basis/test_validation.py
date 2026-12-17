@@ -51,7 +51,7 @@ class Audit(TestCase):
         data.loc[times == "10:02", "etf_volume_shares"] = 300000
         data.loc[times == "15:00", ["future_close", "etf_close"]] = [4000., 4.01]
         save_month(self.root, [data])
-        result = run_intents(self.root, flags((10, "10:00", 1)), Policy(lots=1, open_minutes=2))
+        result = run_intents(self.root, flags((10, "10:00", 1)), Policy(lots=1, open_minutes=2), Settings(sync=False))
         self.assertEqual(result["成交"][["分钟", "数量"]].values.tolist(),
                          [["10:01", 150000], ["10:02", 1], ["10:02", 99000]])
         self.assertEqual(result["订单"].撤销.tolist(), [0, 51000])
@@ -113,7 +113,7 @@ class Audit(TestCase):
         save_month(self.root, [session(10, 9), session(11, 10)])
         data = flags((10, "10:00", 1), (10, "10:01", 1), (10, "10:03", 0),
                      (11, "09:31", np.nan), (11, "09:32", 0))
-        cfg = Settings(etf_limit=.01, share_unit=100, quota=100000000)
+        cfg = Settings(sync=False, etf_limit=.01, share_unit=100, quota=100000000)
         out = run_intents(self.root, data, Policy(lots=2, initial_shares=300000,
                                                    open_minutes=2, close_minutes=2), cfg)
         self.assertEqual(out["决策"].处理.tolist()[1:4], ["已有在途订单", "窗口结束，期货配平", "ETF 日内反向，两腿作废"])
@@ -135,7 +135,7 @@ class Audit(TestCase):
         for key in ("每日", "成交", "持仓", "订单", "指令"):
             pd.testing.assert_frame_equal(out[key], replay[key])
         solo = run_intents(self.root, data.iloc[[0, 3, 4]], Policy(lots=1, open_minutes=1, close_minutes=1),
-                           Settings(etf_limit=0))
+                           Settings(sync=False, etf_limit=0))
         self.assertEqual(solo["指令"].数量.tolist(), [1, 300000, 1])
         self.assertEqual(solo["组合"].期货手数.tolist(), [0, 0])
 
@@ -162,12 +162,12 @@ class Audit(TestCase):
         def replay(*orders, **opts):
             return run_backtest(pd.DataFrame(orders, columns=COLUMNS), self.root, Settings(**opts))
         pair = [leg(size=4), leg("510300", "卖出", 800, algo="GPercent", rate=.5)]
-        self.assertEqual(replay(*pair)["订单"].成交.tolist(), [4, 500])
+        self.assertEqual(replay(*pair, sync=False)["订单"].成交.tolist(), [4, 500])
         self.assertEqual(replay(*pair, sync=True)["订单"].成交.tolist(), [2, 400])
         out = replay(leg(size=5, start="11:30", end="13:01"),
                      leg("510300", "买入", 200), leg("510300", "买入", 500, group="002"),
                      leg(size=100, start="14:56", group="003", algo="GPercent", rate=.2),
-                     fast=True, share_unit=100)
+                     sync=False, fast=True, share_unit=100)
         self.assertEqual(out["成交"][["分钟", "数量"]].values.tolist(),
                          [["10:00", 200], ["10:00", 100], ["10:01", 300], ["10:02", 100],
                           ["11:30", 2], ["13:01", 3], ["14:56", 20], ["14:57", 30]])
@@ -412,7 +412,7 @@ class Audit(TestCase):
         policy = Policy(initial_shares=1200000, batch_by_base=True, fraction=.5, add=True,
                         open_start="10:00", open_end="10:00")
         result = run_intents(self.root, flags((10,"09:58",1),(10,"09:59",1),(10,"10:00",1)),
-                             policy, Settings(fast=True,etf_limit=.1))
+                             policy, Settings(sync=False, fast=True,etf_limit=.1))
         self.assertEqual(result["成交"].分钟.unique().tolist(), ["10:00", "10:01"])
         self.assertEqual(result["成交"].方向.iloc[-1], "卖平")
         self.assertEqual(result["订单"].撤销.tolist(), [0,500000,0])
@@ -433,14 +433,14 @@ class Audit(TestCase):
         for change in (0, -1):
             data = flags((10,"10:00",1), (10,"10:01",1), (10,"10:02",change), (11,"09:31",np.nan))
             out = run_intents(self.root, data, Policy(lots=8, open_minutes=4, initial_cash=12345678),
-                              Settings(etf_limit=.1, fast=True))
+                              Settings(sync=False, etf_limit=.1, fast=True))
             orders = out["订单"]
             self.assertEqual(orders.成交.tolist(), [4,200000,3])
             self.assertEqual(orders.撤单分钟.tolist(), ["10:02","10:02",""])
             self.assertEqual(orders.方向.tolist(), ["买开","卖出","卖平"])
             self.assertEqual(orders.参与率.iloc[-1], .30)
             replay = run_backtest(export_results(out, self.root)/"撤单回放.csv", self.root,
-                                  Settings(etf_limit=.1, fast=True, share_unit=100, quota=12345678),
+                                  Settings(sync=False, etf_limit=.1, fast=True, share_unit=100, quota=12345678),
                                   through="2026-12-11")
             for table in ("每日", "订单", "成交", "持仓"):
                 pd.testing.assert_frame_equal(out[table], replay[table])
@@ -453,7 +453,7 @@ class Audit(TestCase):
         save_month(self.root, [session(10,9)])
         out = run_intents(self.root, flags((10,"10:00",-1), (10,"10:01",0)),
                           Policy(lots=4, open_algo="GPercent", open_rate=.6, balance_rate=.01),
-                          Settings())
+                          Settings(sync=False))
         self.assertEqual(out["订单"].成交.tolist(), [4,600000,2])
         self.assertEqual(out["组合"].期货手数.tolist(), [-2])
         self.assertEqual(out["成交"].分钟.tolist()[-2:], ["10:02","10:03"])
@@ -461,7 +461,7 @@ class Audit(TestCase):
         frame["future_volume"] = 2.
         save_month(self.root, [frame])
         out = run_intents(self.root, flags((10,"10:00",-1),(10,"10:01",0)),
-                          Policy(lots=8, open_algo="GPercent", open_rate=.9, balance_rate=.5))
+                          Policy(lots=8, open_algo="GPercent", open_rate=.9, balance_rate=.5), Settings(sync=False))
         self.assertEqual(out["订单"].成交.tolist(), [1,900000,2])
         self.assertEqual(out["组合"].期货手数.tolist(), [-3])
 
@@ -515,7 +515,7 @@ class Audit(TestCase):
         frames[2].loc[frames[2].minute_end.dt.strftime("%H:%M").eq("14:31"), "etf_volume_shares"] = 142700.
         frames[3].loc[frames[3].minute_end.dt.strftime("%H:%M").le("09:32"), "etf_volume_shares"] = 0.
         save_month(self.root, frames)
-        cfg = Settings(etf_limit=1., share_unit=100)
+        cfg = Settings(sync=False, etf_limit=1., share_unit=100)
         out = run_intents(self.root, flags((15,"10:00",1),(18,"09:31",np.nan)),
                           Policy(lots=1, close_minutes=2), cfg)
         self.assertEqual(out["组合"].ETF偏离.tolist(), [-300000,-300000,-157300,0])

@@ -73,19 +73,23 @@ def features(market, end, factor, slots):
     return values
 
 
+def front_signals(market, product, start, end, size, window=30, entry=25, exit_level=90):
+    from ..strategy import Strategy, intentions
+    front = market.loc[market.slot.eq("00") & market.trade_date.le(end)]
+    series = intentions(front, Strategy(product, "index", window, entry, exit_level))
+    frame = series.loc[series.日期.ge(start)].reset_index(drop=True)
+    if frame.empty or frame.历史日数.min() < window:
+        raise ValueError(f"初步信号00 需要{window}个完整交易日预热")
+    frame["目标仓位"] = frame.信号 * size
+    frame["允许交易合约"] = product+"00"
+    frame["原因"] = frame.信号.map({1: f"指数年化低于等于{entry:g}分位", 0: f"指数年化高于等于{exit_level:g}分位"})
+    return frame
+
+
 def signals(market, product, start, end, spec, cache=None):
     validate(spec)
     if spec["factor"] == "初步信号00":
-        from ..strategy import Strategy, intentions
-        front = market.loc[market.slot.eq("00") & market.trade_date.le(end)]
-        series = intentions(front, Strategy(product=product, window=30, entry=25, exit=90))
-        frame = series.loc[series.日期.ge(start)].reset_index(drop=True)
-        if frame.empty or frame.历史日数.min() < 30:
-            raise ValueError("初步信号00 需要30个完整交易日预热")
-        frame["目标仓位"] = frame.信号 * spec["size"]
-        frame["允许交易合约"] = product+"00"
-        frame["原因"] = frame.信号.map({1: "指数年化低于等于25分位", 0: "指数年化高于等于90分位"})
-        return frame
+        return front_signals(market, product, start, end, spec["size"])
     if spec["factor"] == "当月持有":
         bars = market.loc[market.slot.eq("00") & market.trade_date.between(start, end)].sort_values("minute_end")
         times = bars.minute_end.dt.strftime("%H:%M")

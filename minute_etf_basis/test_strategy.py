@@ -136,7 +136,7 @@ class Simulation(TestCase):
     def test_remainder_and_no_etf_short_when_liquidity_is_low(self):
         result = run_strategy(self.root, "2026-12-16", "2026-12-17", Strategy(window=2),
                               Policy(no_open_days=1, initial_shares=240000, lots=10, open_minutes=1,
-                                     close_minutes=1), Settings(etf_limit=.01))
+                                     close_minutes=1), Settings(sync=False, etf_limit=.01))
         self.assertEqual(result["订单"].数量.tolist(), [1,240000,1,10000])
         self.assertEqual(result["订单"].成交.tolist(), [1,10000,1,10000])
         self.assertEqual(result["组合"].ETF实仓.tolist(), [230000,240000])
@@ -195,7 +195,7 @@ class Simulation(TestCase):
     def test_sparse_intents_keep_session_feedback(self):
         data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))
         policy = Policy(no_open_days=1, initial_shares=240000, lots=1, open_minutes=1, close_minutes=1)
-        result = run_intents(self.root, data.iloc[:1], policy, Settings(etf_limit=.01), through="2026-12-17")
+        result = run_intents(self.root, data.iloc[:1], policy, Settings(sync=False, etf_limit=.01), through="2026-12-17")
         self.assertEqual(result["组合"].ETF实仓.tolist(), [230000, 240000])
         self.assertEqual(result["指令"].数量.tolist(), [1, 240000, 1, 10000])
         with self.assertRaises(ValueError):

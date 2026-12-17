@@ -112,7 +112,7 @@ def summary(state):
              f"共记录 {len(state.get('轮报',state['试验']))} 轮，模型调用 {state['调用']} 次，已报告 {state['tokens']} tokens。",
              "", "仅为历史模拟，筛选门槛不代表未来有效。每段独立从中性仓开始。按全部样本交易日复合年化（252 日），短期折算不代表未来收益。评分仍为验证累计收益减最大回撤。", ""]
     lines.append(f"分红口径 {state.get('分红版本','旧版未计')}。有覆盖时按登记日偏离底仓的份额核算红利。"
-                 f"TWAP 免额外滑点 {'是' if state.get('撮合',{}).get('twap_at_close') else '否'}。")
+                 f"两腿同步成交 {'是' if state.get('撮合',{}).get('sync') else '否'}，TWAP 免额外滑点 {'是' if state.get('撮合',{}).get('twap_at_close') else '否'}。")
     for k, (a, b) in state["区间"].items():
         lines.append(f"- {k}　{a} 至 {b}")
     lines.extend(["", "| 轮次 | 状态 | 训练年化 | 验证年化 | 验证回撤 | 规则 |", "|---|---|---|---|---|---|"])
@@ -162,7 +162,7 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
         if state["状态"] not in ("暂停", "运行中", "中断"):
             raise ValueError("该研究已经结束")
         config = state["配置"]
-        policy, cfg = type(policy)(**state["交易"]), type(cfg)(**state["撮合"])
+        policy, cfg = type(policy)(**state["交易"]), type(cfg)(**({"sync": False} | state["撮合"]))
     if not (1 <= config["轮次"] <= 100 and 1 <= config["调用上限"] <= 300
             and 1 <= config["分钟"] <= 1440 and 0 < config["回撤上限"] <= 1 and config["最少成交日"] >= 1):
         raise ValueError("请核对轮次、调用上限、时间、回撤和成交日设置")

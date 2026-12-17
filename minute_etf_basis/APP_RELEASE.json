@@ -5,6 +5,7 @@
   "plugin_examples": ["05_单合约模板", "06_多合约动态选约", "07_分位阶梯", "08_自动研究规则", "09_当月初步信号"],
   "cash_distributions": "local_artifacts/minute_etf_basis/etf_dividends.json",
   "new_ui_twap_at_close": true,
+  "default_pair_sync": true,
   "performance": {"annualization_trading_days": 252, "ranking": "validation_cumulative_minus_max_drawdown"},
   "research_guide": "AI_RESEARCH.md",
   "research": {"checkpoint": 2, "prompt": "lab/system.md", "batch": 6, "top": 3, "workers": 2},

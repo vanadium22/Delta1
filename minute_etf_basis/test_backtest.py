@@ -82,15 +82,15 @@ class BacktestTests(unittest.TestCase):
 
     def test_mixed_execution_and_sync(self):
         pair = [leg(size=20), leg("510300", "卖出", 100, algo="GPercent", rate="50%")]
-        self.assertEqual(self.simulate(*pair)["成交"].数量.tolist(), [20, 50])
-        self.assertEqual(self.simulate(*pair, sync=True)["成交"].数量.tolist(), [10, 50])
+        self.assertEqual(self.simulate(*pair, sync=False)["成交"].数量.tolist(), [20, 50])
+        self.assertEqual(self.simulate(*pair)["成交"].数量.tolist(), [10, 50])
         result = self.simulate(leg(size=80, algo="GPercent", rate=.15),
-                               leg("510300", "卖出", 100), etf_limit=0)
+                               leg("510300", "卖出", 100), etf_limit=0, sync=False)
         self.assertEqual(result["订单"].成交.tolist(), [15, 0])
 
     def test_lunch_rounding_and_shared_volume(self):
         result = self.simulate(leg(size=5, start="11:30", end="13:01"),
-                               leg("510300", "买入", 20), leg("510300", "买入", 30, group="002"), etf_limit=.30)
+                               leg("510300", "买入", 20), leg("510300", "买入", 30, group="002"), etf_limit=.30, sync=False)
         self.assertEqual(result["成交"].数量.tolist(), [20, 10, 2, 3])
         self.assertEqual(result["成交"].分钟.tolist()[-2:], ["11:30", "13:01"])
 

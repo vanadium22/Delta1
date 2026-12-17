@@ -41,7 +41,7 @@ class BacktestPanel(Panel):
         super().__init__(parent, directory)
         self.result, self.inputs = {}, {}
         self.kind, self.data = None, pd.DataFrame()
-        self.sync, self.fast = tk.BooleanVar(), tk.BooleanVar()
+        self.sync, self.fast = tk.BooleanVar(value=Settings().sync), tk.BooleanVar()
         self.twap_at_close = tk.BooleanVar(value=True)
         self.roll_mode = tk.StringVar(value="独立")
         self.end = tk.StringVar()

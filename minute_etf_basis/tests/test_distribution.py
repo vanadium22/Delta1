@@ -64,7 +64,7 @@ class Execution(TestCase):
         flags["期货"] = "IF01"
         flags["目标仓位"] = [.25, 0.]
         out = run_intents(self.root, flags, Policy(initial_shares=1200000, open_minutes=1,
-                          close_minutes=1), through="2026-12-21")
+                          close_minutes=1), bt.Settings(sync=False), through="2026-12-21")
         self.assertGreater(out["组合"].待恢复ETF份数.iloc[-2], 0)
         self.assertEqual(out["组合"].ETF偏离.iloc[-1], 0)
         self.assertEqual(out["成交"].分钟.iloc[-1], "09:31")
@@ -83,5 +83,11 @@ class Execution(TestCase):
         day = str(days[-1].date())
         with patch("minute_etf_basis.plugins.runner.read_minutes", return_value=raw):
             frame = generate_plugin(self.root, "09_当月初步信号", "IF", day, day, {"目标比例": .5})
+            other = generate_plugin(self.root, "09_当月初步信号", "IF", day, day,
+                                    {"窗口": 15, "开仓分位": 35, "退出分位": 90, "目标比例": 1})
+            with self.assertRaises(ValueError):
+                generate_plugin(self.root, "09_当月初步信号", "IF", day, day, {"开仓分位": 95})
+        self.assertEqual(other.历史日数.min(), 15)
+        self.assertEqual(other.目标仓位.dropna().tolist(), [1, 0])
         self.assertEqual(frame.信号.dropna().tolist(), [1, 0])
         self.assertEqual(frame.目标仓位.dropna().tolist(), [.5, 0.])

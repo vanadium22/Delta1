@@ -15,7 +15,7 @@ MULTIPLIER = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}
 class Settings:
     quota: float = 100_000_000
     etf_limit: float = .33
-    sync: bool = False
+    sync: bool = True
     fast: bool = False
     fast_rate: float = .30
     etf_fee: float = .00004

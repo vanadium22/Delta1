@@ -132,7 +132,7 @@ class Lab(ttk.Frame):
         self.review = self.combo(row, "交叉复核", 20)
         self.model.bind("<<ComboboxSelected>>", self.levels)
         self.models(settings.data.get("research_models", {}))
-        self.note = tk.StringVar(value="新建研究，使用回测页的交易参数和模拟费用。")
+        self.note = tk.StringVar(value="新建研究沿用回测页的两腿同步开关、交易参数和模拟费用。")
         ttk.Label(self, textvariable=self.note, wraplength=770).pack(anchor="w", pady=5)
         ttk.Label(self, text=lab.dividends.STATUS+"。企业模型仅接收规则和训练、验证的脱敏统计。留出结果不反馈。网络调用可能计费，暂停在当前请求或交易日结束后生效。",
                   wraplength=770).pack(anchor="w")
@@ -204,7 +204,7 @@ class Lab(ttk.Frame):
     def clear(self):
         self.seed = None
         self.seed_end = ""
-        self.note.set("新建研究，使用回测页的交易参数和模拟费用。")
+        self.note.set("新建研究沿用回测页的两腿同步开关、交易参数和模拟费用。")
 
     def coverage(self):
         from ..research import coverage

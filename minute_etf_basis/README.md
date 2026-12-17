@@ -1,6 +1,6 @@
 # ETF 与期指分钟基差
 
-**新回测**　先按[交接](PROJECT_HANDOFF.md)放置本机分红文件，检查覆盖日期。选择「09_当月初步信号」可按 00 指数年化前 30 日的 25/90 分位比较不同目标比例。成交与费用默认普通 TWAP 按分钟收盘价撮合，额外滑点只用于其他执行方式。同步成交须另勾选。
+**新回测**　先按[交接](PROJECT_HANDOFF.md)放置本机分红文件，检查覆盖日期。选择「09_当月初步信号」可按 00 指数年化前 30 日的 25/90 分位比较不同目标比例。成交与费用默认普通 TWAP 按分钟收盘价撮合，额外滑点只用于其他执行方式。普通回测和新建 AI 研究默认两腿同步。取消勾选可对照独立成交，旧任务按原快照续跑。
 
 **绩效口径**　研究和回测优先展示 252 交易日复合年化。回测绩效表保留底仓额度和峰值占用两种累计收益，逐日净值、实际回撤和研究排序不变。短区间年化可能放大偶然波动。详见[年化与评分](AI_RESEARCH.md#年化与评分)。
 
@@ -65,7 +65,7 @@ from minute_etf_basis.signals import EXAMPLE, normalize_signals, write_signals
 from minute_etf_basis.backtest import Settings, run_backtest, export_results
 
 instructions = normalize_signals(EXAMPLE)  # 也可直接传入策略 DataFrame 或 xlsx 绝对路径
-cfg = Settings(quota=50_000_000, sync=False, fast=False, fast_rate=0.30)
+cfg = Settings(quota=50_000_000, sync=True, fast=False, fast_rate=0.30)
 result = run_backtest(instructions, DEFAULT_OUTPUT, cfg)
 print(result["绩效"])
 folder = export_results(result, DEFAULT_OUTPUT)

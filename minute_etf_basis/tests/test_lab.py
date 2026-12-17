@@ -298,6 +298,8 @@ class LabTests(TestCase):
         cfg = dict(self.config, 最少成交日=3, 调用上限=1)
         path = experiment.run(self.root, cfg, self.policy, Settings(), None, lambda *_:None, stop)
         old = experiment.load(path)
+        self.assertTrue(old["撮合"]["sync"])
+        old["撮合"]["sync"] = False
         del old["分红版本"], old["撮合"]["twap_at_close"]
         old.update(调用=1, 试验=[dict(编号=1, 轮次=1, 规则=self.rule, 状态="模拟异常", 模型="test")])
         experiment.finish_round(old, 1, "单向", "旧任务")
@@ -306,6 +308,7 @@ class LabTests(TestCase):
         experiment.run(self.root, cfg, self.policy, Settings(), None, lambda *_:None, stop, path)
         new = experiment.load(path)
         self.assertEqual(experiment.load(path.with_suffix(".pre-dividend.bak")), old)
+        self.assertFalse(new["撮合"]["sync"])
         self.assertEqual(new["调用"], 1)
         self.assertIn("分红损益", new["试验"][0]["验证"])
         self.assertNotIn("留出", new)

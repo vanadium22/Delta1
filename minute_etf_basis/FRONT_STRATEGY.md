@@ -74,7 +74,7 @@ result = run_strategy(
     DEFAULT_OUTPUT, "2026-12-01", "2026-12-11",
     Strategy(product="IF", spot="index", window=60, entry=15, exit=80),
     Policy(initial_cash=1e8, order_cash=1e8, forecast_rate=0.33),
-    Settings(quota=1e8, etf_limit=0.33, sync=False, fast=False),
+    Settings(quota=1e8, etf_limit=0.33, sync=True, fast=False),
 )
 print(result["组合"].tail())
 folder = export_results(result, DEFAULT_OUTPUT)
