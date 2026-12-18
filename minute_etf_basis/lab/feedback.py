@@ -214,7 +214,7 @@ def next_control(rows, cfg):
                               "预期":expected,"下一步":"对照两段净收益、换手和回撤，若恶化则放弃此修改"})
 
 
-def prompt(state, review=False, count=None):
+def prompt(state, review=False, count=None, *, compact=False):
     cfg = DEFAULTS | state["配置"]
     rows = state["试验"]
     count = count or cfg["候选数"]
@@ -273,10 +273,18 @@ def prompt(state, review=False, count=None):
         info["初步信号00参数"] = FRONT
     else:
         info["选项"] = dict(info["选项"],factor=[v for v in info["选项"]["factor"] if v != "初步信号00"])
+    limit = 9500 if compact else 20000
+    def body():
+        return json.dumps(info,ensure_ascii=False,allow_nan=False,separators=(",",":"))
+    for field,keep in (("最近记录",1),("历史前三",1),("单参数敏感性",0),("最近记录",0),("历史前三",0)):
+        while len(body())>limit and len(info[field])>keep:
+            info[field].pop(0 if field=="最近记录" else -1)
+    if len(body())>limit:
+        info["领先合格规则"] = None
     return ("以低频择机和扣费后跨期稳定为目标，结合历史问题频次及单参数对照提出可证伪的修正。"
             "days 为1至最大窗口的整数。年化收益按252交易日复合，收益字段为区间累计值，份额使用按收盘ETF底仓份数计，多空相加可达200%，平均占用率是双腿名义峰值均值除额度。收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
             "时段按成交分钟，合约按匿名顺序，仅供归因。敏感性依次为字段、原值、新值、验证评分差。"
-            +json.dumps(info, ensure_ascii=False, allow_nan=False))
+            +body())
 
 
 def decode_batch(text, limit, warmup, long_only=False, require_hold=False):

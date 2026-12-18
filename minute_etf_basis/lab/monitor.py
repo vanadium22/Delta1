@@ -154,6 +154,11 @@ class Monitor(tk.Toplevel):
             if path:
                 s = self.state_data
                 text = overview(s,s.get("耗秒",0))+"\n\n"+ranking(s)+"\n\n"+"\n".join(s.get("日志",[]))
+                source = self.path or self.ctrl.active
+                if source and source.name=="WorkBuddy-ALL-v1.json":
+                    driver = lab.local_path(source.parent/"workbuddy"/"front"/"driver.json")
+                    if driver.exists():
+                        text += "\n\n前端自主研究最近任务请求诊断\n"+"\n".join(lab.load(driver).get("请求诊断",[]))
                 lab._atomic_bytes(lab.local_path(path), text.encode("utf8"))
 
     def refresh(self):
@@ -187,7 +192,7 @@ class Monitor(tk.Toplevel):
             if not live and s["状态"] == "运行中":
                 text = "磁盘记录为运行中，本窗口未连接到执行线程。"
             self.phase.configure(text=text)
-            display(self.log, "\n".join(self.ctrl.events if live else s.get("日志",[])), True)
+            display(self.log, "\n".join(self.ctrl.events if live or front else s.get("日志",[])), True)
             curve(self.canvas, history_lines(s),"历轮训练领先方案" if s.get("来源")=="WorkBuddy" else "历轮验证最高值")
         except (OSError, ValueError) as exc:
             self.phase.configure(text=str(exc))

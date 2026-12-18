@@ -21,6 +21,7 @@ from ..research import read_minutes
 from ..sessions import interval_info, resolve
 from ..signals import normalize_intents
 from ..trading.simulate import history, simulate
+from . import provider
 from .rules import DEFAULT, HOLD, features, signals, validate
 from .feedback import (DEFAULTS, LONG_ONLY, annual, annual_text, counts, decode_batch, objective, prompt, public_feedback,
                        diagnose, next_control, rank, reasons, score, sensitivity, statistics)
@@ -312,19 +313,23 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
             check()
             if budget():
                 return []
-            question = prompt(state, batch["复核"], count)
+            question = prompt(state, batch["复核"], count, compact=attempt>0)
             state["最近请求正文"] = question
             state["调用"] += 1
             state["未报用量"] += 1
-            emit("模型请求中", f"{batch['模型']} 第{batch['轮次']}轮 · 调用{state['调用']}")
+            emit("模型请求中", f"{batch['模型']} 第{batch['轮次']}轮 · 调用{state['调用']} · 正文 {len(question)} 字符")
             checkpoint()
+            sent = monotonic()
             try:
                 text, tokens = ask(batch["模型"], question)
             except (TimeoutError, RuntimeError) as exc:
-                msg = "超时" if isinstance(exc, TimeoutError) else "模型异常"
+                issue = provider.failure(exc)
+                msg = str(issue)
                 batch["异常"].append(msg)
-                emit("请求失败", msg)
+                emit("请求失败", f"{msg} · 耗时 {monotonic()-sent:.1f} 秒")
                 checkpoint()
+                if not issue.retry:
+                    raise Pause()
                 if attempt or budget():
                     return []
                 emit("等待重试", msg)

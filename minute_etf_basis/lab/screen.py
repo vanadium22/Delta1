@@ -8,7 +8,7 @@ from uuid import uuid4
 from .. import workbuddy as wb, benchmark
 from ..basis import PRODUCTS
 from ..signals import normalize_intents
-from . import experiment as lab, feedback, formula, rules, evolution, carry, regimes
+from . import provider, experiment as lab, feedback, formula, rules, evolution, carry, regimes
 
 ALL = "全部"
 LONG, SHORT = "卖ETF买期货","买ETF卖期货"
@@ -289,17 +289,22 @@ def _api(root,config,policy,cfg,ask,report,stop,resume):
             current = s["当前"]
             while not current.get("生成完毕") and current["尝试"]<2 and not budget():
                 check()
-                question = feedback.prompt(s,n%2==0,config["候选数"])
+                question = feedback.prompt(s,n%2==0,config["候选数"],compact=current["尝试"]>0)
                 s["最近请求正文"]=question
                 s["调用"]+=1
                 s["未报用量"]+=1
                 current["尝试"]+=1
-                save("模型请求中")
+                save(f"模型请求中 · 正文 {len(question)} 字符")
+                sent = monotonic()
                 try:
                     text,usage = ask(current["模型"],question)
-                except (TimeoutError,RuntimeError):
-                    current["异常"].append("模型请求失败")
-                    save("模型请求失败")
+                except (TimeoutError,RuntimeError) as exc:
+                    issue = provider.failure(exc)
+                    current["异常"].append(str(issue))
+                    save(f"模型请求失败 · {issue} · 耗时 {monotonic()-sent:.1f} 秒")
+                    if not issue.retry:
+                        current["尝试"] = 0
+                        raise lab.Pause()
                     if not budget() and current["尝试"]<2 and stop.wait(2):
                         raise lab.Pause()
                     continue

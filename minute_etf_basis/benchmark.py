@@ -164,3 +164,28 @@ def curves(m):
     levels = np.rint((points[:,indices]-points.min())*7/max(1e-12,float(np.ptp(points))))
     return [f"  - {name}　`{''.join('▁▂▃▄▅▆▇█'[int(v)] for v in path)}`"
             for name,path in zip(("策略","基准"),levels)]
+
+
+def historical(root,product,spans,trial):
+    """Build display-only comparison from current local prices. Never replay a locked final period."""
+    result = {}
+    if product not in research.PRODUCTS:
+        return result
+    for phase in ("训练","验证"):
+        m = trial.get(phase)
+        if not m or m.get("基准净值"):
+            continue
+        dates = m.get("日期") or []
+        span = spans.get(phase)
+        cutoff = spans.get("留出")
+        if (not span or not dates or len(dates)!=len(m.get("净值") or [])
+                or dates!=sorted(set(dates)) or not span[0]<=dates[0]<=dates[-1]<=span[1]
+                or (cutoff and dates[-1]>=cutoff[0])):
+            result[phase] = dict(补算说明="缺少完整日期或超出原样本边界")
+            continue
+        try:
+            values = compare(series(root,product,dates),m.get("年化收益"),m.get("平均份额使用率"))
+            result[phase] = dict(values,补算说明="按当前本地行情补算，原记录未改写")
+        except (OSError,ValueError,KeyError,TypeError):
+            result[phase] = dict(补算说明="本地行情缺失或无法读取，请核对目录和分区")
+    return result

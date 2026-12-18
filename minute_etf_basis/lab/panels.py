@@ -265,7 +265,7 @@ class Lab(ttk.Frame):
         self.active, self.events = None, []
         self.front_goal = cfg["目标"]
         def ask(settings, prompt):
-            return provider.request(key,settings["模型"],settings["推理"],prompt,system=provider.autonomous_prompt())
+            return provider.request(key,settings["模型"],settings["推理"],prompt,system=provider.autonomous_prompt(),timeout=settings["请求秒数"])
         def work():
             def report(path, text):
                 self.queue.put(("progress",(path,text)))
@@ -290,9 +290,11 @@ class Lab(ttk.Frame):
         p = panel.policy.values()
         options = {k: float(panel.inputs[k].get())/scale for k, _, scale in PARAMETERS if k not in ("quota","share_unit")}
         settings = Settings(**options, sync=panel.sync.get(), fast=panel.fast.get(), twap_at_close=panel.twap_at_close.get())
+        from time import monotonic
+        deadline = monotonic()+cfg["分钟"]*60
         def ask(name, question):
             level = cfg["推理"] if cfg["推理"] in self.catalog.get(name, []) else "default"
-            return provider.request(key, name, level, question)
+            return provider.request(key, name, level, question, timeout=min(provider.seconds(level),max(1,int(deadline-monotonic()))))
         self.active, self.events = None, []
         self.trace.configure(state="normal")
         self.trace.delete("1.0", "end")
@@ -348,6 +350,10 @@ class Library(ttk.Frame):
     def __init__(self, tabs, ctrl):
         super().__init__(tabs, padding=9)
         self.ctrl, self.items = ctrl, {}
+        self.overlays = {}
+        self.loading = None
+        self.completed = Queue()
+        self.after(200,self.poll_overlay)
         bar = ttk.Frame(self)
         bar.pack(fill="x")
         self.only = tk.BooleanVar()
@@ -393,6 +399,7 @@ class Library(ttk.Frame):
 
     def refresh(self, selected=None):
         self.items.clear()
+        self.overlays.clear()
         self.tree.delete(*self.tree.get_children())
         self.text.delete("1.0", "end")
         self.chart.delete("all")
@@ -443,10 +450,44 @@ class Library(ttk.Frame):
             raise ValueError("请先选中一行研究记录")
         return self.items[ids[0]]
 
+    def poll_overlay(self):
+        try:
+            key,values = self.completed.get_nowait()
+            self.loading = None
+            if key in self.items:
+                self.overlays[key] = values
+            self.show()
+        except Empty:
+            pass
+        finally:
+            self.after(200,self.poll_overlay)
+
     def show(self, *_):
         if not self.tree.selection():
             return
         path, state, trial, test, stress = self.chosen()
+        key = self.tree.selection()[0]
+        product = trial.get("品种",state["配置"]["品种"])
+        if product in screen.PRODUCTS and any(trial.get(k) and not trial[k].get("基准净值")
+                                              for k in ("训练","验证")):
+            if key not in self.overlays and self.loading is None:
+                self.loading = key
+                root = path.parent.parent.parent
+                spans = state["区间"]
+                source = {k:trial[k] for k in ("训练","验证") if k in trial}
+                def load_overlay():
+                    try:
+                        values = benchmark.historical(root,product,spans,source)
+                    except Exception:
+                        values = {k:dict(补算说明="补算失败，请核对原记录及行情") for k in source}
+                    self.completed.put((key,values))
+                Thread(target=load_overlay,daemon=True).start()
+            additions = self.overlays.get(key)
+            trial = dict(trial)
+            for phase in ("训练","验证"):
+                if trial.get(phase) and not trial[phase].get("基准净值"):
+                    extra = additions.get(phase,{}) if additions is not None else dict(补算说明="正在补算基准")
+                    trial[phase] = dict(trial[phase],**extra)
         performance.draw(self.chart,state,trial)
         lines = [f"任务 {state['状态']}   {trial.get('来源','旧记录')}   {trial.get('原因','')}  {trial.get('依据','')}",
                  trial.get("脚本") or f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
@@ -467,6 +508,8 @@ class Library(ttk.Frame):
             lines.append(f"实际成交与 #{trial['同成交']} 相同")
         for phase, s in (("训练", trial.get("训练")), ("验证", trial.get("验证")), ("留出", test), ("压力", stress)):
             if s:
+                if s.get("补算说明"):
+                    lines.append(phase+"　"+s["补算说明"])
                 if benchmark.describe(s):
                     lines.append(f"{phase}　"+benchmark.describe(s))
                 sharpe = "—" if s["夏普"] is None else f"{s['夏普']:.2f}"

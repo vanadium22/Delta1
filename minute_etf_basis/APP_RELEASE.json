@@ -6,6 +6,8 @@
   "workbuddy_goal": true,
   "discount_benchmark": "four-slot-index-daily-v1",
   "front_autonomous": "CodeBuddy API",
+  "front_request_diagnostics": true,
+  "historical_benchmark_display": true,
   "training_windows": [60, 120, 252],
   "walk_forward": {"fit": 252, "test": 60, "pool": "B1-B5"},
   "shared_training": false,

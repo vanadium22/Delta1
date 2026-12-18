@@ -88,12 +88,19 @@ def draw(canvas, state, trial):
             continue
         nav = part.get("基准净值") or []
         if len(nav)!=len(block)-1:
-            overlay.clear()
-            break
+            offset = 0.
+            continue
         overlay[i] = [1+offset]+[v+offset for v in nav]
         offset += nav[-1]-1
+    joined = len(overlay)==sum(bool(b) for b in paths)
     if overlay:
-        text(w*.47,15,"紫虚线 · 理论贴水","#803aa7",12,"center")
+        label = "紫虚线 · 理论贴水" if joined else "紫虚线 · 仅有基准的阶段"
+        if any(p and p.get("补算说明","").startswith("按当前") for p in parts):
+            label += "（补算）"
+        text(w*.49,15,label,"#803aa7",12,"center")
+    elif covered:
+        text(w*.49,15,"正在补算基准" if any(p and p.get("补算说明")=="正在补算基准" for p in parts)
+             else "基准缺失 · 详见统计页",gray,12,"center")
     values = [v for phase in paths+list(overlay.values()) for v in phase]
     top, bottom = 52,h-176-min(120,max(65,(h-210)*.36))
     if values:
@@ -111,8 +118,10 @@ def draw(canvas, state, trial):
             length = available*(len(block)-1)/cards[0]["交易日"] if block else reserve
             canvas.create_rectangle(x,32,x+length,bottom,fill=TINTS[i] if block else "#eef0f3",outline="white")
             title = PHASES[i-1]
-            if length>34:
+            if length>34 and not (block and i not in overlay and length>98):
                 text(x+length/2,42,title,COLORS[i] if block else gray,12,"center",True)
+            if block and i not in overlay and length>98:
+                text(x+length/2,42,title+" · 无基准",gray,12,"center",True)
             if not block:
                 text(x+length/2,(top+bottom)/2,"尚未解锁" if i==3 else "未完成",gray,12,"center")
             else:
@@ -153,7 +162,7 @@ def draw(canvas, state, trial):
         metrics = [("年化收益",pct(m["年化收益"])),("绝对收益率",pct(m["收益"])),
                    ("Sharpe","—" if sharpe is None else f"{sharpe:.2f}"),("最大回撤",pct(m["回撤"]))]
         if overlay:
-            base = annualized(offset,m["交易日"]) if i==0 else parts[i-1].get("基准年化收益率")
+            base = (annualized(offset,m["交易日"]) if joined else None) if i==0 else parts[i-1].get("基准年化收益率")
             metrics.append(("基准年化",pct(base)))
         for j,(name,val) in enumerate(metrics):
             yy = y0+61+j*(21 if overlay else 25)
