@@ -17,7 +17,7 @@ from . import provider
 from .rules import plugin_parameters
 from .feedback import DIRECTIONS, LONG_ONLY, annual_text, reasons
 from .monitor import Monitor
-from . import performance, screen
+from . import performance, screen, regimes
 
 
 class Logs(ttk.Frame):
@@ -137,6 +137,15 @@ class Lab(ttk.Frame):
         ttk.Label(self, textvariable=self.note, wraplength=770).pack(anchor="w", pady=5)
         ttk.Label(self, text=lab.dividends.STATUS+"。企业模型仅接收规则和训练、验证的脱敏统计。留出结果不反馈。网络调用可能计费，暂停在当前请求或交易日结束后生效。",
                   wraplength=770).pack(anchor="w")
+        front = ttk.Frame(self)
+        front.pack(fill="x", pady=3)
+        ttk.Label(front,text="自主目标（发至企业 API）").pack(side="left")
+        self.goal = tk.StringVar(value="寻找低换手机会，比较满仓持有和择时，检验近期及不同贴水环境下的稳定性")
+        ttk.Entry(front,textvariable=self.goal).pack(side="left",expand=True,fill="x")
+        button(front,"一键自主研究",self.autonomous)
+        button(front,"续跑自主研究",lambda: self.autonomous(True))
+        button(front,"自主报告",self.front_report)
+        ttk.Label(self,text="自主研究与 WorkBuddy 共库 · 固定四品种双向、原训练区间和交易参数 · 仅沿用主模型、推理、轮次、分钟、调用、Token 和停滞上限。请勿输入敏感信息。",wraplength=930).pack(anchor="w")
         bar = ttk.Frame(self)
         bar.pack(fill="x", pady=6)
         button(bar, "开始连续研究", self.begin)
@@ -230,10 +239,44 @@ class Lab(ttk.Frame):
         return dict(v, 模型=self.model.get(), 推理=self.effort.get(),
                     复核模型="" if self.review.get() == "无" else self.review.get(), 起点=self.seed, 已看至=self.seed_end)
 
+    def front_report(self):
+        from . import autonomous
+        root = output_directory(self.directory())
+        path = local_path(autonomous.load(root).get("报告",""))
+        if path.parent!=local_path(root/"workbuddy"/"reports") or path.suffix!=".md" or not path.is_file():
+            raise ValueError("当前任务暂无报告")
+        os.startfile(path)
+
+    def autonomous(self, resume=False):
+        from . import autonomous
+        if self.running:
+            raise ValueError("已有任务正在执行")
+        root = output_directory(self.directory())
+        if resume:
+            cfg = autonomous.load(root)["配置"]
+        else:
+            cfg = {k:int(self.fields[k].get()) for k in ("轮次","分钟","调用上限","Token预算","停滞轮数")}
+            cfg.update(目标=self.goal.get().strip(),模型=self.model.get(),推理=self.effort.get())
+        if not cfg["模型"] or cfg["模型"] not in self.catalog:
+            raise ValueError("请先在设置中获取可用企业模型")
+        self.goal.set(cfg["目标"])
+        key = stored_password(provider.key_file(self.settings))
+        self.active, self.events = None, []
+        self.front_goal = cfg["目标"]
+        def ask(settings, prompt):
+            return provider.request(key,settings["模型"],settings["推理"],prompt,system=provider.autonomous_prompt())
+        def work():
+            def report(path, text):
+                self.queue.put(("progress",(path,text)))
+            autonomous.run(root,cfg,ask,self.stop,report,resume)
+            return "done",screen.wb_path(root)
+        self.launch(work)
+
     def begin(self, resume=None):
         if self.running:
             raise ValueError("已有任务正在执行")
         root = output_directory(self.directory())
+        self.front_goal = ""
         previous = lab.load(resume) if resume else {}
         if previous.get("来源") == "WorkBuddy":
             raise ValueError("WorkBuddy 任务请使用命令行继续训练或按已锁定名单续验")
@@ -408,6 +451,9 @@ class Library(ttk.Frame):
                  trial.get("脚本") or f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
                  f"样本   {state['区间']}    主模型 {state['配置']['模型']}    本轮 {trial.get('模型','—')}",
                  f"累计调用 {state['调用']} 次，已报告 {state['tokens']} tokens，缺少用量 {state['未报用量']} 次。"]
+        if state.get("来源")=="WorkBuddy":
+            lines[-1] = "WorkBuddy 客户端用量未知，前端自主任务用量见 AI 研究日志。"
+        lines.extend(regimes.describe(trial))
         if trial.get("合约"):
             lines.append(f"策略合约 {trial['合约']}  ·  方向 {screen.label(trial)}")
         if trial.get("持有对照"):

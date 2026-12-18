@@ -8,7 +8,7 @@ from uuid import uuid4
 from . import workbuddy as wb
 from .app_settings import DEFAULT_OUTPUT, Settings, local_path, output_directory
 from .lab.performance import pct
-from .lab import screen, evolution, carry, shared
+from .lab import screen, evolution, carry, shared, regimes
 
 ROUNDS = 4
 TAGS = ("窗口", "开平阈值", "绝对贴水", "期限结构", "变化速度", "波动", "时段", "动态仓位", "复合条件")
@@ -23,6 +23,10 @@ def read_plan(path, expected, prior, parents=None, rows=None):
     if path.stat().st_size > 64000 or path.stat().st_nlink != 1:
         raise ValueError("方案文件过大或为硬链接")
     obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    return parse_plan(obj,expected,prior,parents,rows)
+
+
+def parse_plan(obj,expected,prior,parents=None,rows=None):
     if not isinstance(obj,dict) or obj.get("轮次") != expected:
         raise ValueError("请使用当前轮次")
     for k in ("分析","假设"):
@@ -92,7 +96,7 @@ def features(t):
     if "脚本" not in t or "训练" not in t:
         return "—"
     labels = {"basis":"指数年化","etf":"折算年化","points":"指数点差","dte":"到期天数",
-              "next_basis":"次月年化","clock":"时段"}
+              "next_basis":"次月年化","clock":"时段","regime":"昨日环境"}
     used = []
     for node in ast.walk(wb.formula.parse(t["脚本"])):
         if isinstance(node,ast.Name) and node.id in labels:
@@ -204,6 +208,7 @@ def summary(cycle, state):
                      f"持仓日占比 {pct(m['持仓日占比'])}，周期胜率 {pct(m['周期胜率'])}。")
     if multi:
         lines.extend(shared.sections([],top))
+        lines.extend(regimes.sections(state["试验"],top))
     lines.extend(["", "多轮训练筛选存在过拟合风险。盈利月含首尾不完整月份，低交易次数需谨慎解释。"])
     return "\n".join(lines)+"\n"
 
@@ -236,8 +241,10 @@ def keep_progress(cycle,state,entry,batch):
         cycle["结束原因"] = "达到轮次上限"
 
 
-def run(root, action, multi=False):
+def run(root, action, multi=False, *, driver=None, proposal=None, **hooks):
     private = local_path(wb.lab.folder(root)/"workbuddy"/("cycle_all" if multi else "cycle"))
+    if driver:
+        private = local_path(driver)
     with wb._writer_lock(private):
         checkpoint = local_path(private/"active.json")
         cycle = wb.lab.load(checkpoint) if checkpoint.exists() else None
@@ -260,9 +267,11 @@ def run(root, action, multi=False):
         rounds = cycle["轮报"]
         limit = cycle.get("轮次上限",ROUNDS)
         n = len(rounds)+1
+        if multi and "待测" not in cycle and state.get("当前",{}).get("文件"):
+            raise ValueError("请先从原入口续跑尚未完成的批次")
         if multi and not finished(cycle) and "待测" not in cycle and action in ("start","new"):
             if not state.get("当前",{}).get("文件") and not cycle.get("基准已检查"):
-                screen.wb_run(root,{},"独立持有对照")
+                screen.wb_run(root,{},"独立持有对照",**hooks)
                 state = ledger(root,True)
                 cycle["基准已检查"] = True
                 wb.lab.save(checkpoint,cycle)
@@ -275,7 +284,8 @@ def run(root, action, multi=False):
         parents = evolution.shortlist(state) if multi else {}
         if action=="submit" and not finished(cycle):
             if "待测" not in cycle:
-                cycle["待测"] = read_plan(plan,n,prior,parents,by_id if multi else None)
+                cycle["待测"] = (parse_plan(proposal,n,prior,parents,by_id) if proposal is not None
+                                else read_plan(plan,n,prior,parents,by_id if multi else None))
                 if multi and n==1:
                     limit = cycle["轮次上限"] = cycle["待测"]["轮次上限"]
                     cycle["停滞停止"] = cycle["待测"]["停滞停止"]
@@ -292,7 +302,7 @@ def run(root, action, multi=False):
             if multi:
                 note = cycle.get("目标","")+"。"+note
                 if "当前" in state or missing:
-                    screen.wb_run(root,scripts,note)
+                    screen.wb_run(root,scripts,note,**hooks)
             elif missing:
                 wb.run(root,"train",missing,note,proposals=scripts)
             state = ledger(root,multi)
@@ -328,6 +338,15 @@ def run(root, action, multi=False):
                       本轮前三=[t["编号"] for t in rank(recent)[:3]],
                       历史训练前三=[brief(t) for t in wb.training_order(state)[:3]])
         if multi:
+            result["当轮模板"] = {}
+            for t in recent:
+                if "训练" in t and "脚本" in t:
+                    key = t["策略名"].split("_")[-1].split(".")[0]
+                    result["当轮模板"][key] = dict(合约=t.get("合约","00"),赋值=evolution.template(t))
+            result["滚动择优"] = regimes.walk(state["试验"])
+            result["稳定性"] = {str(t["编号"]):regimes.compact(t)
+                                for t in [*recent,*parents.values(),*[r for r in state["试验"] if "基准" in r or r.get("规则",{}).get("factor")=="初步信号00"]]
+                                if "稳定性" in t}
             result["目标"] = cycle.get("目标","")
             controls = {(t["品种"],t["基准"]):t for t in state["试验"] if "基准" in t}
             result["基准失败"] = [brief(t) for t in controls.values() if "训练" not in t]

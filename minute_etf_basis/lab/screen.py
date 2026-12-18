@@ -8,7 +8,7 @@ from uuid import uuid4
 from .. import workbuddy as wb
 from ..basis import PRODUCTS
 from ..signals import normalize_intents
-from . import experiment as lab, feedback, formula, rules, evolution, carry
+from . import experiment as lab, feedback, formula, rules, evolution, carry, regimes
 
 ALL = "全部"
 LONG, SHORT = "卖ETF买期货","买ETF卖期货"
@@ -95,6 +95,14 @@ def batch(root, state, policy, cfg, phases, check, save, links=None):
             for phase,(_,_,fingerprint) in data.items():
                 if state["摘要"].setdefault(product+phase,fingerprint)!=fingerprint:
                     raise ValueError(product+" 行情发生变化，无法合并")
+        codes = {}
+        if state.get("来源")=="WorkBuddy" and "训练" in data:
+            codes = regimes.classes(data["训练"][0],product)
+            base = next((t["训练"] for t in rows if t.get("基准")=="B1" and
+                         t["品种"]==product and "训练" in t),None)
+            for old in rows:
+                if old["品种"]==product and "训练" in old and "稳定性" not in old:
+                    old["稳定性"] = regimes.evaluate(old["训练"],codes,base)
         tasks = []
         for i,t in enumerate(group,len(rows)+1):
             t.update(轮次=state["当前"]["轮次"],编号=i)
@@ -111,6 +119,10 @@ def batch(root, state, policy, cfg, phases, check, save, links=None):
         with ThreadPoolExecutor(max_workers=state["配置"].get("并行",1)) as pool:
             for trial in pool.map(work,tasks):
                 if state.get("来源")=="WorkBuddy":
+                    if codes and "训练" in trial:
+                        if trial.get("基准")=="B1":
+                            base = trial["训练"]
+                        trial["稳定性"] = regimes.evaluate(trial["训练"],codes,base)
                     evolution.compare(trial,rows)
                     if "脚本" in trial:
                         trial["持有对照"] = carry.incremental(trial,rows)
@@ -126,7 +138,7 @@ def wb_path(root):
     return wb.local_path(lab.folder(root)/"WorkBuddy-ALL-v1.json")
 
 
-def wb_run(root,scripts,note):
+def wb_run(root,scripts,note,*,model="WorkBuddy",check=None,progress=None):
     path = wb_path(root)
     with wb._writer_lock(wb.local_path(path.parent/"workbuddy")):
         if wb.record(root).exists() and "验证名单" in lab.load(wb.record(root)):
@@ -137,10 +149,12 @@ def wb_run(root,scripts,note):
         first,last = s["区间"]["训练"]
         if not wb.dividends.DISTRIBUTIONS or not wb.dividends.FIRST<=first<=last<=wb.dividends.LAST:
             raise ValueError("请先部署分红文件")
+        if "验证名单" in s:
+            raise ValueError("验证名单已锁定")
         if "当前" not in s:
             s["配置"].update(品种=ALL,方向="综合",并行=2)
             s["配置"]["轮次"]+=1
-            items = [dict(来源="WorkBuddy",模型="WorkBuddy",策略名=k,依据={"假设":note},研究方向=v["方向"],脚本=v["脚本"],继承=v.get("继承"),合约=v.get("合约","00"))
+            items = [dict(来源="WorkBuddy" if model=="WorkBuddy" else "前端自主",模型=model,策略名=k,依据={"假设":note},研究方向=v["方向"],脚本=v["脚本"],继承=v.get("继承"),合约=v.get("合约","00"))
                      for k,v in scripts.items()]
             jobs = []
             for p in PRODUCTS:
@@ -154,7 +168,25 @@ def wb_run(root,scripts,note):
                         jobs.append(dict(品种=p,方向值=1,基准=code,来源="WorkBuddy",模型="固定基准",
                                          策略名=name,依据={"假设":name+"，独立额度重放"}))
                 jobs.extend(expand(items,[p]))
+            if not scripts:
+                for p in PRODUCTS:
+                    old = [t for t in s["试验"] if t["品种"]==p and "训练" in t]
+                    if not any("稳定性" not in t for t in old) or any(t["品种"]==p for t in jobs):
+                        continue
+                    if check:
+                        check()
+                    raw,_,digest = wb.prepare(root,"训练",p,s["区间"])
+                    if s["摘要"].get(p+"训练")!=digest:
+                        raise ValueError(p+" 旧训练行情摘要不一致")
+                    codes = regimes.classes(raw,p)
+                    base = next((t["训练"] for t in old if t.get("基准")=="B1"),None)
+                    for t in old:
+                        if "稳定性" not in t:
+                            t["稳定性"] = regimes.evaluate(t["训练"],codes,base)
+                    del raw,_
             if not jobs:
+                s["配置"]["轮次"]-=1
+                lab.save(path,s)
                 return
             s["当前"] = dict(轮次=s["配置"]["轮次"],待测=jobs,文件=list(scripts))
         if s["当前"]["文件"] != list(scripts):
@@ -162,7 +194,10 @@ def wb_run(root,scripts,note):
         s["状态"]="多标的训练中"
         def save(stage):
             wb.save(path,s,stage)
-        batch(root,s,wb.POLICY,wb.CFG,["训练"],lambda *_:None,save)
+            if progress:
+                progress(stage)
+        save("准备训练")
+        batch(root,s,wb.POLICY,wb.CFG,["训练"],check or (lambda *_:None),save)
         del s["当前"]
         s["状态"]="多标的训练完成"
         save(s["状态"])

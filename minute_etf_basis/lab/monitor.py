@@ -8,7 +8,7 @@ from time import monotonic
 from . import experiment as lab
 from .feedback import annual_text, counts, rank, score
 from ..backtest import annualized
-from .provider import system_prompt
+from .provider import system_prompt, autonomous_prompt
 from ..workbuddy import report as workbuddy_report, training_order
 
 
@@ -145,7 +145,7 @@ class Monitor(tk.Toplevel):
             tabs.add(box, text=title)
         self.log = ScrolledText(self, height=7, wrap="word")
         self.log.pack(fill="x")
-        display(self.instructions, system_prompt())
+        display(self.instructions, system_prompt()+"\n\n一键自主研究\n"+autonomous_prompt())
         self.refresh()
 
     def export(self):
@@ -173,14 +173,17 @@ class Monitor(tk.Toplevel):
                         +"\n\n最近请求正文（仅含允许反馈的字段）\n"+s.get("最近请求正文","尚未请求"))
                 if s.get("来源") == "WorkBuddy":
                     display(self.instructions, "WorkBuddy 本地策略研究。仅训练和锁定验证，任务说明见 WORKBUDDY.md。")
+                    if path==self.ctrl.active and getattr(self.ctrl,"front_goal",""):
+                        display(self.instructions,"自主目标　"+self.ctrl.front_goal+"\n"+autonomous_prompt())
                     display(self.report, workbuddy_report(s))
                 else:
                     display(self.report, lab.summary(s) if s.get("版本")==2 else "旧版报告见原目录")
             s = self.state_data
             live = self.ctrl.active == path and self.ctrl.running
             seconds = s.get("耗秒",0)+(monotonic()-self.asof if live else 0)
-            self.head.configure(text=overview(s,seconds))
-            text = self.ctrl.status.get() if live else s.get("阶段",s["状态"])
+            front = path==self.ctrl.active and getattr(self.ctrl,"front_goal","")
+            self.head.configure(text=("前端自主研究 · "+front[:55]) if front else overview(s,seconds))
+            text = self.ctrl.status.get() if live or front else s.get("阶段",s["状态"])
             if not live and s["状态"] == "运行中":
                 text = "磁盘记录为运行中，本窗口未连接到执行线程。"
             self.phase.configure(text=text)

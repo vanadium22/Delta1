@@ -13,7 +13,7 @@ def template(t):
     # Strip comments and user-chosen variable names. Only expose evaluated numeric expressions.
     tree = formula.parse(t["脚本"])
     names = {k:k for k in ("enter","leave","size","clock","basis","etf","points","dte",
-                           "next_basis","confirm","q","lag","abs","where")}
+                           "next_basis","regime","confirm","q","lag","abs","where")}
     for i,stmt in enumerate(tree.body):
         name = stmt.targets[0].id
         names.setdefault(name, f"v{i+1}")

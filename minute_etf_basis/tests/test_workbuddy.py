@@ -85,6 +85,48 @@ class BuddyTests(TestCase):
             with self.assertRaisesRegex(ValueError,"锁定"):
                 cycle.run(root,"start")
 
+    def test_front_driver(self):
+        from threading import Event
+        from ..lab import autonomous, screen
+        stop = Event()
+        calls = []
+        def ask(config, prompt):
+            calls.append(json.loads(prompt))
+            for forbidden in ("验证","留出","策略名","净值","方案文件","私有分析","账户","费用滑点"):
+                self.assertNotIn(forbidden,prompt)
+            if len(calls)==1:
+                return "invalid",10
+            n = calls[-1]["轮次"]
+            if n==1:
+                stop.set()
+            jobs = [dict(方向="窗口",代码=[f"enter = (regime != 9) & (basis <= {p+n})",
+                                       "leave = basis >= 14"]) for p in (9,10,11)]
+            return json.dumps(dict(分析="私有分析",假设="降低换手",候选=jobs)),20
+
+        cfg = dict(模型="mock",推理="default",目标="测试",轮次=2,停滞轮数=0,分钟=10,调用上限=3,Token预算=100)
+        with TemporaryDirectory(dir=self.root) as tmp, patch.object(wb,"SPANS",self.spans), patch.multiple(
+                wb.dividends,FIRST="2026-01-01",LAST="2026-12-31",VERSION="test",
+                DISTRIBUTIONS=[("2026-12-01","2026-11-30","512100",.01)]), patch.object(
+                wb,"CALENDAR",{"2026-12-10":"2026-12-11","2026-12-11":"2026-12-14"}), patch.object(
+                wb,"prepare",wraps=wb.prepare) as watched:
+            root = Path(tmp)
+            for _,group in self.all_raw.groupby(self.all_raw.trade_date.str[:7]):
+                wb.research.save_month(root,[group])
+            args = root,cfg,ask,stop,lambda *_:None
+            first = autonomous.run(*args)
+            self.assertIn("暂停",first["阶段"])
+            stop.clear()
+            result = autonomous.run(*args,resume=True)
+            self.assertEqual((result["轮次"],result["调用"],result["tokens"]),(2,3,50))
+            self.assertEqual({c.args[1] for c in watched.call_args_list},{"训练"})
+            self.assertIn("训练内滚动前推",Path(result["报告"]).read_text(encoding="utf8"))
+            self.assertTrue(calls[-1]["稳定性"])
+            self.assertTrue(calls[-1]["上轮"])
+            self.assertTrue(all(v.get("完整窗")==0 for v in calls[-1]["滚动择优"].values()))
+            rows = wb.lab.load(screen.wb_path(root))["试验"]
+            self.assertEqual(sum(t["模型"]=="mock" and "训练" in t for t in rows),32)
+            self.assertFalse(any("验证" in t or "留出" in t for t in rows))
+
     def test_multi(self):
         from threading import Event
         from .. import buddy_cycle as cycle

@@ -42,6 +42,11 @@ def generate(raw, first, last, source, product="IM", side=1, slot="00"):
     for key in ("basis","etf","points"):
         history[key] = side*history[key]
     values = {k:v[offset*n:] for k,v in history.items()}
+    if any(isinstance(node,ast.Name) and node.id=="regime" and isinstance(node.ctx,ast.Load)
+           for node in ast.walk(tree)) and not any(isinstance(node,ast.Name) and node.id=="regime"
+                                                  and isinstance(node.ctx,ast.Store) for node in ast.walk(tree)):
+        from .regimes import classes
+        values["regime"] = bars.trade_date.map(classes(raw,product)).fillna(9).to_numpy()
     values["clock"] = (bars.minute_end.dt.hour*100 + bars.minute_end.dt.minute).to_numpy()
     values["next_basis"] = side*(raw.loc[raw.series.eq(product+"01")].set_index("minute_end")
                             .index_annualized_pct.reindex(bars.minute_end).to_numpy(dtype=float, na_value=np.nan))

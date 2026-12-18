@@ -42,7 +42,11 @@ class Hidden:
         return self.library.open_process(command, creationflags=creationflags | subprocess.CREATE_NO_WINDOW, **kwargs)
 
 
-def request(key, model="", effort="default", prompt=""):
+def autonomous_prompt():
+    return Path(__file__).with_name("autonomous.md").read_text(encoding="utf8")
+
+
+def request(key, model="", effort="default", prompt="", *, system=None):
     try:
         import codebuddy_agent_sdk as sdk
         if sys.platform == "win32":
@@ -56,7 +60,7 @@ def request(key, model="", effort="default", prompt=""):
         endpoint = {"endpoint": ENDPOINT}
         options = {}
         if model:
-            options.update(model=model, max_turns=1, system_prompt=system_prompt())
+            options.update(model=model, max_turns=1, system_prompt=system or system_prompt())
             if effort in LEVELS:
                 endpoint["alwaysThinkingEnabled"] = True
                 options["effort"] = effort
