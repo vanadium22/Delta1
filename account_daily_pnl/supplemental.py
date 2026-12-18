@@ -120,7 +120,8 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
             if i == 0:
                 aligned = [(*r, actual_dates[r[0].isoformat()]["swap"]) for r in rows]
             else:
-                aligned = [(reports[r[0].isoformat()], *r[1:], r[0].isoformat()) for r in rows]
+                aligned = [(reports[r[0].isoformat()], *r[1:], r[0].isoformat()) for r in rows
+                           if r[0].isoformat() in reports]
             tables[i] = (name, ("报表日", *columns[1:], "互换及场内实际日"), aligned)
         tables.append(mapping_table(actual_dates))
     if latest_days is not None:

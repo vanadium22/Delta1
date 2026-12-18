@@ -365,10 +365,14 @@ class DailyReportTests(unittest.TestCase):
             revised["累积盈亏统计"]["B9"] = -75
             revised.save(desk_path)
             revised.close()
-            self.assertEqual(app.main(manual), 2)
-            self.assertEqual(sheet["sha256"], sha256(self.outputs / "补充业务收益.xlsx"))
-            with self.assertRaisesRegex(ValueError, "无法唯一匹配"):
-                latest_report(self.outputs, current=True)
+            self.assertEqual(app.main(manual), 0)
+            pointer, different = latest_report(self.outputs, current=True)
+            self.assertEqual(pointer["day"], day)
+            self.assertIn("逐日收益核对", different["html_body"])
+            self.assertIn("+85.00", different["html_body"])
+            self.assertIn(f"{day} | {earlier} | {day} | +85.00", different["body"])
+            self.assertIn(f"{earlier} | {prior}", different["body"])
+            self.assertNotIn("暂缓发送", different["subject"])
             for swap_day, strategy_day, swap_pnl, strategy_pnl in (
                     (earlier, day, 10, 56), (day, earlier, 28, 20), (earlier, earlier, 10, 20)):
                 desk_path.write_bytes(original_desk)
@@ -410,7 +414,7 @@ class DailyReportTests(unittest.TestCase):
                     patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=({earlier: swaps[earlier]}, [])):
                 self.assertEqual(app.main([*args[:-1], str(self.root / "missing.json")]), 0)
                 notice = app.read_json(self.root / "missing.json")["mail"]
-                self.assertIn(f"收益互换日报({day})-D1.xlsx", notice["body"])
+                self.assertIn(f"收益互换日报({prior})-D1.xlsx", notice["body"])
                 self.assertEqual(notice["attachments"], [])
                 with self.assertRaisesRegex(ValueError, "阻止重发旧邮件"):
                     latest_report(self.outputs, current=True)

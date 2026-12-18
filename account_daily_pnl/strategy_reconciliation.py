@@ -326,9 +326,10 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
         ("计算口径", ("项目", "检查说明"), RULES),
     ]
     if dates and "swap_business" in business_report:
-        from .business_check import comparison_table, mapping_table
+        from .business_check import comparison_table, mapping_table, daily_table
         prior = max((day for day in (chart_calendar or days) if day < display_day), default=None)
         tables.append(mapping_table(dates))
+        tables.append(daily_table(business_report, timeline))
         tables.append(comparison_table(repo, display_day, prior, business_report, paths, current["daily"]["replacement"]))
     workbook = outputs / BOOK_NAME
     from .position_reconciliation import write_position_sheet
@@ -346,7 +347,8 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
                              plot_from=chart_start, actual_dates=dates)
 
     write_book(workbook, tables, column_widths={summary_columns[0]: 36, "类别": 32, "检查说明": 80},
-               number_formats=dict.fromkeys(("金额（元）", *summary_columns[1:], *metrics_columns, *start_columns[-2:],
+               number_formats=dict.fromkeys(("互换原报差额", "策略原报差额", "四业务合计", "盈亏统计可比收入",
+                                              "四业务差额", "金额（元）", *summary_columns[1:], *metrics_columns, *start_columns[-2:],
                                               *etf_columns[5:12], *etf_columns[13:15]), "#,##0.00"),
                add_sheets=add_positions)
 

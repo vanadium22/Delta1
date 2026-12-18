@@ -1,4 +1,4 @@
-"""Read-only latest-day comparison. No control amount feeds business PnL."""
+"""Report-date mapping and daily comparisons. No control amount feeds business PnL."""
 
 from datetime import date
 from decimal import Decimal
@@ -46,37 +46,87 @@ def linear_control(files, day):
         return {}
 
 
-def resolve_dates(calendar, start, linear_files, swaps, strategies):
-    """Match the two independent linear rows before reading account history."""
-    result, issues, cache = {}, [], {}
+def prefer_current(value, previous, current):
+    """Use a same-day override only for a close, substantially better match."""
+    if value is None or current is None:
+        return False
+    cents = Decimal("0.05")
+    gap = abs(current - value)
+    if previous is None:
+        return gap <= cents
+    return (gap <= max(cents, abs(value) / 1000)
+            and abs(previous - value) > max(cents, 10 * gap))
+
+
+def resolve_dates(calendar, start, linear_files, swaps, strategies, *, evidence=None):
+    """Reserve the most recent report first so an override cannot reuse its close."""
+    result = {day: {} for day in calendar if day >= start}
+    issues, cache, reserved = [], {}, {}
     prior = dict(zip(calendar[1:], calendar))
-    for i, day in enumerate(calendar):
-        if day < start:
+    for day in reversed(result):
+        previous = prior.get(day)
+        if not previous:
+            issues.append(f"盈亏统计（{day} 缺前一交易日历）")
             continue
         controls = linear_control(linear_files, day)
-        dates = {}
+        if not controls:
+            issues.append(f"盈亏统计（{day} 文件缺失、不可读或报表日无效）")
+            continue
+        detail = {}
         for key, name, paths in (("swap", SWAP, swaps), ("strategy", STRATEGY, strategies)):
             value = controls.get(name, {}).get("income_daily")
-            if value is None:
-                issues.append(f"盈亏统计（{day} 缺少{name}当日收入或报表日无效）")
-                continue
-            hits = []
-            for stamp in calendar[max(0, i - 1):i + 1]:
+            for stamp in (previous, day):
                 if (key, stamp) not in cache:
                     cache[key, stamp] = overview(paths.get(stamp), stamp, key == "strategy")
-                amount = cache[key, stamp]
-                if amount is not None and abs(amount - value) <= Decimal("0.05"):
-                    hits.append(stamp)
-            if len(hits) != 1:
+            before, today = cache[key, previous], cache[key, day]
+            selected, reason = previous, "默认前一交易日"
+            if prefer_current(value, before, today):
+                if reserved.get(key) == day:
+                    reason = "前一交易日，避免重复计入"
+                else:
+                    selected, reason = day, "当日金额更匹配"
+            if reserved.get(key) and prior.get(reserved[key]) != selected:
+                reason += f"，实际日 {day} 未分配"
+            reserved[key] = selected
+            if not paths.get(selected):
                 source = "收益互换" if key == "swap" else "策略台"
-                issues.append(f"{source}（{day} {name}收入 {value:,.2f} 与当日及前一交易日无法唯一匹配）")
-                continue
-            previous = result.get(prior.get(day), {}).get(key)
-            if previous and prior.get(hits[0]) != previous:
-                issues.append(f"盈亏统计（{day} {name}实际日重复或跳日，{previous} 至 {hits[0]}）")
-            dates[key] = hits[0]
-        result[day] = dates
+                issues.append(f"{source}（{selected} 缺少报表日 {day} 对应的实际日报）")
+            result[day][key] = selected
+            actual = cache[key, selected]
+            gap = difference(actual, value)
+            if gap is None or abs(gap) > Decimal("0.05"):
+                warning = "对照金额待补" if gap is None else f"原报差额 {gap:+,.2f} 元"
+                print(f"{day} {name}取 {selected}，{warning}，仅提示。", flush=True)
+            detail[key] = {"reason": reason, "income": str(value) if value is not None else None,
+                           "actual": str(actual) if actual is not None else None}
+        if evidence is not None:
+            evidence[day] = detail
     return result, issues
+
+
+DAILY_CHECK = "逐日收益核对"
+
+
+def daily_table(report, timeline):
+    groups = report["swap_business"]["groups"]
+    amounts = {group: {r["day"]: decimal_value(r["daily"]) for r in data["history"]["rows"]}
+               for group, data in groups.items()}
+    replacements = {r["day"]: r["daily"]["replacement"] for r in timeline}
+    rows = []
+    for day, pair in report["actual_dates"].items():
+        evidence = report["date_evidence"][day]
+        swap, strategy = evidence["swap"], evidence["strategy"]
+        index = report["business_daily"].get(pair["swap"], {}).get("pnl", {})
+        computed = total([decimal_value(index.get("business_total")), amounts["lending"].get(day),
+                          amounts["client_position"].get(day), replacements.get(pair["strategy"])])
+        comparable = total([decimal_value(source["income"]) for source in (swap, strategy)])
+        gaps = [difference(decimal_value(source["actual"]), decimal_value(source["income"]))
+                for source in (swap, strategy)]
+        figures = [*gaps, computed, comparable, difference(computed, comparable)]
+        rows.append((date.fromisoformat(day), pair["swap"], pair["strategy"], *map(rounded, figures),
+                     swap["reason"], strategy["reason"]))
+    return DAILY_CHECK, ("报表日", "互换实际日", "策略实际日", "互换原报差额", "策略原报差额",
+                         "四业务合计", "盈亏统计可比收入", "四业务差额", "互换取数依据", "策略取数依据"), rows
 
 
 def mapping_table(dates):

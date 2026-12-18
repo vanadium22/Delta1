@@ -67,6 +67,26 @@ def publish_complete(stage, outputs, root, target):
         raise
 
 
+def daily_comparison(rows):
+    """Use the same rounded values as the attached strategy workbook."""
+    title = "逐日收益核对（元）"
+    note = ("原报差额＝实际日报收入减《盈亏统计》对应行。四业务差额＝指增、融券、多头、替换后策略之和"
+            "减《盈亏统计》的互换日报与策略合约收入之和，不含财通、指数台和期权台。差额仅提示，不调整收益。")
+    labels = rows[0][:8]
+    lines = [title, note, " | ".join(labels)]
+    html = [f"<h2>{title}</h2><p>{note}</p>", '<table cellpadding="5" cellspacing="0" border="1" '
+            'style="border-collapse:collapse;font-size:13px"><tr style="background:#e7eff6">',
+            *(f"<th>{escape(label)}</th>" for label in labels), "</tr>"]
+    for row in reversed(rows[1:]):
+        cells = [row[0].strftime("%Y-%m-%d"), *row[1:3]]
+        for i, number in enumerate(row[3:8], 3):
+            cells.append("待补" if number is None else format(number, "+,.2f" if i in (3, 4, 7) else ",.2f"))
+        lines.append(" | ".join(cells))
+        html.append("<tr>" + "".join(f'<td align="right">{escape(value)}</td>' for value in cells) + "</tr>")
+    html.append("</table>")
+    return "\n".join(lines), "".join(html)
+
+
 def create_manifest(outputs, *, validate_only=False):
     outputs = Path(outputs).resolve()
     book_path = outputs / BOOK_NAME
@@ -142,9 +162,19 @@ def create_manifest(outputs, *, validate_only=False):
     sections = []
     if actual:
         body = (f"盈亏统计报表日 {mail_day}。互换、2602、5524 实际日 {actual['swap']}。"
-                f"策略台、5526 实际日 {actual['strategy']}。指数台和期权台取该期盈亏统计。")
+                f"策略台、5526 实际日 {actual['strategy']}。指数台和期权台取《盈亏统计_{mail_day}_linear_real.xlsx》。"
+                f"指增、融券、多头取《收益互换日报({actual['swap']})-D1.xlsx》，"
+                f"2602、5524 取《场内账户_{actual['swap']}.xlsx》。"
+                f"策略台取《D1策略台日报_{actual['strategy']}.xlsx》，"
+                f"5526 取《场内账户_{actual['strategy']}.xlsx》。")
         descriptions = {}
         sections.append(f"<p>{escape(body)}</p>")
+        from .business_check import DAILY_CHECK
+        check = dict(content).get(DAILY_CHECK)
+        if check:
+            text_table, html_table = daily_comparison(check)
+            body += "\n\n" + text_table
+            sections.append(html_table)
     for _, name, cid in parts:
         if cid:
             title = escape(Path(name).stem.replace("_", " · "))

@@ -35,7 +35,7 @@
   "manual_confirmation": "Windows MessageBoxW, default No, interactive Y fallback on dialog failure",
   "manual_resend": "../收益统计_强制发送.cmd",
   "resend_state": "mail/current.json",
-  "desk_earnings_date": {"source": "linear summary on report date", "cache_version": 4, "swap_strategy_tolerance_cny": 0.05},
+  "desk_earnings_date": {"source": "linear summary on report date", "cache_version": 4, "default_business_day": "previous trading day", "same_day_match_floor_cny": 0.05, "relative_gap_limit": 0.001, "improvement_factor": 10},
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",
   "swap_history_sync": {"status": "data/reports/swap/_index_enhancement_sync.json", "source_scan_seconds": 30, "file_seconds": 40, "run_seconds": 180},
   "index_enhancement": {"account": "5524", "source_sheet": "存续合约估值", "outputs": ["指数增强收益.png", "指数增强历史收益.png", "index_enhancement_pnl.json"], "schema_version": 6, "all_hedges": "same-period OTC hedge PnL + 5524 net PnL", "history_start": "uses business_chart_start", "history_policy": "fetch only new, missing or invalid dates in the chart window and its prior trading-day baseline", "direction_corrections": "restate verified contract history using the latest confirmed direction and record source rows", "cumulative_fallback": "chain comparable OTC closes from the opening baseline or first verified joint close", "fixed_history": "pending-source-workbook"},

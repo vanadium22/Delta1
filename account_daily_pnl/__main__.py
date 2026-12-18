@@ -418,7 +418,9 @@ def _generate(args, root, outputs, now, stack):
         sources = dict(sources)
         if swap["date"] and swap.get("path"):
             sources[swap["date"]] = Path(swap["path"])
-        actual_dates, issues = resolve_dates(report_calendar, chart_start, linear, sources, strategy_source[0])
+        date_evidence = {}
+        actual_dates, issues = resolve_dates(report_calendar, chart_start, linear, sources, strategy_source[0],
+                                             evidence=date_evidence)
         if issues:
             args.missing_reports = issues
             print("盈亏统计归属待核，暂缓发布：" + "；".join(issues), flush=True)
@@ -535,6 +537,7 @@ def _generate(args, root, outputs, now, stack):
             index_report["desk_days"] = {}
             index_report["date_issues"] = []
             index_report["actual_dates"] = actual_dates
+            index_report["date_evidence"] = date_evidence if unified else {}
             charts.update(publish_supplemental(REPO, root, outputs, report_calendar, business["facts"], config,
                                               args.no_wind, report_state, allocation_tables=tables,
                                               contract_tables=contract_tables, start=chart_start,

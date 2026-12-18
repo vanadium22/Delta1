@@ -735,6 +735,7 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
                        "swap": max((day for day, values in exposure_by_day.items() if values is not None), default=None)}
     if actual_dates:
         by_actual = {pair["swap"]: day for day, pair in actual_dates.items()}
+        exposure_rows = [r for r in exposure_rows if r["day"] in by_actual]
         for row in exposure_rows:
             row["actual_day"] = row["day"]
             row["day"] = by_actual[row["actual_day"]]
