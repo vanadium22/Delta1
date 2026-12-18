@@ -23,7 +23,7 @@ SIDES = {("多头", "收取"): "lending", ("空头", "支付"): "lending",
 FOF = "财通证券资管智选FOF3号单一资产管理计划"
 EXCLUDED_COUNTERPARTIES = {DESK, FOF}
 CHARTS = {key: {"annual": name + "_年内.png", "history": name + "_历史.png"} for key, name in METRICS.items()}
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 
 def excluded(row, code):
@@ -148,6 +148,10 @@ def read_business_snapshot(path, expected_sha):
                 earnings = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
                 settled = all(decimal_value(row[field]) == ZERO for field in POSITION_COLUMNS) and not any(earnings[2:])
                 record = None, settled, earnings
+            elif (not group and counterparty == DESK and CASH_SECURITY.fullmatch(code)
+                  and settlement_currency(row) == "CNY"):
+                # Keep excluded mirror balances for the bridge only, never as an owned position.
+                record = None, False, tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
             signature = record, direction, counterparty, settlement_currency(row), quantity, factor, price, zero_rate, opened
             if key in records:
                 if signatures[key] != signature:
@@ -301,7 +305,7 @@ def restore_fof(records, legs, exposure, counts, cash, side, prior):
     return matched, sorted(pending)
 
 
-def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None, accounts=None):
+def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None, accounts=None, controls=None):
     days = chart_days(calendar, start)
     amounts = {group: {} for group in METRICS}
     trace = {}
@@ -363,6 +367,14 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None, 
                 for key in matched.keys() & opening.keys():
                     if len(opening[key][2]) == 4:
                         opening[key] = (current[key][0], *opening[key][1:])
+                if controls is not None:
+                    from .income_audit import checked_risk, excluded_fof
+                    risk, issue = checked_risk(source, day, cache_root / "risk" / f"{day}.json", current, opening)
+                    if contract_audit is not None and contract_audit.day == day:
+                        contract_audit.loan_interest = {code: v[1] for code, v in risk.items() if v[1]}
+                    excluded, notes_fof = excluded_fof(legs, current, opening, day) if not rollover else ({}, {})
+                    controls[day] = (risk, issue, excluded, notes_fof)
+                    detail["loan"] = str(sum((v[1] for v in risk.values()), ZERO))
                 baseline = opening
                 prior_reported = old_reported
                 changes, _, notes = otc_changes(current, opening, rollover_positions=current if rollover else None,
@@ -453,16 +465,18 @@ def supplement_prices(calendar, trace, accounts, root, config, no_wind):
 
 
 def publish_swap_business(outputs, calendar, start, sources, cache_root, *, accounts, tables, contract_audit=None,
-                          data_root=None, config=None, no_wind=True, actual_dates=None):
+                          data_root=None, config=None, no_wind=True, actual_dates=None, facts=None):
     from .business_charts import write_swap_business_chart
     from .hedge_attribution import attribute
 
-    otc, trace = daily_changes(calendar, start, sources, cache_root, contract_audit=contract_audit, accounts=accounts)
+    controls = {}
+    otc, trace = daily_changes(calendar, start, sources, cache_root, contract_audit=contract_audit,
+                               accounts=accounts, controls=controls)
     if data_root is not None:
         supplement_prices(calendar, trace, accounts, data_root, config or {}, no_wind)
     detail_days = {contract_audit.day} if contract_audit is not None else None
     amounts, audit = attribute(calendar, start, trace, otc, accounts, cache_root / "attribution",
-                               detail_days=detail_days)
+                               detail_days=detail_days, controls=controls, facts=facts)
     tables.extend(audit)
     if contract_audit is not None:
         contract_audit.add_cash_hedges(audit)

@@ -175,12 +175,12 @@ def wan_series(rows, field):
     return [float(Decimal(row[field]) / WAN) if row[field] is not None else None for row in rows]
 
 
-def profit_plot(canvas, rows, latest, start, *, daily_label="每日总收益", cumulative_label="累计"):
+def profit_plot(canvas, rows, latest, start, *, daily_label="每日总收益", cumulative_label="累计", gap=False):
     canvas.panel(46, 125, 1000, 365)
     canvas.text(76, 173, daily_label, size=27, bold=True)
     canvas.text(79, 210, "当日（万元）", size=17, color=MUTED)
     canvas.text(1010, 210, f"{cumulative_label}（万元）", size=17, color=BLUE, align="right")
-    for x, color, label in ((656, RED, "盈利"), (744, GREEN, "亏损")):
+    for x, color, label in ((656, RED, "正差" if gap else "盈利"), (744, GREEN, "负差" if gap else "亏损")):
         canvas.fill(x, 156, 22, 10, color)
         canvas.text(x + 30, 169, label, size=17, color=MUTED)
     canvas.line(829, 162, 855, 162, BLUE, 3)
@@ -215,7 +215,8 @@ def profit_plot(canvas, rows, latest, start, *, daily_label="每日总收益", c
 
 def profit_metrics(canvas, latest, start, *, daily_label="当日总收益", cumulative_label=None):
     canvas.panel(PANEL_X, 125, PANEL_W, 365)
-    canvas.text(1097, 173, f"{latest['day']} 收益" if latest else "收益待补", size=27, bold=True)
+    metric = "差额" if daily_label == "当日差额" else "收益"
+    canvas.text(1097, 173, f"{latest['day']} {metric}" if latest else metric + "待补", size=27, bold=True)
     canvas.panel(1095, 199, 393, 111, HIGHLIGHT)
     for key, label, y in (
         ("daily", daily_label, 283),
@@ -340,7 +341,8 @@ def write_swap_business_chart(path, rows, *, title, start, scope, review=None, i
                      actual=latest.get("actual_day") if latest else None)
         profit_plot(canvas, rows, day, start)
         profit_metrics(canvas, latest, start)
-        canvas.text(49, 524, "场外四项收益变动 ＋ 2602 归属净收益 ＋ 业务间对冲补回 ＋ 剩余敞口损益划转", size=17, color=MUTED)
+        caption = "场外四项收益变动 ＋ 2602 归属净收益 ＋ 业务间对冲补回 ＋ 剩余敞口损益划转"
+        canvas.text(49, 524, caption + (" ＋ 借贷利息" if title == "融券收益" else ""), size=17, color=MUTED)
         if incomplete:
             canvas.text(1490, 524, f"{len(incomplete)} 日有缺价未调整标的，详见日汇总", size=17, color=RED, align="right")
         if review:
@@ -420,3 +422,37 @@ def draw_index_exposure(canvas, rows):
     canvas.text(1106, 840, short_value, size=30, color=INK, bold=True)
     canvas.text(49, 927, "合计含指数、非策略台场外股指期货和场内 5524。占比＝实际市值净敞口 ÷ 场外指数空头市值绝对值。",
                 size=17, color=MUTED)
+
+
+def write_income_gap(path, data):
+    from .income_audit import REASONS
+
+    def money(n):
+        return "待核" if n is None else f"{n:+,.2f}"
+
+    rows = [{"day": r[0].isoformat(), "daily": r[7], "cumulative": r[8]} for r in data]
+    start, last = rows[0]["day"], rows[-1]
+    latest = latest_row(rows, "daily")
+    row = data[-1]
+    with image_canvas(path, 924) as canvas:
+        chart_header(canvas, "四业务收益与盈亏统计差额", start, last["day"])
+        profit_plot(canvas, rows, latest["day"] if latest else None, start,
+                    daily_label="当日差额与累计差额", cumulative_label="累计差额", gap=True)
+        profit_metrics(canvas, last, start, daily_label="当日差额", cumulative_label="区间累计差额")
+        canvas.panel(46, 510, 1468, 338)
+        canvas.text(75, 554, "本期差额拆分（元）", size=26, bold=True)
+        canvas.text(1480, 553, f"四业务 {money(row[5])}  减  盈亏统计可比收入 {money(row[6])}  ＝  {money(row[7])}",
+                    size=21, align="right", bold=True)
+        for i, (name, value) in enumerate(zip(REASONS, (*row[9:14], row[3], row[4], row[14]))):
+            x, y = 75 + (i // 4) * 731, 607 + 45 * (i % 4)
+            canvas.text(x, y, name, size=21, color=MUTED)
+            canvas.text(x + 646, y, money(value), size=23, bold=True, align="right",
+                        color=signed_color(value) if value is not None else MUTED)
+        missing = sum(r["daily"] is None for r in rows)
+        if missing:
+            canvas.text(1113, 449, f"{missing} 期缺对照，累计待补", size=18, color=MUTED)
+        canvas.line(75, 764, 1480, 764)
+        loan = money(row[15]) + " 元" if not row[16] else "待核，详见附件"
+        canvas.text(75, 802, f"互换实际日 {row[1]}    策略实际日 {row[2]}    融券已计借贷利息 {loan}（不重复加总）",
+                    size=19, color=MUTED)
+        canvas.text(49, 890, "四业务为指增、融券、多头及替换后策略台。可比收入取互换日报与策略合约。正差表示四业务较高，缺数不补零。", size=18, color=MUTED)

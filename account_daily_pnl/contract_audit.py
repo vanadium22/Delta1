@@ -13,7 +13,8 @@ from shared_data.io import atomic_json, sha256
 
 from .index_enhancement import label, otc_changes, swap_direction
 from .ledger import ZERO
-from .swap_business import SIDES
+from .swap_business import SIDES, FOF
+from .strategy_pnl import DESK
 from .swap_report import EARNINGS_COLUMNS, VALUATION_SHEET, WORKBOOK_ERRORS, ReportError, settlement_currency, valuation_columns
 
 
@@ -137,6 +138,7 @@ class ContractAudit:
         self.fof_notes = {}
         self.transfers = defaultdict(list)
         self.cash_hedges = defaultdict(list)
+        self.loan_interest = {}
 
     def select(self, sources):
         self.day = max(self.days.keys() & sources.keys(), default=None)
@@ -182,6 +184,11 @@ class ContractAudit:
         meta = {}
         source_columns = {}
         failures = {}
+        source_keys, owners = defaultdict(list), defaultdict(list)
+        for (stamp, group), lines in self.lines.items():
+            if stamp == self.day:
+                for line in lines:
+                    owners[line.key].append((group, line.pnl))
         traced = {(day, line.key) for (day, _), lines in self.lines.items() for line in lines}
         traced.update((self.days[day], key) for day, key in tuple(traced))
         needed = {self.day, self.days.get(self.day)} & sources.keys()
@@ -206,6 +213,7 @@ class ContractAudit:
                 if (day, key) in traced:
                     meta.setdefault((day, key), (n, row))
                 if day == self.day:
+                    source_keys[key].append((n, label(row["交易对手名称"])))
                     for bucket in dict.fromkeys((group, revision["to_group"] if revision else None)):
                         if bucket:
                             raw[bucket].append((date.fromisoformat(day), filename, n, dict(zip(keys, cells))))
@@ -231,6 +239,10 @@ class ContractAudit:
                     else:
                         for line in lines:
                             computed.append(self.contract_row(date_cell, previous_day, business, part, line, meta, note))
+                    if group == "lending" and day == self.day:
+                        for code, interest in self.loan_interest.items():
+                            computed.append((date_cell, business, "借贷合约利息", None, code, *(None,) * 4,
+                                             interest, *(None,) * 9, "风险盈亏统计的独立当日借贷合约利息", None))
                     for code, quantity, pnl in self.cash_hedges[day, group]:
                         computed.append((date_cell, business, "2602场内对冲", None, code, None, None, None, quantity,
                                          pnl, *(None,) * 9, "含历史对冲仓，见业务敞口明细及2602逐笔归属", None))
@@ -244,6 +256,31 @@ class ContractAudit:
             source_table.sort(key=lambda row: (row[0], row[5]))
             tables.extend([(f"{business}合约原表", (*RAW_COLUMNS, *(name for name, _ in source_columns)), source_table),
                            (f"{business}合约计算", CALC_COLUMNS, computed)])
+        if self.day:
+            checks = []
+            names = {key: part for groups in BUSINESSES.values() for key, part in groups.items()}
+            for key in sorted(source_keys.keys() | owners.keys()):
+                entries, booked = source_keys[key], owners[key]
+                party = entries[0][1] if entries else ""
+                if len(booked) > 1:
+                    status = "重复归属待核"
+                elif booked:
+                    status = "缺收益待核" if booked[0][1] is None else "已计入"
+                    if not entries:
+                        status += "，前日合约退出"
+                elif party == DESK:
+                    status = "策略台镜像排除"
+                elif party == FOF:
+                    status = "财通未纳入，见场内外配对核查"
+                else:
+                    status = "未纳入，复核业务范围"
+                if len(entries) > 1:
+                    status += "，原表重复行"
+                checks.append((date.fromisoformat(self.day), *key, "、".join(str(i) for i, _ in entries),
+                               "、".join(names[g] for g, _ in booked), len(booked),
+                               booked[0][1] if len(booked) == 1 else None, status))
+            tables.append(("合约纳入核查", ("交易日", "合约编号", "标的代码", "当日原表行号", "计入分项",
+                                      "计入次数", "合约日收益（元）", "业务核查"), checks))
         return tables
 
     def contract_row(self, day, prior, business, part, line, meta, note):

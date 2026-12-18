@@ -5,7 +5,7 @@ from decimal import Decimal
 from .ledger import ZERO, total
 
 
-REPORTING_START = "2026-12-08"
+REPORTING_START = "2026-12-14"
 
 
 def report_target(completed, requested=None):

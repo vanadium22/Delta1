@@ -331,9 +331,9 @@ def top_moves(items):
     return "、".join(f"{code} {value / 10000:+.2f}" for code, value in ranked[:3])
 
 
-def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=None):
+def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=None, controls=None, facts=None):
     combined = {g: {} for g in METRICS}
-    daily, symbols, fills = [], [], []
+    daily, symbols, fills, pairs = [], [], [], []
     state = None
     interrupted = False
     for prev, day in zip(calendar, calendar[1:]):
@@ -395,6 +395,9 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                 state, interrupted = {}, False
             elif cash is None or any(item["events"] for item in cash.values()):
                 interrupted = True
+        if controls and day in controls and facts is not None:
+            from .income_audit import audit_day
+            pairs.extend(audit_day(day, facts.get(day, {}), cash or {}, trace[day], result, *controls[day]))
         pending_fof = trace[day].get("fof_pending", [])
         if pending_fof:
             status += " 财通未补回待核 " + "、".join(pending_fof)
@@ -404,7 +407,8 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
             changes = [amounts for (_, owner), amounts in transfers.items()
                        if owner == g and amounts[0] is not None]
             adj = [total([item[i] for item in changes]) for i in range(3)] if result else [None] * 3
-            actual = total([otc_value, cash_value, *adj[:2]])
+            loan = Decimal(trace[day].get("loan", "0")) if g == "lending" else ZERO
+            actual = total([otc_value, cash_value, *adj[:2], loan])
             issue = ""
             if pending_prices and g in METRICS:
                 issue = "缺价未调整 " + "、".join(sorted(pending_prices))
@@ -423,11 +427,11 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                           " ".join(filter(None, (issue, status.strip(), trace[day]["notes"].get(g)))),
                           asset, interest, total([asset, cash_value, *adj[:2]]), *shown_adj,
                           top_moves(contributions[g]), top_moves(drivers),
-                          result["historical"][g] if result else None))
+                          result["historical"][g] if result else None, loan))
     table_data = [
         ("业务归属日汇总", ("交易日", "业务", "场外四项收益", "2602归属收益", "合计实际收益",
          "其中隔夜敞口价格收益", "2602账户对照总收益", "状态", "场外资产收益", "场外利率收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS,
-         "标的净收益前三（万元）", "对冲补回前三（万元）", "其中历史对冲仓收益"), daily),
+         "标的净收益前三（万元）", "对冲补回前三（万元）", "其中历史对冲仓收益", "另计借贷利息（元）"), daily),
         ("业务敞口明细", ("交易日", "标的", "业务", "期初场外净数量", "期末场外净数量", "2602期初数量", "2602期末数量",
          "期初净敞口", "期末原始净敞口", "昨收", "收盘", "实际净现金流", "2602归属收益", "其中隔夜敞口价格收益", "剩余期初估算数量",
          "场外资产收益", "标的敞口净收益（含对冲执行）", *PRICE_COLUMNS,
@@ -436,4 +440,7 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
         ("2602逐笔归属", ("交易日", "标的", "流水ID", "成交时间", "类型", "业务", "归属数量", "成交价", "含费净现金流",
          "场外收盘对应目标", "分配前归属数量", "分配后归属数量", "分配前尚需对冲", "原成交方向", "原开平", "原流水数量"), fills)]
     tables = [(name, columns, [(date.fromisoformat(day), *row) for day, *row in rows]) for name, columns, rows in table_data]
+    if facts is not None:
+        from .income_audit import PAIR_COLUMNS
+        tables.append(("场内外配对核查", PAIR_COLUMNS, pairs))
     return combined, tables

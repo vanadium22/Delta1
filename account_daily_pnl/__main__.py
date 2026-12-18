@@ -516,7 +516,7 @@ def _generate(args, root, outputs, now, stack):
             from .swap_business import publish_swap_business
 
             other = publish_swap_business(outputs, swap_calendar, swap_start, index_report["history_sources"],
-                                          root / "swap_business_cache", accounts=business["cash_days"], tables=tables,
+                                          root / "swap_business_cache", accounts=business["cash_days"], tables=tables, facts=business["facts"],
                                           contract_audit=contract_audit, data_root=root, config=config, actual_dates=actual_dates,
                                           no_wind=args.no_wind)
             index_report["swap_business"] = other
@@ -572,6 +572,7 @@ def _generate(args, root, outputs, now, stack):
             print("账户收益已生成，策略台对账数据待补。", flush=True)
             return 2
         if unified:
+            atomic_json(outputs / REPORT_NAME, index_report)
             pending = incomplete_reports(target, strategy_day, index_report)
             if pending or account_day != ledger_end:
                 args.missing_reports = pending or ["场内账户"]

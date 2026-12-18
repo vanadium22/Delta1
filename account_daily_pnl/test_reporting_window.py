@@ -59,7 +59,7 @@ class ReportingWindowTests(unittest.TestCase):
 
     def test_chart_restarts_but_original_history_remains(self):
         data = [{"day": day, "pnl": Decimal(value), "account": "2602", "history_pnl": 300}
-                for day, value in [("2026-12-07", 100), ("2026-12-08", 20), ("2026-12-09", -7)]]
+                for day, value in [("2026-12-11", 100), ("2026-12-14", 20), ("2026-12-15", -7)]]
         visible = account_chart_rows(data, REPORTING_START)
         self.assertEqual([r["interval_pnl"] for r in visible], [20, 13])
         self.assertNotIn("interval_pnl", data[1])

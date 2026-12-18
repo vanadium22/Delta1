@@ -32,7 +32,7 @@ def mark_pending(outputs, day, issues):
 
 def publish_complete(stage, outputs, root, target):
     """Publish a complete set together, keeping the previous set on failure."""
-    # Validate all eight attachments before touching the visible reports.
+    # Validate all attachments before touching the visible reports.
     key, day, local = create_manifest(stage, validate_only=True)
     if day != target:
         raise ValueError("汇总日期与目标收益日不符。")
@@ -65,26 +65,6 @@ def publish_complete(stage, outputs, root, target):
             else:
                 path.replace(stage / path.name)
         raise
-
-
-def daily_comparison(rows):
-    """Use the same rounded values as the attached strategy workbook."""
-    title = "逐日收益核对（元）"
-    note = ("原报差额＝实际日报收入减《盈亏统计》对应行。四业务差额＝指增、融券、多头、替换后策略之和"
-            "减《盈亏统计》的互换日报与策略合约收入之和，不含财通、指数台和期权台。差额仅提示，不调整收益。")
-    labels = rows[0][:8]
-    lines = [title, note, " | ".join(labels)]
-    html = [f"<h2>{title}</h2><p>{note}</p>", '<table cellpadding="5" cellspacing="0" border="1" '
-            'style="border-collapse:collapse;font-size:13px"><tr style="background:#e7eff6">',
-            *(f"<th>{escape(label)}</th>" for label in labels), "</tr>"]
-    for row in reversed(rows[1:]):
-        cells = [row[0].strftime("%Y-%m-%d"), *row[1:3]]
-        for i, number in enumerate(row[3:8], 3):
-            cells.append("待补" if number is None else format(number, "+,.2f" if i in (3, 4, 7) else ",.2f"))
-        lines.append(" | ".join(cells))
-        html.append("<tr>" + "".join(f'<td align="right">{escape(value)}</td>' for value in cells) + "</tr>")
-    html.append("</table>")
-    return "\n".join(lines), "".join(html)
 
 
 def create_manifest(outputs, *, validate_only=False):
@@ -130,8 +110,10 @@ def create_manifest(outputs, *, validate_only=False):
         expected[outputs / SUPPLEMENTAL_BOOK] = index_report["supplemental_sha256"]
     exposure_day = reporting["exposure"]["latest"] if reporting else None
     extra_charts = index_report.get("additional_charts", {})
+    from .income_audit import CHART
     image_ids = {views["annual"]: f"{group}-annual@daily" for group, views in SWAP_BUSINESS_CHARTS.items()}
     image_ids.update({f"{desk}收益.png": f"desk-{idx}@daily" for idx, desk in enumerate(DESKS)})
+    image_ids[CHART] = "income-gap@daily"
     history_charts = {views["history"] for views in SWAP_BUSINESS_CHARTS.values()}
     if not isinstance(extra_charts, dict) or extra_charts.keys() - (image_ids.keys() | history_charts):
         raise ValueError("补充收益图清单包含未知文件。")
@@ -148,7 +130,7 @@ def create_manifest(outputs, *, validate_only=False):
     target = index_report.get("requested_date")
     if reporting and target and target >= REPORTING_START:
         pending = incomplete_reports(target, report_day, index_report)
-        if pending or len(parts) != 8:
+        if pending or len(parts) != (9 if index_report.get("actual_dates") else 8):
             raise ValueError(f"{target} 报表未齐，不能发送：{'、'.join(pending) or '缺少附件'}")
     mail_day = target if reporting and target else max(filter(None, (report_day, index_day, exposure_day)))
     subject = f"业务收益分拆 汇总-{mail_day}"
@@ -169,12 +151,7 @@ def create_manifest(outputs, *, validate_only=False):
                 f"5526 取《场内账户_{actual['strategy']}.xlsx》。")
         descriptions = {}
         sections.append(f"<p>{escape(body)}</p>")
-        from .business_check import DAILY_CHECK
-        check = dict(content).get(DAILY_CHECK)
-        if check:
-            text_table, html_table = daily_comparison(check)
-            body += "\n\n" + text_table
-            sections.append(html_table)
+        parts.sort(key=lambda part: part[2] != "income-gap@daily")
     for _, name, cid in parts:
         if cid:
             title = escape(Path(name).stem.replace("_", " · "))

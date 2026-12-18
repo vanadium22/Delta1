@@ -44,8 +44,8 @@ class HedgeAttributionTests(unittest.TestCase):
             combined, tables = attribute(*args)
             self.assertEqual([combined[g][day] for g in (LEND, CLIENT)], [3, 5])
             daily = tables[0][2]
-            self.assertEqual(sum(r[3] - r[-1] for r in daily), daily[-1][6])
-            self.assertEqual(daily[0][-1], 60)
+            self.assertEqual(sum(r[3] - r[16] for r in daily), daily[-1][6])
+            self.assertEqual(daily[0][16], 60)
             _, cols, rows = tables[1]
             self.assertEqual([r[cols.index("对冲后剩余敞口数量")] for r in rows], [0, 0])
             self.assertEqual(rows[0][cols.index("期末未匹配底仓（标的）")], 20)

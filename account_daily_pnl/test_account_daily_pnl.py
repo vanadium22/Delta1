@@ -227,7 +227,7 @@ class DailyReportTests(unittest.TestCase):
         write_book(self.outputs / SUPPLEMENTAL_BOOK, [("2602每日收益", ("交易日", "日净收益"), [])])
         old = create_manifest(self.outputs)
         self.assertEqual(len(old["mail"]["attachments"]), 3)
-        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-08"})
+        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-14"})
         new = create_manifest(self.outputs)
         self.assertEqual(len(new["mail"]["attachments"]), 4)
         supplemental = new["mail"]["attachments"][-1]
@@ -238,7 +238,7 @@ class DailyReportTests(unittest.TestCase):
                  "境内指数互换台收益.png", "境内期权对冲台收益.png"]
         for name in names:
             (self.outputs / name).write_bytes(name.encode())
-        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-08",
+        atomic_json(self.outputs / INDEX_REPORT, {"valuation_date": "2026-11-30", "requested_date": "2026-12-14",
                                                   "additional_charts": {name: sha256(self.outputs / name) for name in names}})
         report = create_manifest(self.outputs)
         self.assertEqual(len(report["mail"]["attachments"]), 8)
@@ -263,7 +263,7 @@ class DailyReportTests(unittest.TestCase):
         from account_daily_pnl.test_swap_report import make_swap
         from account_daily_pnl.swap_report import VALUATION_COLUMNS
 
-        prior, earlier, day, target = "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"
+        prior, earlier, day, target = "2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16"
         strategy = self.root / "strategy-source"
         pnl_archive = self.root / "desk-source"
         atomic_json(self.root / "inputs/config.local.json", {"chart_start": "2026-12-01"})
@@ -291,6 +291,12 @@ class DailyReportTests(unittest.TestCase):
                  **quote, "标的乘数": 300, MARKET: 2000000}])
             source = load_workbook(swaps[stamp])
             source.active["B31"], source.active["C31"] = "当日累计总盈亏：", value
+            if stamp == earlier:
+                risk = source.create_sheet("风险盈亏统计")
+                risk["A5"] = "test"
+                risk.append(["标的代码", "当日盈亏", "当日场内盈亏", "当日资产收益", "当日利率收益",
+                             "当日预付金返息", "当日借贷合约利息", "合约Delta敞口", "场内Delta敞口"])
+                risk.append(["600003.SH", 7, 0, 0, 0, 0, 7, 0, 0])
             source.save(swaps[stamp])
             source.close()
             folder = pnl_archive / stamp
@@ -332,7 +338,7 @@ class DailyReportTests(unittest.TestCase):
             pointer, frozen = latest_report(self.outputs)
             current, visible = latest_report(self.outputs, current=True)
             self.assertEqual(visible, frozen)
-            self.assertEqual(len(current["local"]), 9)
+            self.assertEqual(len(current["local"]), 10)
             figure = self.outputs / "指数增强收益.png"
             original = figure.read_bytes()
             figure.write_bytes(b"changed")
@@ -368,10 +374,23 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(app.main(manual), 0)
             pointer, different = latest_report(self.outputs, current=True)
             self.assertEqual(pointer["day"], day)
-            self.assertIn("逐日收益核对", different["html_body"])
-            self.assertIn("+85.00", different["html_body"])
-            self.assertIn(f"{day} | {earlier} | {day} | +85.00", different["body"])
-            self.assertIn(f"{earlier} | {prior}", different["body"])
+            self.assertIn("cid:income-gap@daily", different["html_body"])
+            self.assertNotIn("<table", different["html_body"])
+            check_book = load_workbook(self.outputs / "策略台PnL对账.xlsx", read_only=True, data_only=True)
+            daily_rows = list(check_book["每日PnL"].values)[1:]
+            self.assertEqual(list(check_book["历史累计"].values)[-1][9], sum(r[9] for r in daily_rows))
+            checks = list(check_book["逐日收益核对"].values)
+            check_book.close()
+            self.assertEqual(checks[-1][1:4], (earlier, day, 85))
+            self.assertEqual(checks[-2][1], prior)
+            self.assertEqual(checks[-1][15], 7)
+            audit = load_workbook(self.outputs / "补充业务收益.xlsx", read_only=True, data_only=True)
+            try:
+                self.assertIn("合约纳入核查", audit.sheetnames)
+                self.assertIn("场内外配对核查", audit.sheetnames)
+                self.assertEqual([r[9] for r in audit["融券合约计算"].values if r[2] == "借贷合约利息"], [7])
+            finally:
+                audit.close()
             self.assertNotIn("暂缓发送", different["subject"])
             for swap_day, strategy_day, swap_pnl, strategy_pnl in (
                     (earlier, day, 10, 56), (day, earlier, 28, 20), (earlier, earlier, 10, 20)):
@@ -433,7 +452,7 @@ class DailyReportTests(unittest.TestCase):
             check.close()
         series = info["swap_business"]["groups"]["lending"]["history"]
         self.assertEqual(series["latest"], day)
-        self.assertEqual([x["daily"] for x in series["rows"]], ["4", "18"])
+        self.assertEqual([x["daily"] for x in series["rows"]], ["11", "18"])
         client = info["swap_business"]["groups"]["client_position"]["history"]["rows"]
         self.assertEqual([Decimal(x["daily"]) if x["daily"] else None for x in client], [4, 23])
         from account_daily_pnl.supplemental import BOOK_NAME as SUPPLEMENTAL
@@ -481,11 +500,12 @@ class DailyReportTests(unittest.TestCase):
             finally:
                 book.close()
         expected = {name for views in CHARTS.values() for name in views.values()} | {f"{desk}收益.png" for desk in DESKS}
+        expected.add("四业务收益差额.png")
         self.assertEqual(set(info["additional_charts"]), expected)
         manifest = app.read_json(result)["mail"]
         images = [a for a in manifest["attachments"] if a["path"].endswith(".png")]
-        self.assertEqual(len(images), 6)
-        self.assertEqual(len({a["content_id"] for a in images}), 6)
+        self.assertEqual(len(images), 7)
+        self.assertEqual(len({a["content_id"] for a in images}), 7)
         for a in images:
             self.assertEqual(manifest["html_body"].count(f'cid:{a["content_id"]}"'), 1)
             self.assertTrue(a["also_attach"])

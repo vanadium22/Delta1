@@ -284,6 +284,21 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
     display_day = display_day if dates else report_day
     by_actual = {pair["strategy"]: day for day, pair in dates.items()}
     displayed = [row for row in timeline if not dates or row["day"] in by_actual]
+    rules = RULES
+    if dates:
+        # The archived account series retains its original opening date. Rebase the
+        # displayed totals on the exact same report days as the chart.
+        annual, history, year = {}, {}, None
+        for row in displayed:
+            stamp = by_actual[row["day"]][:4]
+            if stamp != year:
+                annual, year = {}, stamp
+            for scope, totals in (("annual", annual), ("history", history)):
+                for key, _ in METRICS:
+                    totals[key] = total([totals.get(key, Decimal(0)), row["daily"][key]])
+                row[scope] = totals.copy()
+        rules = tuple(r for r in RULES if r[0] not in {"Excel 年内累计", "历史累计", "2025年覆盖", "5526"}) + (
+            ("累计口径", f"从报表日 {min(dates)} 累计每日收益，年内累计按报表年份重置。5526 随策略实际日取净收益。"),)
     latest_by_year = {by_actual.get(row["day"], row["day"])[:4]: row for row in displayed}
     summary = [(label, *(rounded(current[period][key]) for period in ("daily", "annual", "history")))
                for key, label in METRICS]
@@ -314,6 +329,7 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
         for group, sums in groups.items():
             start_rows.append((date.fromisoformat(stamp), group, sums["rows"],
                                rounded(Decimal(sums["realized"])), rounded(Decimal(sums["unrealized"]))))
+    audit_fields = ()
     tables = [
         ("收益汇总", summary_columns, summary),
         ("每日PnL", columns, (table_row(row, "daily") for row in displayed)),
@@ -323,13 +339,19 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
         ("ETF跨年核对", etf_columns, _etf_year_comparisons(report_days, snapshots)),
         ("合约起始日", start_columns, start_rows),
         ("数据检查", ("交易日", "检查说明"), [*source_checks, *checks]),
-        ("计算口径", ("项目", "检查说明"), RULES),
+        ("计算口径", ("项目", "检查说明"), rules),
     ]
     if dates and "swap_business" in business_report:
         from .business_check import comparison_table, mapping_table, daily_table
         prior = max((day for day in (chart_calendar or days) if day < display_day), default=None)
         tables.append(mapping_table(dates))
-        tables.append(daily_table(business_report, timeline))
+        from .business_charts import write_income_gap
+        from .income_audit import CHART
+        check = daily_table(business_report, timeline)
+        audit_fields = check[1][9:16]
+        tables.append(check)
+        write_income_gap(outputs / CHART, check[2])
+        business_report["additional_charts"][CHART] = sha256(outputs / CHART)
         tables.append(comparison_table(repo, display_day, prior, business_report, paths, current["daily"]["replacement"]))
     workbook = outputs / BOOK_NAME
     from .position_reconciliation import write_position_sheet
@@ -348,7 +370,7 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
 
     write_book(workbook, tables, column_widths={summary_columns[0]: 36, "类别": 32, "检查说明": 80},
                number_formats=dict.fromkeys(("互换原报差额", "策略原报差额", "四业务合计", "盈亏统计可比收入",
-                                              "四业务差额", "金额（元）", *summary_columns[1:], *metrics_columns, *start_columns[-2:],
+                                              "四业务差额", "累计差额", *audit_fields, "金额（元）", *summary_columns[1:], *metrics_columns, *start_columns[-2:],
                                               *etf_columns[5:12], *etf_columns[13:15]), "#,##0.00"),
                add_sheets=add_positions)
 

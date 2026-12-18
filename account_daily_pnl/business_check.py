@@ -108,6 +108,8 @@ DAILY_CHECK = "逐日收益核对"
 
 
 def daily_table(report, timeline):
+    from .income_audit import REASONS
+    running = Decimal(0)
     groups = report["swap_business"]["groups"]
     amounts = {group: {r["day"]: decimal_value(r["daily"]) for r in data["history"]["rows"]}
                for group, data in groups.items()}
@@ -123,10 +125,18 @@ def daily_table(report, timeline):
         gaps = [difference(decimal_value(source["actual"]), decimal_value(source["income"]))
                 for source in (swap, strategy)]
         figures = [*gaps, computed, comparable, difference(computed, comparable)]
+        trace = report["swap_business"].get("trace", {}).get(pair["swap"], {})
+        parts = [decimal_value(x) for x in trace.get("bridge", [None] * 5)]
+        known = [*parts, *gaps]
+        gap = rounded(figures[-1])
+        running = total([running, gap])
+        residual = difference(gap, total([rounded(v) for v in known]))
         rows.append((date.fromisoformat(day), pair["swap"], pair["strategy"], *map(rounded, figures),
-                     swap["reason"], strategy["reason"]))
+                     running, *map(rounded, parts), residual, decimal_value(trace.get("loan")),
+                     trace.get("risk_note", ""), swap["reason"], strategy["reason"]))
     return DAILY_CHECK, ("报表日", "互换实际日", "策略实际日", "互换原报差额", "策略原报差额",
-                         "四业务合计", "盈亏统计可比收入", "四业务差额", "互换取数依据", "策略取数依据"), rows
+                         "四业务合计", "盈亏统计可比收入", "四业务差额", "累计差额", *REASONS[:5], REASONS[-1],
+                         "已计融券借贷利息", "风险表说明", "互换取数依据", "策略取数依据"), rows
 
 
 def mapping_table(dates):

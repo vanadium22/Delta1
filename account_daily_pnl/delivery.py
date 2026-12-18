@@ -97,7 +97,7 @@ class WorkQueue:
 
 def load_debt(path, outputs, calendar):
     if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
+        return {d: v for d, v in json.loads(path.read_text(encoding="utf-8")).items() if d >= REPORTING_START}
     # The preceding release left an incomplete desk snapshot but no recovery ledger.
     old = outputs / REPORT_NAME
     if old.is_file():

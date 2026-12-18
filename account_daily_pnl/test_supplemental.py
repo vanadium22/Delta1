@@ -126,7 +126,7 @@ class SupplementalTests(unittest.TestCase):
             book.close()
 
     def test_scheduled_desk_source_and_supplemental_workbook_keep_gaps_visible(self):
-        anchor, first, missing, last = "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"
+        anchor, first, missing, last = "2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16"
         archive = self.root / "archive"
         for day, values in ((anchor, (30, 20, 90)), (first, (12, 23, 99)), (last, (21, 36, 120))):
             folder = archive / day
