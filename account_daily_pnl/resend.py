@@ -1,5 +1,7 @@
 """Interactive resend of a complete, frozen report through Work Automation."""
 
+import ctypes
+from ctypes import wintypes
 import json
 from pathlib import Path
 import re
@@ -50,8 +52,37 @@ def resend_request(mail, task):
             "subject_prefix": task.get("subject_prefix"), "mail_overrides": task.get("mail_overrides")}
 
 
-def show_resend(repo, outputs, work_root, data, *, rerun=None):
-    info, mail = rerun or latest_report(outputs, current=True)
+def native_confirm(title, message):
+    # Charts may have created an offscreen QGuiApplication in this process.
+    # A native dialog does not depend on Qt's display plugin or event loop.
+    box = ctypes.WinDLL("user32", use_last_error=True).MessageBoxW
+    box.argtypes = (wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT)
+    box.restype = ctypes.c_int
+    yes_no_cancel, question, default_no = 0x03, 0x20, 0x100
+    foreground, topmost = 0x10000, 0x40000
+    choice = box(None, message, title, yes_no_cancel | question | default_no | foreground | topmost)
+    if not choice:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return choice == 6  # IDYES only. Escape and close return IDCANCEL.
+
+
+def confirm_send(title, message):
+    print(message, flush=True)
+    print("正在等待邮件确认。只有选择「是」才会提交。", flush=True)
+    try:
+        return native_confirm(title, message)
+    except (OSError, AttributeError, ctypes.ArgumentError) as exc:
+        print(f"无法打开确认窗口（{exc}），改用命令行确认。", flush=True)
+        if sys.stdin is None or not sys.stdin.isatty():
+            print("没有可用的交互终端。", flush=True)
+            return False
+        try:
+            return input("是否发送本次邮件？输入 Y 并回车发送，其他输入取消：").strip().upper() == "Y"
+        except (EOFError, KeyboardInterrupt, OSError):
+            return False
+
+
+def prepare_preview(repo, work_root, mail):
     root = work_root.resolve() if work_root else find_work_automation(repo / "account_daily_pnl")
     sys.path.insert(0, str(root))
     try:
@@ -69,28 +100,30 @@ def show_resend(repo, outputs, work_root, data, *, rerun=None):
     request = resend_request(mail, tasks[0])
     preview = pipeline_api.preview(store, mail, subject_prefix=request["subject_prefix"],
                                    mail_overrides=request["mail_overrides"])
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    return pipeline_api, store, request, preview
 
-    app = QApplication.instance() or QApplication([])
-    box = QMessageBox()
-    box.setWindowTitle("指定日期补跑成功 · 是否发送邮件？" if rerun else "账户收益统计 · 重发完整汇总")
-    box.setTextFormat(Qt.PlainText)
+
+def show_resend(repo, outputs, work_root, data, *, rerun=None):
+    info, mail = rerun or latest_report(outputs, current=True)
+    print("正在核对工作台任务和收件人…", flush=True)
+    try:
+        pipeline_api, store, request, preview = prepare_preview(repo, work_root, mail)
+    except Exception as exc:
+        raise ValueError(f"报表已保留，未提交邮件。工作台发送预览失败：{exc}") from exc
+    title = "指定日期补跑成功 · 是否发送邮件？" if rerun else "账户收益统计 · 是否强制重发？"
     recipients = "\n".join(label + "  " + "、".join(preview[field])
                            for field, label in (("to", "收件人"), ("cc", "抄送"), ("bcc", "密送")) if preview.get(field))
-    box.setText(f"{preview['subject']}\n盈亏统计报表日  {info['day']}\n生成时间  {info['generated']}\n"
-                f"{recipients}\n\n版本 {info['key'][:10]} · 已核对本地文件。确认后将单独发送一次。")
-    send = box.addButton("发送邮件" if rerun else "强制发送", QMessageBox.ButtonRole.AcceptRole)
-    cancel = box.addButton("仅保留报表" if rerun else "取消", QMessageBox.ButtonRole.RejectRole)
-    box.setDefaultButton(cancel)
-    box.setEscapeButton(cancel)
-    box.exec()
-    if box.clickedButton() == send:
-        with file_lock(data / ".writer.lock", timeout=3):
-            if latest_report(outputs, current=True) != (info, mail):
-                raise ValueError("预览期间报表已更新，请重新确认。")
+    message = (f"{preview['subject']}\n盈亏统计报表日  {info['day']}\n生成时间  {info['generated']}\n"
+               f"{recipients}\n版本  {info['key'][:10]}\n\n是否发送这份报表？即使已发送过，也会再次入队。")
+    if not confirm_send(title, message):
+        print("已保留报表，未发送邮件。", flush=True)
+        return 0
+    with file_lock(data / ".writer.lock", timeout=3):
+        if latest_report(outputs, current=True) != (info, mail):
+            raise ValueError("预览期间报表已更新，未提交邮件，请重新确认。")
+        try:
             delivery = pipeline_api.send(store, request)
-        QMessageBox.information(None, "已提交工作台", f"邮件已入队，投递状态请在工作台查看。\n编号 {delivery['id']}")
-    elif rerun:
-        print("已保留补跑报表，未发送邮件。")
+        except Exception as exc:
+            raise RuntimeError(f"邮件入队结果未确认，请先在工作台核对发送记录，避免重复发送。{exc}") from exc
+    print(f"工作台邮件编号 {delivery['id']}，状态 {delivery['status']}。实际投递结果请在工作台查看。", flush=True)
     return 0

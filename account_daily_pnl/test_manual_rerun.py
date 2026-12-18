@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from . import __main__ as app
-from .resend import show_resend
+from .resend import confirm_send, show_resend
 
 
 DAY = "2026-12-15"
@@ -55,25 +55,22 @@ class ManualRerunTests(unittest.TestCase):
             confirm.assert_not_called()
 
     def test_dialog_defaults_to_no_send_and_rechecks_after_confirmation(self):
-        api, widgets = Mock(), Mock()
+        api = Mock()
         api.preview.return_value = {"subject": DAY}
-        api.send.return_value = {"id": "mock"}
+        api.send.return_value = {"id": "mock", "status": "queued"}
         task = {"program": str(self.root / "收益统计.cmd"), "result_mail": "queue"}
         tasks = Mock()
         tasks.return_value.tasks.return_value = [task]
         modules = {"mail_app": SimpleNamespace(pipeline_api=api),
                    "mail_app.store": SimpleNamespace(Store=Mock()),
-                   "mail_app.work": SimpleNamespace(WorkTasks=tasks),
-                   "PySide6.QtCore": SimpleNamespace(Qt=Mock()), "PySide6.QtWidgets": widgets}
-        box = widgets.QMessageBox.return_value
-        send, cancel = object(), object()
-        box.addButton.side_effect = [send, cancel] * 3
-        box.clickedButton.side_effect = [cancel, send, send]
+                   "mail_app.work": SimpleNamespace(WorkTasks=tasks)}
+
         def prompt():
             return show_resend(self.root, self.root, self.root, self.root, rerun=self.report)
-        with patch.dict("sys.modules", modules):
+        with (patch.dict("sys.modules", modules),
+              patch("account_daily_pnl.resend.confirm_send", side_effect=[False, True, True, True]) as confirm):
             self.assertEqual(prompt(), 0)
-            box.setDefaultButton.assert_called_once_with(cancel)
+            self.assertIn(DAY, confirm.call_args.args[1])
             api.send.assert_not_called()
             self.latest.return_value = ({"day": DAY, "key": "changed"}, {})
             with self.assertRaisesRegex(ValueError, "已更新"):
@@ -83,3 +80,40 @@ class ManualRerunTests(unittest.TestCase):
             self.assertEqual(prompt(), 0)
             api.send.assert_called_once()
             self.assertEqual(api.send.call_args.args[1]["mail"], self.report[1])
+
+            api.send.side_effect = OSError("queue")
+            with self.assertRaisesRegex(RuntimeError, "入队结果未确认"):
+                prompt()
+            self.assertEqual(api.send.call_count, 2)
+            self.assertEqual(confirm.call_count, 4)
+
+    def test_offscreen_qt_does_not_control_native_dialog(self):
+        with (patch.dict("os.environ", {"QT_QPA_PLATFORM": "offscreen"}),
+              patch("ctypes.WinDLL", create=True) as dll, patch("builtins.input") as console):
+            box = dll.return_value.MessageBoxW
+            for result in (7, 2, 6):
+                box.return_value = result
+                self.assertEqual(confirm_send("确认", DAY), result == 6)
+            flags = box.call_args.args[-1]
+            self.assertEqual(flags & 0xF, 3)
+            self.assertEqual(flags & 0x300, 0x100)
+            self.assertEqual(flags & 0x50000, 0x50000)
+            console.assert_not_called()
+
+    def test_dialog_failure_requires_explicit_interactive_yes(self):
+        with (patch("account_daily_pnl.resend.native_confirm", side_effect=OSError("no desktop")),
+              patch("sys.stdin") as terminal,
+              patch("builtins.input", side_effect=["", "N", "yes", EOFError(), "y", "Y"]) as console):
+            terminal.isatty.return_value = False
+            self.assertFalse(confirm_send("确认", DAY))
+            console.assert_not_called()
+            terminal.isatty.return_value = True
+            for expected in (False, False, False, False, True, True):
+                self.assertEqual(confirm_send("确认", DAY), expected)
+
+    def test_workbench_preview_failure_never_offers_unverified_send(self):
+        with (patch("account_daily_pnl.resend.prepare_preview", side_effect=ValueError("任务缺失")),
+              patch("account_daily_pnl.resend.confirm_send") as confirm):
+            with self.assertRaisesRegex(ValueError, "工作台发送预览失败.*任务缺失"):
+                show_resend(self.root, self.root, self.root, self.root, rerun=self.report)
+            confirm.assert_not_called()
