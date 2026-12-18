@@ -101,18 +101,23 @@ def strategy_account_table(root, facts, calendar, start, config, no_wind):
 
 
 def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state, *,
-                         allocation_tables=(), contract_tables=(), start=REPORTING_START, latest_days=None):
+                         allocation_tables=(), contract_tables=(), start=REPORTING_START, latest_days=None, following=None, date_issues=None):
     from .business_charts import write_desk_profit_chart
     from .contract_audit import typed_cell
     from .desk_pnl import desk_tables
 
-    desks = desk_tables(repo, calendar, start, cache_root=root / "desk_pnl_cache")
+    desks = desk_tables(repo, calendar, start, cache_root=root / "desk_pnl_cache", following=following)
     tables = [strategy_account_table(root, facts, calendar, start, config, no_wind),
               *desks, *allocation_tables, *contract_tables]
     if latest_days is not None:
         for name, _, rows in tables[:1 + len(desks)]:
             metric = 1 if name == "2602每日收益" else 4
-            latest_days[name] = next((r[0].isoformat() for r in reversed(rows) if r[metric] is not None), None)
+            latest_days[name] = next((r[0].isoformat() for r in reversed(rows)
+                                      if r[metric] is not None and (metric == 1 or None not in r[1:6])), None)
+            if metric == 4 and date_issues is not None:
+                for row in rows:
+                    if row[8]:
+                        date_issues.append(f"{name}（{row[0]} {row[8]}）")
     formats = {field: "#,##0.00" for _, columns, _ in tables for field in columns if "（元）" in field}
     for _, columns, _ in allocation_tables:
         for field in columns:

@@ -299,6 +299,9 @@ class DailyReportTests(unittest.TestCase):
             for desk in DESKS:
                 book.active.append((desk, value, 2, value - 2))
             book.active.append(("境内权益互换台", value * 5, 4, value * 3))
+            daily_sheet = book.create_sheet("每日盈亏统计")
+            daily_sheet.append(("日期", *DESKS))
+            daily_sheet.append((date.fromisoformat(stamp), value, value))
             book.save(folder / f"盈亏统计_{stamp}_linear_real.xlsx")
             book.close()
         for stamp in (BASE_DAY, prior, earlier, day):
@@ -317,6 +320,15 @@ class DailyReportTests(unittest.TestCase):
             first_mail = app.read_json(result)
             from account_daily_pnl.resend import latest_report
             pointer, frozen = latest_report(self.outputs)
+            current, visible = latest_report(self.outputs, current=True)
+            self.assertEqual(visible, frozen)
+            self.assertEqual(len(current["local"]), 9)
+            figure = self.outputs / "指数增强收益.png"
+            original = figure.read_bytes()
+            figure.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "不一致"):
+                latest_report(self.outputs, current=True)
+            figure.write_bytes(original)
             self.assertEqual(pointer["day"], day)
             self.assertEqual(frozen, first_mail["mail"])
             with patch("account_daily_pnl.contract_audit.load_workbook", side_effect=AssertionError("应复用原表缓存")):
@@ -324,11 +336,40 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(first_checksum, sha256(self.outputs / "补充业务收益.xlsx"))
             self.assertEqual(first_mail, app.read_json(result))
             self.assertEqual(latest_report(self.outputs)[0], pointer)
+            # A manual rebuild of the same date must supersede the frozen workbench report.
+            manual = [*args[:-2], "--date", day]
+            desk_path = pnl_archive / day / f"盈亏统计_{day}_linear_real.xlsx"
+            original_desk = desk_path.read_bytes()
+            revised = load_workbook(desk_path)
+            revised["累积盈亏统计"]["B6"] = 75
+            revised["每日盈亏统计"]["B2"] = 75
+            revised.save(desk_path)
+            revised.close()
+            self.assertEqual(app.main(manual), 0)
+            updated, mail = latest_report(self.outputs, current=True)
+            self.assertNotEqual(current["key"], updated["key"])
+            sheet = next(a for a in mail["attachments"] if a["path"].endswith("补充业务收益.xlsx"))
+            self.assertEqual(sheet["sha256"], sha256(self.outputs / "补充业务收益.xlsx"))
+            self.assertNotEqual(sheet["sha256"], first_checksum)
+            revised = load_workbook(desk_path)
+            revised["每日盈亏统计"]["B2"] = -75
+            revised.save(desk_path)
+            revised.close()
+            self.assertEqual(app.main(manual), 2)
+            self.assertEqual(sheet["sha256"], sha256(self.outputs / "补充业务收益.xlsx"))
+            with self.assertRaisesRegex(ValueError, "收益日待核"):
+                latest_report(self.outputs, current=True)
+            desk_path.write_bytes(original_desk)
+            self.assertEqual(app.main(manual), 0)
+            pointer, _ = latest_report(self.outputs)
             with patch("account_daily_pnl.swap_report.check_swap", return_value={**swap, "date": earlier}):
                 self.assertEqual(app.main([*args[:-1], str(self.root / "missing.json")]), 0)
                 notice = app.read_json(self.root / "missing.json")["mail"]
                 self.assertIn(f"收益互换日报({day})-D1.xlsx", notice["body"])
                 self.assertEqual(notice["attachments"], [])
+                with self.assertRaisesRegex(ValueError, "阻止重发旧邮件"):
+                    latest_report(self.outputs, current=True)
+                self.assertEqual(figure.read_bytes(), original)
                 self.assertEqual(latest_report(self.outputs)[0], pointer)
         info = app.read_json(self.outputs / INDEX_REPORT)
         check = load_workbook(self.outputs / "策略台PnL对账.xlsx", read_only=True, data_only=True)

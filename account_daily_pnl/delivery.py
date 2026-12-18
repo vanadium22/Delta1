@@ -21,7 +21,8 @@ def missing_files(day, issues):
     for issue in issues:
         name = issue.split("（")[0]
         if name in DESKS:
-            source = f"盈亏统计_{day}_linear_real.xlsx"
+            earned = issue.partition("（")[2].partition(" ")[0]
+            source = f"盈亏统计_{earned if len(earned) == 10 else day}_linear_real.xlsx"
         elif name == "策略台":
             source = f"D1策略台日报_{day}.xlsx"
         elif name in ("收益互换", "swap"):
@@ -42,7 +43,7 @@ def reminder(day, files):
     for source, details in sorted(files.items()):
         lines.extend(["", source, "涉及项目  " + "、".join(details)])
         if source.startswith("盈亏统计_"):
-            lines.append("请核对「累积盈亏统计」内的交易台、日净利润及相邻交易日余额。")
+            lines.append("请核对收益日及下一交易日的「累积盈亏统计」「每日盈亏统计」、日净利润及相邻余额。")
     lines.extend(["", "下次工作台运行会重新核对，数据齐全后按日期补发正式汇总。"])
     return {"delivery_key": "account-pnl-missing-" + hashlib.sha256(identity).hexdigest(),
             "mail": {"subject": f"业务收益分拆 待补提醒-{day}", "to": [RECIPIENT], "cc": [], "bcc": [],

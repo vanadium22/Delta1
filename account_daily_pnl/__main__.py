@@ -1,6 +1,9 @@
 """Daily, catch-up and single-day company acceptance commands."""
 
 import argparse
+from contextlib import ExitStack
+import shutil
+from tempfile import TemporaryDirectory
 from collections import defaultdict
 from datetime import date, datetime
 import hashlib
@@ -207,7 +210,7 @@ def value_days(root, days, selected, targets, baseline, config, funding, no_wind
 
 def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
                    only_day=False, log_detail=False, allow_fallback=False, include_positions=True,
-                   chart_start=REPORTING_START):
+                   chart_start=REPORTING_START, daily_folder=None):
     funding = funding_config(config, root / "inputs" / "账户总权益.xlsx")
     trading_dates = set(days) | {BASE_DAY}
     dated_inputs = funding["movements"].keys() | funding["equity"].keys()
@@ -232,7 +235,7 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
                     targets.intersection_update(days)
                 break
             print(f"账户数据待补：{day} 缺少 {', '.join(missing)} 的日净盈亏。", flush=True)
-    report_state_path = root / "reports.json"
+    report_state_path = (outputs if daily_folder else root) / "reports.json"
     report_state = read_json(report_state_path, {})
     all_summaries = []
     account_positions = {}
@@ -255,7 +258,7 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
                                            if has_5524_trades else {})
             previous_5524 = account_positions.get(frame["previous_date"], {}).get("5524")
             account_positions[day] = account_close(data["detail"], frame, entry["5524_trade_cash"], previous_5524)
-        output_path = outputs / f"场内账户_{day}.xlsx"
+        output_path = (daily_folder or outputs) / f"场内账户_{day}.xlsx"
         tables = [("账户统计", SUMMARY, list(sheet_rows(overview))),
                   ("持仓明细", POSITIONS, data["detail"]), ("数据检查", DETAIL_STATUS, data["checks"])]
         fingerprint = hashlib.sha256(json.dumps(tables, ensure_ascii=False, default=str).encode()).hexdigest()
@@ -297,7 +300,7 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
                                                facts, cache["days"], config, no_wind)
     save(root, cache)
     atomic_json(report_state_path, report_state)
-    print(f"账户报表：{outputs / ('场内账户_' + days[-1] + '.xlsx')}", flush=True)
+    print(f"账户报表：{(daily_folder or outputs) / ('场内账户_' + days[-1] + '.xlsx')}", flush=True)
     pnl_ready = sum(row["pnl"] is not None for row in overview[:-1])
     print(f"账户截止日 {days[-1]} 有盈亏数值的账户：{pnl_ready}/{len(ACCOUNTS)}；"
           f"有已核实输入的总权益：{sum(row['equity'] is not None for row in overview[:-1])}/{len(ACCOUNTS)}", flush=True)
@@ -305,6 +308,17 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
 
 
 def run(args, root, outputs, now):
+    with ExitStack() as stack:
+        return _generate(args, root, outputs, now, stack)
+
+
+def _record_failure(args, outputs, target):
+    if getattr(args, "missing_reports", None):
+        from .daily_mail import mark_pending
+        mark_pending(outputs, target, args.missing_reports)
+
+
+def _generate(args, root, outputs, now, stack):
     if getattr(args, "register_only", False):
         from .setup_daily import configure_daily
 
@@ -336,6 +350,11 @@ def run(args, root, outputs, now):
     days, _ = trading_days("2025-12-30", now.date(), calendar_root)
     target = report_target(days, date_text(args.date) if args.date else getattr(args, "report_cutoff", None))
     unified = target >= REPORTING_START and not (args.only_day or args.prepare or args.skip_strategy)
+    following = next((d for d in days if d > target), None)
+    if unified:
+        from .daily_mail import mark_pending
+        mark_pending(outputs, target, ["本次报表尚未完整生成"])
+        stack.callback(_record_failure, args, outputs, target)
     days = [day for day in days if day <= target]
     report_calendar = [BASE_DAY, *days]
     automatic = not (args.date or args.only_day or args.prepare or args.make_seed)
@@ -426,10 +445,18 @@ def run(args, root, outputs, now):
         if not days:
             print(f"截至 {target} 暂无可用于账户收益的连续流水。", flush=True)
             return 2
+    destination = outputs
+    if unified:
+        from .supplemental import BOOK_NAME as supplement
+        from .index_enhancement import REPORT_NAME as index_name
+        outputs = Path(stack.enter_context(TemporaryDirectory(dir=destination, prefix=".building-")))
+        for source in (root / "reports.json", destination / supplement, destination / index_name):
+            if source.is_file():
+                shutil.copy2(source, outputs / source.name)
     account_day, positions, business = export_reports(
         root, outputs, days, {target} if args.only_day else set(days), baseline, config, args.no_wind,
         only_day=args.only_day, allow_fallback=automatic and target < REPORTING_START, log_detail=getattr(args, "wind_log_detail", False),
-        include_positions=not args.skip_strategy,
+        include_positions=not args.skip_strategy, daily_folder=destination if unified else None,
         chart_start=chart_start,
     )
     if not (args.only_day or args.skip_strategy):
@@ -460,7 +487,7 @@ def run(args, root, outputs, now):
             from .index_exposure import index_profit_table
             from .supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK, publish_supplemental
 
-            state_path = root / "reports.json"
+            state_path = (outputs if unified else root) / "reports.json"
             report_state = read_json(state_path, {})
             contract_tables = (contract_audit.tables(index_report["history_sources"], root / "swap_contract_audit_cache")
                                if publish_swap_tables else [])
@@ -470,13 +497,18 @@ def run(args, root, outputs, now):
                     *exposure_tables,
                 ])
             index_report["desk_days"] = {}
+            index_report["date_issues"] = []
+            index_report["following_date"] = following
             charts.update(publish_supplemental(REPO, root, outputs, report_calendar, business["facts"], config,
                                               args.no_wind, report_state, allocation_tables=tables,
                                               contract_tables=contract_tables, start=chart_start,
-                                              latest_days=index_report["desk_days"]))
+                                              latest_days=index_report["desk_days"], following=following,
+                                              date_issues=index_report["date_issues"]))
             atomic_json(state_path, report_state)
             index_report["supplemental_content"] = report_state["_supplemental"]
             index_report["supplemental_sha256"] = sha256(outputs / SUPPLEMENTAL_BOOK)
+        if unified:
+            index_report["account"]["file"] = str(destination / SERIES_FILENAME)
         index_report["account_charts"] = business["account_charts"]
         index_report["additional_charts"] = charts
         atomic_json(outputs / REPORT_NAME, index_report)
@@ -508,6 +540,10 @@ def run(args, root, outputs, now):
     if manual_pending:
         print(f"已按现有归档刷新可用报表，指定回查仍待核：{'、'.join(sorted(manual_pending))}。", flush=True)
         return 2
+    if unified:
+        from .daily_mail import publish_complete
+        publish_complete(outputs, destination, root, target)
+        print(f"收益图和汇总已统一至 {target}，输出目录 {destination}", flush=True)
     if account_day:
         status = f"更新完成：计划检查至 {target}，账户收益截至 {account_day}"
         if strategy_day:
@@ -566,7 +602,7 @@ def main(argv=None):
             if args.scheduled or args.wa_output:
                 raise ValueError("强制发送仅供人工操作。")
             from .resend import show_resend
-            return show_resend(REPO, args.output.resolve(), args.work_root)
+            return show_resend(REPO, args.output.resolve(), args.work_root, args.data.resolve())
         with file_lock(args.data / ".writer.lock", timeout=3):
             now = datetime.now(ZoneInfo("Asia/Shanghai"))
             if args.wa_output and not (args.date or args.setup_daily or args.refresh_flow_date or args.refresh_flow_range):

@@ -66,6 +66,9 @@ def comparison_table(repo, day, prior, report, paths, replacement):
     files = {item["date"]: item["path"] for item in desk_pnl.local_files(archive, "pnl")}
     linear, previous = (linear_control(files, stamp) for stamp in (day, prior))
 
+    following = report.get("following_date")
+    later = linear_control(files, following)
+
     def income(name):
         return linear.get(name, {}).get("income_daily")
 
@@ -75,13 +78,15 @@ def comparison_table(repo, day, prior, report, paths, replacement):
     gross = difference(income(GROUP), total([income(name) for name in desk_pnl.DESKS]))
     prior_values = controls(prior) if prior else (None, None)
 
-    def check(name, today, last):
-        value = income(name)
-        if value is not None and today is not None and abs(value - today) <= Decimal("0.05"):
-            return "与当日日报金额相符，实际归属日以来源为准"
-        if value is not None and last is not None and abs(value - last) <= Decimal("0.05"):
-            return f"与 {prior} 日报金额相符，疑似滞后，未移日"
-        return "实际收益日期待核，未参与四业务合计"
+    def aligned(name, today, last):
+        candidates = [(stamp, data.get(name, {}).get("income_daily"))
+                      for stamp, data in ((day, linear), (following, later))]
+        hits = [(stamp, val) for stamp, val in candidates if val is not None and today is not None
+                and abs(val - today) <= Decimal("0.05")]
+        if len(hits) == 1 and (last is None or abs(hits[0][1] - last) > Decimal("0.05")):
+            stamp, value = hits[0]
+            return value, f"取 {stamp} 盈亏统计，与 {day} 日报金额相符，仅核对"
+        return None, "收益日未唯一确认，未参与四业务合计"
 
     items = [
         ("指增", index, "含非策略台场外股指期货和一次 5524 净盈亏"),
@@ -93,11 +98,11 @@ def comparison_table(repo, day, prior, report, paths, replacement):
         ("策略日报当日", strategy, "总表 D12"),
         ("同日两报合计", reference, "原报对照，未另加账户收益"),
         ("四业务减同日两报", difference(combined, reference), "仅供核对，差异不入账"),
-        ("组内互换日报", income(SWAP), check(SWAP, swap, prior_values[0])),
-        ("组内策略合约", income(STRATEGY), check(STRATEGY, strategy, prior_values[1])),
-        ("组内财通专户", income(FUND), "实际日期及与四业务重叠范围待核"),
+        ("组内互换日报", *aligned(SWAP, swap, prior_values[0])),
+        ("组内策略合约", *aligned(STRATEGY, strategy, prior_values[1])),
+        ("组内财通专户", income(FUND), "原表参考，实际日期及与四业务重叠范围待核"),
         ("组内扣两台后收入", gross, "组内当日收入减指数及期权台收入，含财通，可能跨日"),
-        ("pnl1 组内净利润变动", difference(net(linear), net(previous)), "含两台，以相邻交易日报的组内净利润作差"),
+        ("pnl1 组内净利润变动", difference(net(linear), net(previous)), "原报表日参考，含两台，实际收益日待核"),
     ]
     rows = [(date.fromisoformat(day), name, rounded(value), note if value is not None else "待补或格式不符。" + note)
             for name, value, note in items]

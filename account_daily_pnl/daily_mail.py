@@ -26,7 +26,48 @@ from .swap_business import CHARTS as SWAP_BUSINESS_CHARTS
 RECIPIENT = "meiyifan@swhysc.com"
 
 
-def create_manifest(outputs):
+def mark_pending(outputs, day, issues):
+    atomic_json(outputs / "mail" / "current.json", {"day": day, "issues": issues})
+
+
+def publish_complete(stage, outputs, root, target):
+    """Publish a complete set together, keeping the previous set on failure."""
+    # Validate all eight attachments before touching the visible reports.
+    key, day, local = create_manifest(stage, validate_only=True)
+    if day != target:
+        raise ValueError("汇总日期与目标收益日不符。")
+    backup = stage / ".previous"
+    backup.mkdir()
+    replaced = []
+    try:
+        for source in list(stage.iterdir()):
+            if not source.is_file():
+                continue
+            path = (root if source.name == "reports.json" else outputs) / source.name
+            old = backup / source.name
+            if path.exists():
+                if sha256(path) == sha256(source):
+                    continue
+                path.replace(old)
+            replaced.append((path, old))
+            source.replace(path)
+        frozen = create_manifest(outputs)
+        if frozen["delivery_key"] != "account-pnl-" + key:
+            raise ValueError("发布期间附件发生变化，请重新生成。")
+        descriptor = outputs / "mail" / key / "manifest.json"
+        atomic_json(outputs / "mail" / "current.json",
+                    {"day": target, "key": key, "manifest_sha256": sha256(descriptor), "local": local,
+                     "generated": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")})
+    except BaseException:
+        for path, old in reversed(replaced):
+            if old.exists():
+                old.replace(path)
+            else:
+                path.replace(stage / path.name)
+        raise
+
+
+def create_manifest(outputs, *, validate_only=False):
     outputs = Path(outputs).resolve()
     book_path = outputs / BOOK_NAME
     book_fingerprint = sha256(book_path)
@@ -110,6 +151,10 @@ def create_manifest(outputs):
                            "images": {name: digests[path] for path, name, cid in parts if cid}},
                           ensure_ascii=False, sort_keys=True, default=serialize).encode("utf-8")
     key = hashlib.sha256(identity).hexdigest()
+    if validate_only:
+        local = {p.name: checksum for p, checksum in digests.items()}
+        local[INDEX_REPORT] = sha256(outputs / INDEX_REPORT)
+        return key, mail_day, local
     archive = outputs / "mail" / key
     descriptor = archive / "manifest.json"
     def remember(manifest):

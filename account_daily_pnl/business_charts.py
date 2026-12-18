@@ -365,7 +365,7 @@ def write_desk_profit_chart(path, rows, *, title, start):
         canvas.text(1113, 625, "累计利息成本", size=19, color=MUTED)
         canvas.text(1113, 698, amount(latest_interest["interest"] if latest_interest else None), size=40, bold=True)
         canvas.text(1473, 698, "万元", size=17, color=MUTED, align="right")
-        canvas.text(49, 851, "盈亏统计 linear · 累积盈亏统计 · 日期为源 Excel 报表日", size=17, color=MUTED)
+        canvas.text(49, 851, "盈亏统计 linear · 累积盈亏统计 · 按核验后的收益日统计，源报表日见补充业务收益", size=17, color=MUTED)
 
 
 def percentage(value):

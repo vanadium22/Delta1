@@ -6,16 +6,24 @@ import re
 import sys
 from uuid import uuid4
 
-from shared_data.io import sha256
+from shared_data.io import file_lock, sha256
 from .setup_daily import find_work_automation
 
 
-def latest_report(outputs):
+def latest_report(outputs, *, current=False):
     folder = outputs / "mail"
-    pointer = folder / "latest_complete.json"
+    pointer = folder / ("current.json" if current else "latest_complete.json")
     if not pointer.is_file():
         raise ValueError("没有可重发的完整汇总。请先运行新版收益统计。")
     info = json.loads(pointer.read_text(encoding="utf-8"))
+    if info.get("issues"):
+        raise ValueError(f"{info['day']} 收益尚未对齐，已阻止重发旧邮件。" + "、".join(info["issues"]))
+    if current:
+        if not info.get("local"):
+            raise ValueError("请先完整运行新版收益统计。")
+        for name, checksum in info["local"].items():
+            if Path(name).name != name or not (outputs / name).is_file() or sha256(outputs / name) != checksum:
+                raise ValueError(f"{name} 与本次完整汇总不一致，请重新生成。")
     key = info["key"]
     if not re.fullmatch("[0-9a-f]{64}", key):
         raise ValueError("汇总归档编号无效。")
@@ -29,6 +37,9 @@ def latest_report(outputs):
             mail["subject"] != "业务收益分拆 汇总-" + info["day"] or
             any(Path(a["path"]).resolve().parent != archive.resolve() for a in mail["attachments"])):
         raise ValueError("汇总日期或附件与归档不符。")
+    for item in mail["attachments"]:
+        if sha256(Path(item["path"])) != item["sha256"]:
+            raise ValueError("归档附件已变化，请重新生成。")
     return info, mail
 
 
@@ -39,8 +50,8 @@ def resend_request(mail, task):
             "subject_prefix": task.get("subject_prefix"), "mail_overrides": task.get("mail_overrides")}
 
 
-def show_resend(repo, outputs, work_root):
-    info, mail = latest_report(outputs)
+def show_resend(repo, outputs, work_root, data):
+    info, mail = latest_report(outputs, current=True)
     root = work_root.resolve() if work_root else find_work_automation(repo / "account_daily_pnl")
     sys.path.insert(0, str(root))
     try:
@@ -68,12 +79,15 @@ def show_resend(repo, outputs, work_root):
     recipients = "\n".join(label + "  " + "、".join(preview[field])
                            for field, label in (("to", "收件人"), ("cc", "抄送"), ("bcc", "密送")) if preview.get(field))
     box.setText(f"{preview['subject']}\n截止日  {info['day']}\n生成时间  {info['generated']}\n"
-                f"{recipients}\n\n将再次发送这份归档，即使内容没有变化。")
+                f"{recipients}\n\n版本 {info['key'][:10]} · 已核对本地文件，确认重发。")
     send = box.addButton("强制发送", QMessageBox.ButtonRole.AcceptRole)
     cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
     box.setDefaultButton(cancel)
     box.exec()
     if box.clickedButton() == send:
-        delivery = pipeline_api.send(store, request)
+        with file_lock(data / ".writer.lock", timeout=3):
+            if latest_report(outputs, current=True) != (info, mail):
+                raise ValueError("预览期间报表已更新，请重新确认。")
+            delivery = pipeline_api.send(store, request)
         QMessageBox.information(None, "已提交工作台", f"邮件已入队，投递状态请在工作台查看。\n编号 {delivery['id']}")
     return 0

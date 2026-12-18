@@ -37,7 +37,7 @@ def incomplete_reports(target, strategy_day, report):
     latest.update(reporting.get("sources_through", {}))
     for group, title in (("lending", "融券"), ("client_position", "多头业务")):
         latest[title] = report["swap_business"]["groups"][group]["annual"]["latest"]
-    return [f"{title}（{day or '无数据'}）" for title, day in latest.items() if day != target]
+    return [f"{title}（{day or '无数据'}）" for title, day in latest.items() if day != target] + report.get("date_issues", [])
 
 
 def chart_days(calendar, start):

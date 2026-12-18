@@ -96,6 +96,42 @@ class SupplementalTests(unittest.TestCase):
             wind.return_value.request.assert_called_once_with(
                 "security_fields", codes=sorted(names), fields=["sec_name", "fund_trackindexcode"])
 
+    def test_desk_dates_use_verified_amounts_across_weekend_and_reject_conflict(self):
+        anchor, friday, monday = "2026-12-10", "2026-12-11", "2026-12-14"
+        archive = self.root / "dated"
+        for i, stamp in enumerate((anchor, friday, monday)):
+            folder = archive / stamp
+            folder.mkdir(parents=True)
+            book = Workbook()
+            sheet = book.active
+            sheet.title = "累积盈亏统计"
+            sheet["B3"] = date.fromisoformat(stamp)
+            sheet.append(())
+            sheet.append(("交易台", "当日收入", "利息总成本", "净利润"))
+            sheet.append((DESKS[0], 100 + i, 10 + i, 90 + i))
+            sheet.append((DESKS[1], 200 + i, 11 + i, 80 + i))
+            daily = book.create_sheet("每日盈亏统计")
+            daily.append(("日期", *DESKS))
+            if i:
+                daily.append((date.fromisoformat((anchor, friday)[i - 1]), 99 + i, 200 + i))
+            daily.append((date.fromisoformat(stamp), 100 + i, 300 + i))
+            path = folder / f"盈亏统计_{stamp}_linear_real.xlsx"
+            book.save(path)
+        with patch("account_daily_pnl.desk_pnl.Settings"), patch("account_daily_pnl.desk_pnl.archive_path", return_value=archive):
+            def read():
+                return [rows[0] for _, _, rows in desk_tables(self.root, [anchor, friday], friday, following=monday)]
+            a, b = read()
+            self.assertEqual((a[0], a[1], a[9]), (date.fromisoformat(friday), 101, friday))
+            self.assertEqual((b[0], b[1], b[4], b[9]), (a[0], 202, 1, monday))
+            daily["C2"] = 401
+            book.save(path)
+            self.assertIsNone(read()[1][1])
+            self.assertIn("收益日待核", read()[1][8])
+            daily["C2"] = daily["C3"] = 202
+            book.save(path)
+            self.assertIsNone(read()[1][1])
+            book.close()
+
     def test_scheduled_desk_source_and_supplemental_workbook_keep_gaps_visible(self):
         anchor, first, missing, last = "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"
         archive = self.root / "archive"
@@ -110,6 +146,9 @@ class SupplementalTests(unittest.TestCase):
             sheet.append(("交易台", "当日收入", "利息总成本", "净利润", "当日利息成本", "利息成本"))
             for desk in DESKS:
                 sheet.append((desk, *values, 1000, 2000))
+            daily_sheet = book.create_sheet("每日盈亏统计")
+            daily_sheet.append(("日期", *DESKS))
+            daily_sheet.append((date.fromisoformat(day), values[0], values[0]))
             book.save(folder / f"盈亏统计_{day}_linear_real.xlsx")
             book.close()
         calendar = [anchor, first, missing, last]

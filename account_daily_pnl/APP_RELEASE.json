@@ -32,6 +32,8 @@
   "account_date_policy": "second trading day before Shanghai run date",
   "strategy_report_date_policy": "same T-2 as account, swaps, desk PnL and exposure",
   "manual_resend": "../收益统计_强制发送.cmd",
+  "resend_state": "mail/current.json",
+  "desk_earnings_date": {"sources": ["same session", "following session"], "match": "unique dated desk income", "tolerance_cny": 0.05, "cache_version": 3},
   "swap_report_status": "data/account_daily_pnl/swap_report_status.json",
   "swap_history_sync": {"status": "data/reports/swap/_index_enhancement_sync.json", "source_scan_seconds": 30, "file_seconds": 40, "run_seconds": 180},
   "index_enhancement": {"account": "5524", "source_sheet": "存续合约估值", "outputs": ["指数增强收益.png", "指数增强历史收益.png", "index_enhancement_pnl.json"], "schema_version": 6, "all_hedges": "same-period OTC hedge PnL + 5524 net PnL", "history_start": "uses business_chart_start", "history_policy": "fetch only new, missing or invalid dates in the chart window and its prior trading-day baseline", "direction_corrections": "restate verified contract history using the latest confirmed direction and record source rows", "cumulative_fallback": "chain comparable OTC closes from the opening baseline or first verified joint close", "fixed_history": "pending-source-workbook"},

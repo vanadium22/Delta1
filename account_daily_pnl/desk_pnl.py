@@ -1,6 +1,7 @@
 """Read the two desks from the D1 scheduled report's local linear archive."""
 
 from datetime import date
+from decimal import Decimal
 import json
 from pathlib import Path
 
@@ -20,8 +21,8 @@ from .strategy_pnl import WORKBOOK_ERRORS
 
 DESKS = ("境内指数互换台", "境内期权对冲台")
 SHEET = "累积盈亏统计"
-COLUMNS = ("报表日", "日收益（元）", "日利息成本（元）", "累计利息成本（元）",
-           "日净利润（元）", "累计净利润（元）", "原表行号", "来源", "状态")
+COLUMNS = ("交易日", "日收益（元）", "日利息成本（元）", "累计利息成本（元）",
+           "日净利润（元）", "累计净利润（元）", "原表行号", "来源", "状态", "源报表日", "收益日核验")
 FIELDS = {
     "income_daily": ("当日收入", "每日收入", "当日收益", "日收益", "当日交易收入", "当日交易收益"),
     "income_total": ("累计收入", "累积收入", "累计收益", "累积收益", "总收入", "收入", "交易收入"),
@@ -29,6 +30,50 @@ FIELDS = {
     "net_daily": ("当日净利润", "每日净利润", "日净利润"),
     "net_total": ("净利润", "累计净利润", "累积净利润"),
 }
+
+
+def verify_dates(book, found, day):
+    """Compare each desk with its own dated series, never another desk's lag."""
+    if "每日盈亏统计" not in book.sheetnames:
+        for desk in DESKS:
+            if desk in found:
+                metrics, number, _ = found[desk]
+                found[desk] = (metrics, number, f"{day} 缺少每日盈亏统计，收益日待核")
+        return
+    rows = book["每日盈亏统计"].iter_rows(values_only=True)
+    header = next((tuple(str(v or "").strip() for v in r) for r in rows if "日期" in r), ())
+    points = {desk: [] for desk in DESKS}
+    if header.count("日期") == 1:
+        for row in rows:
+            stamp = report_day(row[header.index("日期")])
+            if not stamp or stamp.isoformat() > day:
+                continue
+            for desk in DESKS:
+                if header.count(desk) == 1:
+                    points[desk].append((stamp.isoformat(), row[header.index(desk)]))
+    for desk in DESKS:
+        if desk not in found:
+            continue
+        metrics, number, note = found[desk]
+        income = metrics.get("income_daily")
+        values = sorted(points[desk], key=lambda pair: pair[0])[-2:]
+        matches = []
+        for stamp, raw in values:
+            try:
+                if income is not None and abs(decimal_value(raw, desk) - income) <= Decimal("0.05"):
+                    matches.append(stamp)
+            except ReportError:
+                continue
+        if len(matches) == 1 and sum(d == matches[0] for d, _ in values) == 1:
+            metrics["earned"] = matches[0]
+        else:
+            def money(value):
+                try:
+                    return f"{decimal_value(value, desk):,.2f}"
+                except ReportError:
+                    return "缺值"
+            detail = "、".join(f"{d}={money(v)}" for d, v in values)
+            found[desk] = (metrics, number, note or f"{day} 收益日待核，汇总={money(income)}，每日={detail or '无可比行'}")
 
 
 def summary_rows(path, day, desks=DESKS):
@@ -63,6 +108,7 @@ def summary_rows(path, day, desks=DESKS):
                         except ReportError:
                             pass
                 found[name] = (metrics, number, "")
+            verify_dates(book, found, day)
             return found
         finally:
             book.close()
@@ -76,7 +122,7 @@ def cached_summary(path, day, cache_root):
     target = cache_root / f"{day}.json"
     try:
         cached = json.loads(target.read_text(encoding="utf-8"), object_hook=decode)
-        if cached["version"] == 2 and cached["identity"] == identity:
+        if cached["version"] == 3 and cached["identity"] == identity:
             return cached["desks"]
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         pass
@@ -84,11 +130,11 @@ def cached_summary(path, day, cache_root):
     after = path.stat()
     if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ReportError("读取期间盈亏统计日报发生变化。")
-    atomic_json(target, encode({"version": 2, "identity": identity, "desks": desks}))
+    atomic_json(target, encode({"version": 3, "identity": identity, "desks": desks}))
     return desks
 
 
-def desk_tables(repo, calendar, start, *, cache_root=None):
+def desk_tables(repo, calendar, start, *, cache_root=None, following=None):
     calendar = sorted(set(calendar))
     days = chart_days(calendar, start)
     if not days:
@@ -99,7 +145,8 @@ def desk_tables(repo, calendar, start, *, cache_root=None):
     files = {item["date"]: item for item in local_files(base, "pnl")}
     anchor = next((day for day in reversed(calendar) if day < days[0]), None)
     snapshots, errors = {}, {}
-    for day in ([anchor] if anchor else []) + days:
+    window = ([anchor] if anchor else []) + days + ([following] if following else [])
+    for day in window:
         if day not in files:
             continue
         try:
@@ -108,16 +155,33 @@ def desk_tables(repo, calendar, start, *, cache_root=None):
             errors[day] = str(exc)
     tables = []
     for desk in DESKS:
+        def select(earned):
+            i = window.index(earned)
+            candidates, reasons = [], []
+            for stamp in window[i:i + 2]:
+                metrics, number, note = snapshots.get(stamp, {}).get(desk, ({}, None, ""))
+                if note or errors.get(stamp):
+                    reasons.append(note or errors[stamp])
+                elif number and metrics.get("earned") == earned:
+                    candidates.append((metrics, number, stamp))
+            if len(candidates) == 1:
+                return (*candidates[0], "")
+            reason = "多个报表匹配同一收益日" if candidates else "；".join(reasons) or "无匹配的收益日"
+            return {}, None, None, reason
+
         previous_day = anchor
-        previous, _, _ = snapshots.get(anchor, {}).get(desk, ({}, None, ""))
+        previous, _, previous_source, _ = select(anchor) if anchor else ({}, None, None, "")
         basis = {metric: previous.get(metric + "_total") for metric in ("interest", "net")}
         carry = dict.fromkeys(basis, ZERO)
         cumulative = carry.copy()
         rows = []
         for day in days:
-            current, number, note = snapshots.get(day, {}).get(desk, ({}, None, "交易台待补。"))
-            same_year = previous_day is not None and previous_day[:4] == day[:4]
-            if previous_day and not same_year:
+            current, number, source, note = select(day)
+            same_year = previous_source is not None and source is not None and previous_source[:4] == source[:4]
+            if source and previous_source and window.index(source) != window.index(previous_source) + 1:
+                previous = {}
+                note = "相邻收益日来源不连续，净利润待核"
+            if previous_source and source and not same_year:
                 carry = cumulative.copy()
                 basis = dict.fromkeys(basis, ZERO)
             daily = {}
@@ -134,7 +198,7 @@ def desk_tables(repo, calendar, start, *, cache_root=None):
                         cumulative[metric] = total([carry[metric], close - opening])
                     else:
                         cumulative[metric] = total([cumulative[metric], day_value])
-            status = errors.get(day) or ("盈亏统计日报未归档。" if day not in files else note)
+            status = note
             if not status:
                 missing = [label for label, value in zip(COLUMNS[1:6], (
                     daily["income"], daily["interest"], cumulative["interest"], daily["net"], cumulative["net"]))
@@ -144,7 +208,8 @@ def desk_tables(repo, calendar, start, *, cache_root=None):
             rows.append((date.fromisoformat(day), rounded(daily["income"]), rounded(daily["interest"]),
                          rounded(cumulative["interest"]) if number is not None else None, rounded(daily["net"]),
                          rounded(cumulative["net"]) if number is not None else None, number,
-                         files.get(day, {}).get("name"), status))
-            previous_day, previous = day, current
+                         files.get(source, {}).get("name"), status, source,
+                         "每日金额匹配" if "earned" in current else "仅表头日期，待核"))
+            previous_day, previous, previous_source = day, current, source
         tables.append((desk, COLUMNS, rows))
     return tables
