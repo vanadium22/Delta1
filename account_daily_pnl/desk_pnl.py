@@ -31,7 +31,7 @@ FIELDS = {
 }
 
 
-def summary_rows(path, day):
+def summary_rows(path, day, desks=DESKS):
     with path.open("rb") as stream:
         book = load_workbook(stream, read_only=True, data_only=True, keep_links=False)
         try:
@@ -50,7 +50,7 @@ def summary_rows(path, day):
             found = {}
             for number, row in enumerate(rows, first + 1):
                 name = str(row[desk_col] or "").strip() if desk_col < len(row) else ""
-                if name not in DESKS:
+                if name not in desks:
                     continue
                 if name in found:
                     found[name] = ({}, None, "交易台行重复。")

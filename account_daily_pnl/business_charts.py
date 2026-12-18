@@ -411,5 +411,5 @@ def draw_index_exposure(canvas, rows):
     short_value = f"{denominator / WAN:,.2f} 万元" if denominator is not None else "—"
     canvas.text(1106, 803, "场外指数空头市值", size=19, color=MUTED)
     canvas.text(1106, 840, short_value, size=30, color=INK, bold=True)
-    canvas.text(49, 927, "合计范围为指数本身与场内 5524。占比＝实际市值净敞口 ÷ 场外指数空头市值绝对值。",
+    canvas.text(49, 927, "合计含指数、非策略台场外股指期货和场内 5524。占比＝实际市值净敞口 ÷ 场外指数空头市值绝对值。",
                 size=17, color=MUTED)

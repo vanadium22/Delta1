@@ -247,7 +247,8 @@ def latest_position_check(days, snapshots, account_positions):
 
 
 def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=False, source=None,
-                     account_positions=None, swap_exposure=None, chart_calendar=None, chart_start=REPORTING_START):
+                     account_positions=None, swap_exposure=None, chart_calendar=None, chart_start=REPORTING_START,
+                     business_report=None):
     target = days[-1]
     series = load_series(outputs / SERIES_FILENAME, required_through=target)
     accounts = {row["trading_date"]: row for row in series["rows"] if row["account_id"] == "5526"}
@@ -318,11 +319,15 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
         ("数据检查", ("交易日", "检查说明"), [*source_checks, *checks]),
         ("计算口径", ("项目", "检查说明"), RULES),
     ]
+    if business_report and "swap_business" in business_report and report_day >= chart_start:
+        from .business_check import comparison_table
+        prior = max((day for day in (chart_calendar or days) if day < report_day), default=None)
+        tables.append(comparison_table(repo, report_day, prior, business_report, paths, current["daily"]["replacement"]))
     workbook = outputs / BOOK_NAME
     from .position_reconciliation import write_position_sheet
 
     write_book(workbook, tables, column_widths={summary_columns[0]: 36, "类别": 32, "检查说明": 80},
-               number_formats=dict.fromkeys((*summary_columns[1:], *metrics_columns, *start_columns[-2:],
+               number_formats=dict.fromkeys(("金额（元）", *summary_columns[1:], *metrics_columns, *start_columns[-2:],
                                               *etf_columns[5:12], *etf_columns[13:15]), "#,##0.00"),
                add_sheets=lambda book: write_position_sheet(book, days, snapshots, account_positions or {},
                                                             swap_exposure or {}, plot_from=chart_start))

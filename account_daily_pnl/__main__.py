@@ -492,6 +492,7 @@ def run(args, root, outputs, now):
         account_days = [day for day in days if account_day is None or day <= account_day]
         strategy_day = publish_strategy(REPO, root, outputs, account_days, source=strategy_source,
                                        account_positions=positions, swap_exposure=index_report["exposure_by_day"],
+                                       business_report=index_report,
                                        chart_start=chart_start, chart_calendar=report_calendar)
         if not strategy_day:
             args.missing_reports = ["策略台"]

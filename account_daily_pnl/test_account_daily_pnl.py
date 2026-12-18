@@ -298,6 +298,7 @@ class DailyReportTests(unittest.TestCase):
             book.active.append(("交易台", "当日收入", "利息总成本", "净利润"))
             for desk in DESKS:
                 book.active.append((desk, value, 2, value - 2))
+            book.active.append(("境内权益互换台", value * 5, 4, value * 3))
             book.save(folder / f"盈亏统计_{stamp}_linear_real.xlsx")
             book.close()
         for stamp in (BASE_DAY, prior, earlier, day):
@@ -330,6 +331,16 @@ class DailyReportTests(unittest.TestCase):
                 self.assertEqual(notice["attachments"], [])
                 self.assertEqual(latest_report(self.outputs)[0], pointer)
         info = app.read_json(self.outputs / INDEX_REPORT)
+        check = load_workbook(self.outputs / "策略台PnL对账.xlsx", read_only=True, data_only=True)
+        try:
+            values = {r[1]: r[2] for r in check["四业务核对"].values}
+            self.assertEqual(values["指增"], 1827)
+            self.assertEqual(values["四业务合计"], 1827 + 18 + 23 + values["策略台"])
+            self.assertIsNone(values["四业务减同日两报"])
+            self.assertEqual(values["组内扣两台后收入"], 84)
+            self.assertEqual(values["pnl1 组内净利润变动"], 54)
+        finally:
+            check.close()
         series = info["swap_business"]["groups"]["lending"]["history"]
         self.assertEqual(series["latest"], day)
         self.assertEqual([x["daily"] for x in series["rows"]], ["4", "18"])
@@ -344,7 +355,7 @@ class DailyReportTests(unittest.TestCase):
                 self.assertEqual((check[1], check[2], check[3], check[4], check[10]), ("多头业务收益", 18, 5, 23, 23))
                 self.assertEqual(list(book["2602逐笔归属"].values)[1][2:9],
                                  ("hedge", "10:00:00", "TRADE", "多头业务收益", -3, 100, 299))
-                for business, expected in (("指增", 27), ("融券", 18), ("多头业务", 23)):
+                for business, expected in (("指增", 1827), ("融券", 18), ("多头业务", 23)):
                     raw = book[f"{business}合约原表"]
                     calc = book[f"{business}合约计算"]
                     head, *rows = list(calc.values)
@@ -363,20 +374,20 @@ class DailyReportTests(unittest.TestCase):
                 self.assertEqual((index_client[3], index_client[9], index_client[16:18]), ("C", 18, (5, 5)))
                 self.assertEqual((index_hedge[3], index_hedge[9]), ("D", 9))
                 raw_header, *raw_rows = list(book["指增合约原表"].values)
-                self.assertEqual({r[raw_header.index("合约编号")] for r in raw_rows}, {"C", "D"})
+                self.assertEqual({r[raw_header.index("合约编号")] for r in raw_rows}, {"C", "D", "F"})
                 _, *profit = list(book["指增收益日汇总"].values)
                 self.assertEqual([(r[0].date().isoformat(), r[4]) for r in profit],
-                                 [(earlier, 6), (day, 27)])
+                                 [(earlier, 406), (day, 1827)])
                 self.assertEqual({r[0].date().isoformat() for r in list(book["业务敞口明细"].values)[1:]}, {day})
                 exposure = list(book["指数敞口日汇总"].values)[1:]
                 self.assertEqual({r[0].date().isoformat() for r in exposure}, {earlier, day})
-                self.assertEqual({r[1] for r in exposure}, {"000852.SH", "000905.SH"})
-                self.assertEqual({r[3] for r in exposure}, {"指数本身", "场内5524", "合计"})
+                self.assertEqual({r[1] for r in exposure}, {"000016.SH", "000852.SH", "000905.SH"})
+                self.assertEqual({r[3] for r in exposure}, {"指数本身", "场外股指期货", "场内5524", "合计"})
                 net_rows = [r for r in exposure if r[0].date().isoformat() == day and r[3:5] == ("合计", "净额")]
-                self.assertEqual([r[9:12] for r in net_rows], [(-60000, -61500, 18), (12000, 12500, 9)])
+                self.assertEqual([r[9:12] for r in net_rows], [(None, 2000000, 1800), (-60000, -61500, 18), (12000, 12500, 9)])
                 chart = next(r for r in info["reporting"]["exposure"]["rows"] if r["day"] == day)
-                self.assertEqual((Decimal(chart["index_mark"]), Decimal(chart["net"])),
-                                 tuple(sum(r[col] for r in net_rows) for col in (9, 10)))
+                self.assertIsNone(chart["index_mark"])
+                self.assertEqual(Decimal(chart["net"]), sum(r[10] for r in net_rows))
             finally:
                 book.close()
         expected = {name for views in CHARTS.values() for name in views.values()} | {f"{desk}收益.png" for desk in DESKS}

@@ -55,17 +55,20 @@ def exposure_summary(calendar, start, components, account_positions, root=None, 
     for day in days:
         snapshot = components.get(day, {})
         direct = snapshot.get("index")
+        futures = snapshot.get("otc_futures", {})
         equity = exchange_by_index(account_positions.get(day, {}).get("5524"))
         if direct is not None and equity is not None:
             covered.add(day)
-        indexes = (direct or {}).keys() | {code for code, _ in (equity or {})}
+        indexes = (direct or {}).keys() | (futures or {}).keys() | {code for code, _ in (equity or {})}
         names.update({code: info["name"] for code, info in (direct or {}).items()})
         for code in indexes:
             records = []
             for side in (LONG, SHORT):
                 direct_leg = otc_leg(direct, code, side, snapshot.get("has_prior"))
                 account_leg = exchange_leg(equity, code, side)
-                records.append((direct_leg, account_leg, total_leg([direct_leg, account_leg])))
+                future_leg = otc_leg(futures, code, side, snapshot.get("has_prior"))
+                legs = (direct_leg, future_leg, account_leg)
+                records.append((*legs, total_leg(legs)))
             positions[day, code] = records
             close = decimal_value(snapshot.get("index_closes", {}).get(code))
             if close is not None:
@@ -86,7 +89,7 @@ def exposure_summary(calendar, start, components, account_positions, root=None, 
 
     rows = []
     net_by_day, direct_shorts = defaultdict(list), defaultdict(list)
-    labels = ("指数本身", "场内5524", "合计")
+    labels = ("指数本身", "场外股指期货", "场内5524", "合计")
     for (day, code), records in sorted(positions.items()):
         price, source = prices.get((day, code), (None, None))
         direct_shorts[day].append(records[1][0].market)

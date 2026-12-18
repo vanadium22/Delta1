@@ -19,7 +19,7 @@ from .index_positions import (
 from .ledger import ZERO, rounded, total
 from .reporting import REPORTING_START, chart_days, latest_row, profit_views, stored_rows
 from .series import SERIES_FILENAME, load_series
-from .strategy_pnl import WORKBOOK_ERRORS
+from .strategy_pnl import DESK, WORKBOOK_ERRORS
 from .swap_report import (EARNINGS_COLUMNS, POSITION_COLUMNS, SETTLEMENT_CURRENCY, VALUATION_SHEET, ReportError,
                           check_swap_history, settlement_currency, validate_swap, valuation_columns)
 
@@ -31,7 +31,7 @@ ACCOUNT_ID = "5524"
 CUSTOMER_INDEXES = {"000852.SH": "中证1000", "000905.SH": "中证500", "000300.SH": "沪深300"}
 QUANT_DESK = re.compile(r"量化(?:策略)?交易台\s*[0-9]+")
 GROUPS = ("customer", "otc_hedge")
-SNAPSHOT_CACHE_VERSION = 6
+SNAPSHOT_CACHE_VERSION = 7
 PNL_METRICS = {"customer": "指增空头", "otc_hedge": "场外对冲", "on_exchange_hedge": "5524 场内对冲",
                "all_hedges": "所有对冲", "business_total": "指数增强合计"}
 KEY_FIELDS = ("业务日", "合约编号", "标的物代码")
@@ -69,9 +69,10 @@ def label(value):
 
 def row_group(row, code, quant_desk):
     if is_index_future(code):
-        return None
+        # The strategy desk's mirrored futures are already replaced with 5526.
+        return None if label(row["交易对手名称"]) == DESK else "otc_hedge"
     side = SWAP_SIDES.get(swap_direction(row))
-    if side == SHORT and code in CUSTOMER_INDEXES and "ETF" not in label(row["标的物名称"]).upper():
+    if side == SHORT and is_direct_index(code, row["标的物名称"]):
         return "customer"
     if side == LONG and quant_desk:
         return "otc_hedge"
@@ -86,6 +87,7 @@ def read_snapshot(report):
     records = {}
     index_positions = {}
     index_quotes = {}
+    hedge_indexes = set(CUSTOMER_INDEXES)
     futures_hedge_keys = set()
     issues = []
     duplicates = 0
@@ -116,12 +118,19 @@ def read_snapshot(report):
             counterparty = label(row["交易对手名称"])
             quant_desk = bool(QUANT_DESK.fullmatch(counterparty))
             group = row_group(row, code, quant_desk)
+            if group == "otc_hedge" and is_direct_index(code, row["标的物名称"]):
+                hedge_indexes.add(code)
             amounts = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS) if group else ()
             currency = settlement_currency(row)
             contract = label(row["合约编号"])
             swap_side = SWAP_SIDES.get(swap_direction(row))
             if contract and quant_desk and swap_side == LONG and is_index_future(code):
                 futures_hedge_keys.add((contract, code))
+            if is_index_future(code):
+                asset = swap_direction(row)[0]
+                if group and asset not in (LONG, SHORT):
+                    raise ReportError(f"第 {number} 行股指期货 {code} 缺有效资产方向。")
+                swap_side = asset if group else None
             if swap_side and index_code(code):
                 key = (contract or f"缺合约编号@{number}", code)
                 index_amounts = amounts if group else tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
@@ -147,7 +156,6 @@ def read_snapshot(report):
                     duplicates += 1
                 continue
             records[key] = (record, number)
-            internal_shorts += group == "customer" and quant_desk
             hedge_outside_indexes += group == "otc_hedge" and code not in CUSTOMER_INDEXES
         if not has_rows:
             raise ReportError(f"「{VALUATION_SHEET}」没有数据行。")
@@ -158,7 +166,12 @@ def read_snapshot(report):
 
     groups = {group: [] for group in GROUPS}
     positions = {}
-    for key, ((group, _, currency, _, _, amounts, position), number) in records.items():
+    for key, ((group, desk, currency, _, _, amounts, position), number) in records.items():
+        # Scan both sides before assigning additional indices, regardless of row order.
+        if group == "customer" and key[1] not in hedge_indexes:
+            group, amounts, position = None, (), ()
+        if group == "customer" and QUANT_DESK.fullmatch(desk):
+            internal_shorts += 1
         if group and currency != "CNY":
             issues.append(f"第 {number} 行结算货币需核验，四项收益留空。")
             amounts = (None,) * len(EARNINGS_COLUMNS)
@@ -299,7 +312,7 @@ def direction_corrections(current, following, cache_root):
         return {}
     candidates = {key for key, (group, _, _) in positions.items()
                   if key in next_positions and group != next_positions[key][0]}
-    # Continue to validate direction corrections for the independent futures exposure.
+    # Both futures directions belong to the same group, so check side changes separately.
     old_futures = set(map(tuple, snapshot.get("futures_hedge_keys", ())))
     new_futures = set(map(tuple, next_snapshot.get("futures_hedge_keys", ())))
     candidates |= (old_futures ^ new_futures) & positions.keys() & next_positions.keys()
@@ -450,8 +463,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None, include_
         try:
             saved = json.loads(cached_file.read_text(encoding="utf-8"))
             snapshot = saved["snapshot"]
-            version_matches = saved["version"] == SNAPSHOT_CACHE_VERSION or (
-                saved["version"] == 5 and not any(is_index_future(code) for _, code, *_ in saved["positions"]))
+            version_matches = saved["version"] == SNAPSHOT_CACHE_VERSION
             if (version_matches and saved["identity"] == identity and snapshot["date"] == day
                     and (not include_index_closes or "index_closes" in snapshot)
                     and (expected_sha is None or expected_sha == snapshot["sha256"])):
