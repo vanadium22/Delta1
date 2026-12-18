@@ -2,6 +2,7 @@ from datetime import date
 from decimal import Decimal
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from dashboard.marketdata.trading_calendar import trading_days
 from .reporting import REPORTING_START, account_chart_rows, incomplete_reports, report_target
@@ -17,6 +18,27 @@ class ReportingWindowTests(unittest.TestCase):
                 self.assertEqual(report_target(days), expected)
                 with self.assertRaises(ValueError):
                     report_target(days, latest)
+
+    def test_linear_dates_match_independently_and_reject_multiple_or_reused_closes(self):
+        from .business_check import SWAP, STRATEGY, resolve_dates
+        from .reporting import aligned_accounts
+        fri, mon, tue = calendar = ["2026-12-11", "2026-12-14", "2026-12-15"]
+        expected = {mon: {"swap": fri, "strategy": mon}, tue: {"swap": mon, "strategy": tue}}
+        values = {fri: Decimal("13"), mon: Decimal("20"), tue: Decimal("51")}
+        controls = {d: {SWAP: {"income_daily": values[pair["swap"]] + Decimal("0.01")},
+                        STRATEGY: {"income_daily": values[pair["strategy"]]}}
+                    for d, pair in expected.items()}
+        with patch("account_daily_pnl.business_check.linear_control", side_effect=lambda _, d: controls[d]), \
+             patch("account_daily_pnl.business_check.overview", side_effect=lambda _, d, s: values[d]):
+            dates, issues = resolve_dates(calendar, mon, {}, {}, {})
+            self.assertEqual((dates, issues), (expected, []))
+            controls[mon][SWAP]["income_daily"] = values[mon]
+            self.assertIn("重复", resolve_dates(calendar, mon, {}, {}, {})[1][0])
+            values[tue] = values[mon]
+            self.assertIn("无法唯一匹配", resolve_dates(calendar, mon, {}, {}, {})[1][0])
+        ledger = [{"day": d, "account": a, "pnl": v} for d, v in ((fri, 1), (mon, 10), (tue, 100))
+                  for a in ("2602", "5524", "5526")]
+        self.assertEqual([r["pnl"] for r in aligned_accounts(ledger, expected)], [1, 1, 10, 12, 10, 10, 100, 120])
 
     def test_chart_restarts_but_original_history_remains(self):
         data = [{"day": day, "pnl": Decimal(value), "account": "2602", "history_pnl": 300}

@@ -148,7 +148,11 @@ def write_chart(path, timeline, title, cumulative_key, family):
 
     try:
         text(47, 76, title, size=38, bold=True)
-        text(48, 117, f"{days[0]} 至 {days[-1]}  |  {len(days)} 个交易日", size=18, color="#50637C")
+        period = f"{days[0]} 至 {days[-1]}  |  {len(days)} 个交易日"
+        if timeline[-1].get("dates"):
+            pair = timeline[-1]["dates"]
+            period = f"报表日 {period}  |  期末实际日 2602、5524 {pair['swap']}，5526 {pair['strategy']}"
+        text(48, 117, period, size=18, color="#50637C")
         for index, (account, color) in enumerate(COLORS.items()):
             left = 850 + index * 133
             painter.setPen(QPen(QColor(color), 4, Qt.PenStyle.DashLine if account == "合计" else Qt.PenStyle.SolidLine))

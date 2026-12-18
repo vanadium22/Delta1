@@ -46,28 +46,63 @@ def linear_control(files, day):
         return {}
 
 
+def resolve_dates(calendar, start, linear_files, swaps, strategies):
+    """Match the two independent linear rows before reading account history."""
+    result, issues, cache = {}, [], {}
+    prior = dict(zip(calendar[1:], calendar))
+    for i, day in enumerate(calendar):
+        if day < start:
+            continue
+        controls = linear_control(linear_files, day)
+        dates = {}
+        for key, name, paths in (("swap", SWAP, swaps), ("strategy", STRATEGY, strategies)):
+            value = controls.get(name, {}).get("income_daily")
+            if value is None:
+                issues.append(f"盈亏统计（{day} 缺少{name}当日收入或报表日无效）")
+                continue
+            hits = []
+            for stamp in calendar[max(0, i - 1):i + 1]:
+                if (key, stamp) not in cache:
+                    cache[key, stamp] = overview(paths.get(stamp), stamp, key == "strategy")
+                amount = cache[key, stamp]
+                if amount is not None and abs(amount - value) <= Decimal("0.05"):
+                    hits.append(stamp)
+            if len(hits) != 1:
+                source = "收益互换" if key == "swap" else "策略台"
+                issues.append(f"{source}（{day} {name}收入 {value:,.2f} 与当日及前一交易日无法唯一匹配）")
+                continue
+            previous = result.get(prior.get(day), {}).get(key)
+            if previous and prior.get(hits[0]) != previous:
+                issues.append(f"盈亏统计（{day} {name}实际日重复或跳日，{previous} 至 {hits[0]}）")
+            dates[key] = hits[0]
+        result[day] = dates
+    return result, issues
+
+
+def mapping_table(dates):
+    rows = [(date.fromisoformat(day), pair["swap"], pair["strategy"], day)
+            for day, pair in dates.items()]
+    return "报表日与实际日", ("报表日", "互换实际日（含2602、5524）", "策略实际日（含5526）", "指数台和期权台源报表日"), rows
+
+
 def comparison_table(repo, day, prior, report, paths, replacement):
     groups = report["swap_business"]["groups"]
 
     def amount(group):
         return next((decimal_value(r["daily"]) for r in groups[group]["history"]["rows"] if r["day"] == day), None)
 
-    def controls(stamp):
-        swap = report["history_sources"].get(stamp, {}).get("path")
-        return overview(swap, stamp, False), overview(paths.get(stamp), stamp, True)
-
-    index = decimal_value(report["business_daily"].get(day, {}).get("pnl", {}).get("business_total"))
+    dates = report["actual_dates"][day]
+    swap_day, strategy_day = dates["swap"], dates["strategy"]
+    swap = overview(report["history_sources"][swap_day]["path"], swap_day, False)
+    strategy = overview(paths[strategy_day], strategy_day, True)
+    index = decimal_value(report["business_daily"].get(swap_day, {}).get("pnl", {}).get("business_total"))
     parts = (index, amount("lending"), amount("client_position"), replacement)
     combined = total(parts)
-    swap, strategy = controls(day)
     reference = total([swap, strategy])
     settings = desk_pnl.Settings(repo / "script_making")
     archive = desk_pnl.archive_path(settings, "pnl")
     files = {item["date"]: item["path"] for item in desk_pnl.local_files(archive, "pnl")}
     linear, previous = (linear_control(files, stamp) for stamp in (day, prior))
-
-    following = report.get("following_date")
-    later = linear_control(files, following)
 
     def income(name):
         return linear.get(name, {}).get("income_daily")
@@ -76,34 +111,23 @@ def comparison_table(repo, day, prior, report, paths, replacement):
         return rows.get(GROUP, {}).get("net_total")
 
     gross = difference(income(GROUP), total([income(name) for name in desk_pnl.DESKS]))
-    prior_values = controls(prior) if prior else (None, None)
-
-    def aligned(name, today, last):
-        candidates = [(stamp, data.get(name, {}).get("income_daily"))
-                      for stamp, data in ((day, linear), (following, later))]
-        hits = [(stamp, val) for stamp, val in candidates if val is not None and today is not None
-                and abs(val - today) <= Decimal("0.05")]
-        if len(hits) == 1 and (last is None or abs(hits[0][1] - last) > Decimal("0.05")):
-            stamp, value = hits[0]
-            return value, f"取 {stamp} 盈亏统计，与 {day} 日报金额相符，仅核对"
-        return None, "收益日未唯一确认，未参与四业务合计"
-
     items = [
         ("指增", index, "含非策略台场外股指期货和一次 5524 净盈亏"),
         ("融券", parts[1], "含已归属场内对冲"),
         ("多头", parts[2], "含已归属场内对冲"),
         ("策略台", replacement, "5526 净盈亏替换策略台原股指期货"),
         ("四业务合计", combined, "以上四项合计，未分配项另核"),
-        ("互换日报当日", swap, "收益总览 C31"),
-        ("策略日报当日", strategy, "总表 D12"),
-        ("同日两报合计", reference, "原报对照，未另加账户收益"),
-        ("四业务减同日两报", difference(combined, reference), "仅供核对，差异不入账"),
-        ("组内互换日报", *aligned(SWAP, swap, prior_values[0])),
-        ("组内策略合约", *aligned(STRATEGY, strategy, prior_values[1])),
+        ("互换日报", swap, f"实际日 {swap_day}，收益总览 C31"),
+        ("策略日报", strategy, f"实际日 {strategy_day}，总表 D12"),
+        ("对应两报合计", reference, "原报对照，未另加账户收益"),
+        ("四业务减对应两报", difference(combined, reference), "仅供核对，差异不入账"),
+        ("组内互换日报", income(SWAP), f"对应互换实际日 {swap_day}"),
+        ("组内策略合约", income(STRATEGY), f"对应策略实际日 {strategy_day}"),
         ("组内财通专户", income(FUND), "原表参考，实际日期及与四业务重叠范围待核"),
-        ("组内扣两台后收入", gross, "组内当日收入减指数及期权台收入，含财通，可能跨日"),
+        ("组内扣两台后收入", gross, "组内当日收入减指数及期权台收入，含财通"),
+        ("四业务减组内互换及策略", difference(combined, total([income(SWAP), income(STRATEGY)])), "剔除两台和财通，仅核对，不入账"),
         ("pnl1 组内净利润变动", difference(net(linear), net(previous)), "原报表日参考，含两台，实际收益日待核"),
     ]
     rows = [(date.fromisoformat(day), name, rounded(value), note if value is not None else "待补或格式不符。" + note)
             for name, value, note in items]
-    return "四业务核对", ("交易日", "核对项目", "金额（元）", "检查说明"), rows
+    return "四业务核对", ("报表日", "核对项目", "金额（元）", "检查说明"), rows

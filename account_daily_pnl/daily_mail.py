@@ -138,7 +138,13 @@ def create_manifest(outputs, *, validate_only=False):
         exposure_status = f"共同交易日 {exposure_day}" if exposure_day else "共同交易日待补"
         body += f"5524 敞口{exposure_status}。"
         descriptions["index-enhancement@daily"] += f"。5524 敞口{exposure_status}"
+    actual = index_report.get("actual_dates", {}).get(mail_day)
     sections = []
+    if actual:
+        body = (f"盈亏统计报表日 {mail_day}。互换、2602、5524 实际日 {actual['swap']}。"
+                f"策略台、5526 实际日 {actual['strategy']}。指数台和期权台取该期盈亏统计。")
+        descriptions = {}
+        sections.append(f"<p>{escape(body)}</p>")
     for _, name, cid in parts:
         if cid:
             title = escape(Path(name).stem.replace("_", " · "))

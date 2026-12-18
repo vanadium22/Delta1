@@ -489,7 +489,7 @@ def read_archived_snapshot(path, day, cache_root, *, expected_sha=None, include_
 
 def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_root=None, local_only=False,
                               chart_start=REPORTING_START, account_positions=None, contract_audit=None,
-                              exposure_tables=None, data_root=None, config=None, no_wind=False):
+                              exposure_tables=None, data_root=None, config=None, no_wind=False, actual_dates=None):
     from .business_charts import write_index_enhancement_chart
     from .index_exposure import exposure_summary
 
@@ -726,13 +726,21 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
               "account": {"id": ACCOUNT_ID, "file": str(path.resolve()), "sha256": fingerprint, "through": through,
                           "latest": account_values(through), "last_available_date": max(usable, default=None),
                           "same_day": account_values(common) if common else None}, "notes": notes}
-    views = profit_views(calendar_days, chart_start, chart_daily)
+    views = profit_views(calendar_days, chart_start, chart_daily, actual_dates=actual_dates)
     exposure_sheet, exposure_rows = exposure_summary(calendar_days, chart_start, exposure_components,
                                                      account_positions or {}, data_root, config, no_wind)
     if exposure_tables is not None:
         exposure_tables.append(exposure_sheet)
     sources_through = {"account": through,
                        "swap": max((day for day, values in exposure_by_day.items() if values is not None), default=None)}
+    if actual_dates:
+        by_actual = {pair["swap"]: day for day, pair in actual_dates.items()}
+        for row in exposure_rows:
+            row["actual_day"] = row["day"]
+            row["day"] = by_actual[row["actual_day"]]
+        chart_start = min(actual_dates)
+        sources_through = {"account": max(actual_dates) if through >= swap["date"] else None,
+                           "swap": by_actual.get(sources_through["swap"])}
     annual_exposure = [row for row in exposure_rows if row["day"] >= views["annual"][0]]
     chart_info = {"start": chart_start, "sources_through": sources_through, "profit": {}}
     for scope, name in (("annual", CHART_NAME), ("history", HISTORY_CHART_NAME)):

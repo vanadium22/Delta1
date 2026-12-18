@@ -101,14 +101,28 @@ def strategy_account_table(root, facts, calendar, start, config, no_wind):
 
 
 def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state, *,
-                         allocation_tables=(), contract_tables=(), start=REPORTING_START, latest_days=None, following=None, date_issues=None):
+                         allocation_tables=(), contract_tables=(), start=REPORTING_START, latest_days=None, actual_dates=None, date_issues=None):
     from .business_charts import write_desk_profit_chart
     from .contract_audit import typed_cell
     from .desk_pnl import desk_tables
 
-    desks = desk_tables(repo, calendar, start, cache_root=root / "desk_pnl_cache", following=following)
-    tables = [strategy_account_table(root, facts, calendar, start, config, no_wind),
-              *desks, *allocation_tables, *contract_tables]
+    desks = desk_tables(repo, calendar, start, cache_root=root / "desk_pnl_cache")
+    if actual_dates:
+        facts = {d: facts[pair["swap"]] for d, pair in actual_dates.items() if pair["swap"] in facts}
+    account = strategy_account_table(root, facts, calendar, start, config, no_wind)
+    tables = [account, *desks, *allocation_tables, *contract_tables]
+    if actual_dates:
+        from .business_check import mapping_table
+        reports = {pair["swap"]: date.fromisoformat(d) for d, pair in actual_dates.items()}
+        for i, (name, columns, rows) in enumerate(tables):
+            if 0 < i <= len(desks):
+                continue
+            if i == 0:
+                aligned = [(*r, actual_dates[r[0].isoformat()]["swap"]) for r in rows]
+            else:
+                aligned = [(reports[r[0].isoformat()], *r[1:], r[0].isoformat()) for r in rows]
+            tables[i] = (name, ("报表日", *columns[1:], "互换及场内实际日"), aligned)
+        tables.append(mapping_table(actual_dates))
     if latest_days is not None:
         for name, _, rows in tables[:1 + len(desks)]:
             metric = 1 if name == "2602每日收益" else 4

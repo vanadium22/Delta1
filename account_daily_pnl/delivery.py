@@ -20,13 +20,14 @@ def missing_files(day, issues):
     files = {}
     for issue in issues:
         name = issue.split("（")[0]
-        if name in DESKS:
-            earned = issue.partition("（")[2].partition(" ")[0]
-            source = f"盈亏统计_{earned if len(earned) == 10 else day}_linear_real.xlsx"
+        stamp = issue.partition("（")[2].partition(" ")[0]
+        stamp = stamp if len(stamp) == 10 else day
+        if name in DESKS or name == "盈亏统计":
+            source = f"盈亏统计_{stamp}_linear_real.xlsx"
         elif name == "策略台":
-            source = f"D1策略台日报_{day}.xlsx"
+            source = f"D1策略台日报_{stamp}.xlsx"
         elif name in ("收益互换", "swap"):
-            source = f"收益互换日报({day})-D1.xlsx"
+            source = f"收益互换日报({stamp})-D1.xlsx"
         elif name.startswith("flows/"):
             source = name
         elif name in ("场内账户", "account"):
@@ -39,11 +40,11 @@ def missing_files(day, issues):
 
 def reminder(day, files):
     identity = json.dumps([day, sorted(files)], ensure_ascii=False).encode()
-    lines = [f"{day} 收益汇总暂缓发送。以下 Excel 尚未更新到该日，或缺少可核算的当日数据。"]
+    lines = [f"{day} 收益汇总暂缓发送。以下报表存在缺项或归属待核，请同时检查报表日及前一交易日的来源。"]
     for source, details in sorted(files.items()):
         lines.extend(["", source, "涉及项目  " + "、".join(details)])
         if source.startswith("盈亏统计_"):
-            lines.append("请核对收益日及下一交易日的「累积盈亏统计」「每日盈亏统计」、日净利润及相邻余额。")
+            lines.append("请核对该期「累积盈亏统计」的当日收入、净利润和相邻余额。")
     lines.extend(["", "下次工作台运行会重新核对，数据齐全后按日期补发正式汇总。"])
     return {"delivery_key": "account-pnl-missing-" + hashlib.sha256(identity).hexdigest(),
             "mail": {"subject": f"业务收益分拆 待补提醒-{day}", "to": [RECIPIENT], "cc": [], "bcc": [],

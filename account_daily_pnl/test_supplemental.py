@@ -96,7 +96,7 @@ class SupplementalTests(unittest.TestCase):
             wind.return_value.request.assert_called_once_with(
                 "security_fields", codes=sorted(names), fields=["sec_name", "fund_trackindexcode"])
 
-    def test_desk_dates_use_verified_amounts_across_weekend_and_reject_conflict(self):
+    def test_desk_dates_always_use_linear_report_day(self):
         anchor, friday, monday = "2026-12-10", "2026-12-11", "2026-12-14"
         archive = self.root / "dated"
         for i, stamp in enumerate((anchor, friday, monday)):
@@ -119,17 +119,10 @@ class SupplementalTests(unittest.TestCase):
             book.save(path)
         with patch("account_daily_pnl.desk_pnl.Settings"), patch("account_daily_pnl.desk_pnl.archive_path", return_value=archive):
             def read():
-                return [rows[0] for _, _, rows in desk_tables(self.root, [anchor, friday], friday, following=monday)]
+                return [rows[0] for _, _, rows in desk_tables(self.root, [anchor, friday], friday)]
             a, b = read()
             self.assertEqual((a[0], a[1], a[9]), (date.fromisoformat(friday), 101, friday))
-            self.assertEqual((b[0], b[1], b[4], b[9]), (a[0], 202, 1, monday))
-            daily["C2"] = 401
-            book.save(path)
-            self.assertIsNone(read()[1][1])
-            self.assertIn("收益日待核", read()[1][8])
-            daily["C2"] = daily["C3"] = 202
-            book.save(path)
-            self.assertIsNone(read()[1][1])
+            self.assertEqual((b[0], b[1], b[4], b[9]), (a[0], 201, 1, friday))
             book.close()
 
     def test_scheduled_desk_source_and_supplemental_workbook_keep_gaps_visible(self):

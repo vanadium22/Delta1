@@ -90,10 +90,12 @@ def image_canvas(path, height):
     del app
 
 
-def chart_header(canvas, title, start, latest, *, scope=None):
+def chart_header(canvas, title, start, latest, *, scope=None, actual=None):
     canvas.text(47, 66, title, size=43, bold=True)
     period = "年内" if scope == "annual" else "历史全局" if scope == "history" else None
-    pieces = [f"统计起点 {start}", f"最新数据日 {latest}" if latest else "起算日后数据待补"]
+    pieces = [f"统计起点 {start}", f"盈亏统计报表日 {latest}" if latest else "起算日后数据待补"]
+    if actual:
+        pieces.append(f"对应实际日 {actual}")
     if period:
         pieces.insert(0, period)
     canvas.text(49, 102, "  ·  ".join(pieces), size=19, color=MUTED)
@@ -273,7 +275,8 @@ def write_strategy_chart(path, rows, *, start, scope, positions):
     latest = latest_row(rows, "daily")
     difference = latest_row(rows, "cumulative_difference")
     with image_canvas(path, 884) as canvas:
-        chart_header(canvas, "策略台收益与 5526 对账", start, latest["day"] if latest else None, scope=scope)
+        chart_header(canvas, "策略台收益与 5526 对账", start, latest["day"] if latest else None, scope=scope,
+                     actual=latest.get("actual_day") if latest else None)
         profit_plot(canvas, rows, latest["day"] if latest else None, start)
         profit_metrics(canvas, latest, start)
         difference_plot(canvas, rows, difference)
@@ -289,12 +292,15 @@ def source_caption(sources):
 def write_index_enhancement_chart(path, rows, *, start, scope, sources, exposure_rows=None):
     latest = latest_row(rows, "daily")
     with image_canvas(path, 990 if exposure_rows is not None else 567) as canvas:
-        chart_header(canvas, "指数增强收益", start, latest["day"] if latest else None, scope=scope)
+        chart_header(canvas, "指数增强收益", start, latest["day"] if latest else None, scope=scope,
+                     actual=latest.get("actual_day") if latest else None)
         profit_plot(canvas, rows, latest["day"] if latest else None, start)
         profit_metrics(canvas, latest, start)
         if exposure_rows is not None:
             draw_index_exposure(canvas, exposure_rows)
-        canvas.text(49, 960 if exposure_rows is not None else 531, source_caption(sources), size=17, color=MUTED)
+        actual = latest.get("actual_day") if latest else None
+        caption = f"场内 5524 与场外互换实际日 {actual}" if actual else source_caption(sources)
+        canvas.text(49, 960 if exposure_rows is not None else 531, caption, size=17, color=MUTED)
 
 
 def draw_exposure_review(canvas, review):
@@ -302,7 +308,7 @@ def draw_exposure_review(canvas, review):
     missing = sum(row[-1] is None for row in rows)
     canvas.panel(46, 553, 1468, 108 + 38 * max(1, len(rows)))
     canvas.text(72, 593, "期末剩余敞口", size=25, bold=True, color=INK)
-    canvas.text(302, 592, day or "估值日待补", size=20, color=MUTED)
+    canvas.text(302, 592, f"实际日 {day}" if day else "估值日待补", size=20, color=MUTED)
     summary = f"绝对值 ≥ 50 万元    {len(rows) - missing} 个标的" if available else "待补数据"
     if missing:
         summary += f"    另有 {missing} 个缺价"
@@ -330,7 +336,8 @@ def write_swap_business_chart(path, rows, *, title, start, scope, review=None, i
     day = latest["day"] if latest else None
     height = 683 + 38 * max(1, len(review[2])) if review else 551
     with image_canvas(path, height) as canvas:
-        chart_header(canvas, title, start, day, scope=scope)
+        chart_header(canvas, title, start, day, scope=scope,
+                     actual=latest.get("actual_day") if latest else None)
         profit_plot(canvas, rows, day, start)
         profit_metrics(canvas, latest, start)
         canvas.text(49, 524, "场外四项收益变动 ＋ 2602 归属净收益 ＋ 业务间对冲补回 ＋ 剩余敞口损益划转", size=17, color=MUTED)
@@ -365,7 +372,7 @@ def write_desk_profit_chart(path, rows, *, title, start):
         canvas.text(1113, 625, "累计利息成本", size=19, color=MUTED)
         canvas.text(1113, 698, amount(latest_interest["interest"] if latest_interest else None), size=40, bold=True)
         canvas.text(1473, 698, "万元", size=17, color=MUTED, align="right")
-        canvas.text(49, 851, "盈亏统计 linear · 累积盈亏统计 · 按核验后的收益日统计，源报表日见补充业务收益", size=17, color=MUTED)
+        canvas.text(49, 851, "盈亏统计 linear · 累积盈亏统计 · 按盈亏统计报表日取数，原表未单列实际日", size=17, color=MUTED)
 
 
 def percentage(value):

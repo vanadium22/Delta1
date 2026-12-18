@@ -18,6 +18,18 @@ def report_target(completed, requested=None):
     return requested or cutoff
 
 
+def aligned_accounts(rows, dates):
+    lookup = {(r["day"], r["account"]): r["pnl"] for r in rows}
+    result = []
+    for day, pair in dates.items():
+        values = {account: lookup.get((pair[key], account))
+                  for account, key in (("2602", "swap"), ("5524", "swap"), ("5526", "strategy"))}
+        values["合计"] = total(list(values.values()))
+        result.extend({"day": day, "account": account, "pnl": value, "dates": pair}
+                      for account, value in values.items())
+    return result
+
+
 def account_chart_rows(rows, start):
     """Rebase the plot without changing archival account totals or series."""
     result, sums = [], {}
@@ -61,7 +73,15 @@ def profit_rows(days, amounts, differences=None):
     return rows
 
 
-def profit_views(calendar, start, amounts, differences=None):
+def profit_views(calendar, start, amounts, differences=None, *, actual_dates=None, business="swap"):
+    if actual_dates:
+        values = {day: pair[business] for day, pair in actual_dates.items()}
+        views = profit_views(values, min(values), {d: amounts.get(a) for d, a in values.items()},
+                             {d: differences.get(a) for d, a in values.items()} if differences is not None else None)
+        for _, rows in views.values():
+            for row in rows:
+                row["actual_day"] = values[row["day"]]
+        return views
     calendar = tuple(calendar)
     year = max(calendar, default=start)[:4]
     annual_start = max(start, f"{year}-01-01")

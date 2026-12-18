@@ -227,7 +227,7 @@ def line_chart(sheet, title, axis_title, series_count, first, last, anchor, tick
     sheet.add_chart(chart, anchor)
 
 
-def write_position_sheet(book, days, snapshots, account_positions, swap_exposure, *, plot_from=None):
+def write_position_sheet(book, days, snapshots, account_positions, swap_exposure, *, plot_from=None, actual_dates=None):
     sheet = book.create_sheet(SHEET_NAME)
     sheet.sheet_view.showGridLines = False
     sheet.sheet_view.zoomScale = 85
@@ -252,7 +252,8 @@ def write_position_sheet(book, days, snapshots, account_positions, swap_exposure
     pairs = {}
     previous = None
     for day in days:
-        same_otc_dates = swap_exposure.get(previous) is not None and swap_exposure.get(day) is not None
+        same_otc_dates = (swap_exposure.get(day) is not None and
+                          (swap_exposure.get(previous) is not None or (actual_dates and previous is None)))
         pairs[day] = {(code, side): combine_5524(code, side, swap_exposure.get(day), exchange[day], same_otc_dates)
                       for code in indexes for side in SIDES}
         previous = day
@@ -352,6 +353,8 @@ def write_position_sheet(book, days, snapshots, account_positions, swap_exposure
 
     sheet.append([plain_cell(sheet, SHEET_NAME, header=True)])
     sheet.append(["5526 差额＝5526 实盘 − 策略台 DOB 日报。图上单侧有数据时可单独查看。"])
+    if actual_dates:
+        sheet.append(["横轴为盈亏统计报表日，5524 和 5526 的实际日期详见报表日与实际日。"])
     sheet.append(["指数取多头＋收取、空头＋支付。非策略台场外股指期货按资产方向归入对应指数，另加场内 5524。"])
     links = []
     for col, name in zip("ABC", (DIFFERENCE_SHEET, INDEX_5526_SHEET, INDEX_5524_SHEET)):

@@ -17,7 +17,7 @@ def latest_report(outputs, *, current=False):
         raise ValueError("没有可重发的完整汇总。请先运行新版收益统计。")
     info = json.loads(pointer.read_text(encoding="utf-8"))
     if info.get("issues"):
-        raise ValueError(f"{info['day']} 收益尚未对齐，已阻止重发旧邮件。" + "、".join(info["issues"]))
+        raise ValueError(f"{info['day']} 报表尚未核验完成，已阻止重发旧邮件。" + "、".join(info["issues"]))
     if current:
         if not info.get("local"):
             raise ValueError("请先完整运行新版收益统计。")
@@ -78,7 +78,7 @@ def show_resend(repo, outputs, work_root, data, *, rerun=None):
     box.setTextFormat(Qt.PlainText)
     recipients = "\n".join(label + "  " + "、".join(preview[field])
                            for field, label in (("to", "收件人"), ("cc", "抄送"), ("bcc", "密送")) if preview.get(field))
-    box.setText(f"{preview['subject']}\n截止日  {info['day']}\n生成时间  {info['generated']}\n"
+    box.setText(f"{preview['subject']}\n盈亏统计报表日  {info['day']}\n生成时间  {info['generated']}\n"
                 f"{recipients}\n\n版本 {info['key'][:10]} · 已核对本地文件。确认后将单独发送一次。")
     send = box.addButton("发送邮件" if rerun else "强制发送", QMessageBox.ButtonRole.AcceptRole)
     cancel = box.addButton("仅保留报表" if rerun else "取消", QMessageBox.ButtonRole.RejectRole)

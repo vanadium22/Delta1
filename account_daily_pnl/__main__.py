@@ -210,7 +210,7 @@ def value_days(root, days, selected, targets, baseline, config, funding, no_wind
 
 def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
                    only_day=False, log_detail=False, allow_fallback=False, include_positions=True,
-                   chart_start=REPORTING_START, daily_folder=None):
+                   chart_start=REPORTING_START, daily_folder=None, actual_dates=None):
     funding = funding_config(config, root / "inputs" / "账户总权益.xlsx")
     trading_dates = set(days) | {BASE_DAY}
     dated_inputs = funding["movements"].keys() | funding["equity"].keys()
@@ -274,14 +274,22 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
         periods, annual = period_summary(all_summaries)
         fingerprint = hashlib.sha256(json.dumps((CHART_VERSION, chart_start, all_summaries),
                                                 ensure_ascii=False, default=str).encode()).hexdigest()
-        images = [outputs / name for name in ("历史至今_账户收益.png", f"{days[-1][:4]}年_账户收益.png")]
+        chart_end = max(actual_dates) if actual_dates else days[-1]
+        images = [outputs / "历史至今_账户收益.png", outputs / f"{chart_end[:4]}年_账户收益.png"]
+        if actual_dates:
+            from .reporting import aligned_accounts
+            mapped = aligned_accounts(all_summaries, actual_dates)
         changed = report_state.get("_performance") != fingerprint
         if changed or not history_path.is_file() or not all(p.is_file() for p in images):
             write_book(history_path, [("收益概览", PERIOD_COLUMNS, periods),
                                       ("逐交易日统计", SUMMARY, sheet_rows(all_summaries)),
                                       ("今年逐日", SUMMARY, sheet_rows(annual))])
             start = min(chart_start, days[-1])
-            write_charts(images, account_chart_rows(all_summaries, start), account_chart_rows(annual, start))
+            if actual_dates:
+                write_charts(images, account_chart_rows(mapped, min(actual_dates)),
+                             account_chart_rows(mapped, chart_end[:4] + "-01-01"))
+            else:
+                write_charts(images, account_chart_rows(all_summaries, start), account_chart_rows(annual, start))
             report_state["_performance"] = fingerprint
         series_export = [str(series_path), EXPORT_REVISION]
         if changed or report_state.get("_series_export") != series_export or not series_path.is_file():
@@ -301,7 +309,10 @@ def export_reports(root, outputs, days, selected, baseline, config, no_wind, *,
     save(root, cache)
     atomic_json(report_state_path, report_state)
     print(f"账户报表：{(daily_folder or outputs) / ('场内账户_' + days[-1] + '.xlsx')}", flush=True)
-    pnl_ready = sum(row["pnl"] is not None for row in overview[:-1])
+    if actual_dates:
+        pnl_ready = sum(r["pnl"] is not None for r in mapped if r["day"] == chart_end and r["account"] != "合计")
+    else:
+        pnl_ready = sum(row["pnl"] is not None for row in overview[:-1])
     print(f"账户截止日 {days[-1]} 有盈亏数值的账户：{pnl_ready}/{len(ACCOUNTS)}；"
           f"有已核实输入的总权益：{sum(row['equity'] is not None for row in overview[:-1])}/{len(ACCOUNTS)}", flush=True)
     return (days[-1] if pnl_ready == len(ACCOUNTS) else None), account_positions, business
@@ -350,7 +361,7 @@ def _generate(args, root, outputs, now, stack):
     days, _ = trading_days("2025-12-30", now.date(), calendar_root)
     target = report_target(days, date_text(args.date) if args.date else getattr(args, "report_cutoff", None))
     unified = target >= REPORTING_START and not (args.only_day or args.prepare or args.skip_strategy)
-    following = next((d for d in days if d > target), None)
+    actual_dates = {}
     if unified:
         from .daily_mail import mark_pending
         mark_pending(outputs, target, ["本次报表尚未完整生成"])
@@ -362,7 +373,6 @@ def _generate(args, root, outputs, now, stack):
 
     config_file = args.config or root / "inputs" / "config.local.json"
     config = read_json(config_file, {})
-    manual_review, review_days = flow_review_plan(args, config, days)
     review_pending = set()
     chart_start = getattr(args, "chart_start", None) or REPORTING_START
     if chart_start > target and getattr(args, "chart_start", None):
@@ -378,7 +388,7 @@ def _generate(args, root, outputs, now, stack):
 
         try:
             swap = check_swap(REPO, target, local_only=args.no_download,
-                              eligible_days=[day for day in days if day >= chart_start])
+                              eligible_days=days[max(0, sum(d < chart_start for d in days) - 1):])
         except (OSError, ValueError) as exc:
             swap = {"requested_date": target, "date": None, "path": None, "notes": [str(exc)]}
         atomic_json(root / "swap_report_status.json", swap)
@@ -394,12 +404,44 @@ def _generate(args, root, outputs, now, stack):
             print(f"策略台日报：检查更新至 {target}。", flush=True)
             strategy_source = check_strategy_sources(REPO, days, source_dir=args.strategy_source_dir,
                                                       local_only=args.no_download)
+    if unified:
+        from . import desk_pnl
+        from .business_check import resolve_dates
+        from .index_enhancement import check_swap_history
+        from .swap_report import validate_swap
+
+        base = desk_pnl.archive_path(desk_pnl.Settings(REPO / "script_making"), "pnl")
+        linear = {item["date"]: item["path"] for item in desk_pnl.local_files(base, "pnl")}
+        first = next(i for i, d in enumerate(report_calendar) if d >= chart_start)
+        needed = report_calendar[max(0, first - 2):]
+        sources, notes = check_swap_history(REPO, needed, local_only=args.no_download)
+        sources = dict(sources)
+        if swap["date"] and swap.get("path"):
+            sources[swap["date"]] = Path(swap["path"])
+        actual_dates, issues = resolve_dates(report_calendar, chart_start, linear, sources, strategy_source[0])
+        if issues:
+            args.missing_reports = issues
+            print("盈亏统计归属待核，暂缓发布：" + "；".join(issues), flush=True)
+            return 2
+        swap_day = actual_dates[target]["swap"]
+        strategy_day = actual_dates[target]["strategy"]
+        path = sources[swap_day]
+        validate_swap(path, swap_day)
+        swap.update(date=swap_day, requested_date=target, path=str(path), sha256=sha256(path))
+        swap["notes"].extend(notes)
+        atomic_json(root / "swap_report_status.json", swap)
+        print(f"盈亏统计报表日 {target}，互换、2602、5524 实际日 {swap_day}，策略、5526 实际日 {strategy_day}", flush=True)
+        days = [day for day in days if day <= max(swap_day, strategy_day)]
+    ledger_end = days[-1]
+    swap_calendar = [d for d in report_calendar if d <= swap_day] if unified else report_calendar
+    swap_start = next(iter(actual_dates.values()))["swap"] if actual_dates else chart_start
+    manual_review, review_days = flow_review_plan(args, config, days)
     state_path = root / "download_state.json"
     state = read_json(state_path, {"version": STATE_VERSION})
     if state.get("version") != STATE_VERSION:
         raise ValueError("下载状态版本无法识别。")
     previous = state.get("latest_live_snapshot")
-    snapshots = snapshot_plan(days, target, previous)
+    snapshots = snapshot_plan(days, ledger_end, previous)
     if not args.no_download:
         credentials = bct_credential_path(root, config, args.bct_script)
         client = None
@@ -417,8 +459,8 @@ def _generate(args, root, outputs, now, stack):
                 raise
             print(f"BCT 补数待完成，检查已有归档。{exc}", flush=True)
         else:
-            if not previous or target > previous:
-                atomic_json(state_path, {"version": STATE_VERSION, "latest_live_snapshot": target})
+            if not previous or ledger_end > previous:
+                atomic_json(state_path, {"version": STATE_VERSION, "latest_live_snapshot": ledger_end})
     if manual_review:
         review_pending.update(day for day in manual_review if not (root / "flows" / f"{day}.xlsx").is_file())
     if args.make_seed:
@@ -426,13 +468,6 @@ def _generate(args, root, outputs, now, stack):
     if args.prepare:
         print(f"历史 Excel 和基准输入目录：{root}", flush=True)
         return
-    if unified:
-        missing = [name for name, ready in (("收益互换", swap.get("date") == target),
-                                            ("策略台", target in strategy_source[0])) if not ready]
-        if missing:
-            args.missing_reports = missing
-            print(f"统一截止日 {target} 缺少{'、'.join(missing)}日报，暂缓正式汇总。", flush=True)
-            return 2
     if automatic:
         first_missing = next((index for index, day in enumerate(days)
                               if not (root / "flows" / f"{day}.xlsx").is_file()), len(days))
@@ -457,18 +492,19 @@ def _generate(args, root, outputs, now, stack):
         root, outputs, days, {target} if args.only_day else set(days), baseline, config, args.no_wind,
         only_day=args.only_day, allow_fallback=automatic and target < REPORTING_START, log_detail=getattr(args, "wind_log_detail", False),
         include_positions=not args.skip_strategy, daily_folder=destination if unified else None,
-        chart_start=chart_start,
+        chart_start=swap_start, actual_dates=actual_dates,
     )
     if not (args.only_day or args.skip_strategy):
         from .contract_audit import ContractAudit
         from .index_enhancement import REPORT_NAME, publish_index_enhancement
 
-        contract_audit = ContractAudit(report_calendar, chart_start)
+        contract_audit = ContractAudit(swap_calendar, swap_start)
         exposure_tables = []
-        index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=report_calendar,
+        index_report = publish_index_enhancement(REPO, outputs, swap, calendar_days=swap_calendar,
+                                                 actual_dates=actual_dates,
                                                  cache_root=root / "index_enhancement_cache",
                                                  local_only=args.no_download or not swap.get("source_date"),
-                                                 chart_start=chart_start, account_positions=positions,
+                                                 chart_start=swap_start, account_positions=positions,
                                                  contract_audit=contract_audit, exposure_tables=exposure_tables,
                                                  data_root=root, config=config, no_wind=args.no_wind)
         tables = []
@@ -477,9 +513,9 @@ def _generate(args, root, outputs, now, stack):
         if publish_swap_tables:
             from .swap_business import publish_swap_business
 
-            other = publish_swap_business(outputs, report_calendar, chart_start, index_report["history_sources"],
+            other = publish_swap_business(outputs, swap_calendar, swap_start, index_report["history_sources"],
                                           root / "swap_business_cache", accounts=business["cash_days"], tables=tables,
-                                          contract_audit=contract_audit, data_root=root, config=config,
+                                          contract_audit=contract_audit, data_root=root, config=config, actual_dates=actual_dates,
                                           no_wind=args.no_wind)
             index_report["swap_business"] = other
             charts.update(other["charts"])
@@ -493,16 +529,16 @@ def _generate(args, root, outputs, now, stack):
                                if publish_swap_tables else [])
             if publish_swap_tables:
                 tables.extend([
-                    index_profit_table(report_calendar, chart_start, index_report["business_daily"]),
+                    index_profit_table(swap_calendar, swap_start, index_report["business_daily"]),
                     *exposure_tables,
                 ])
             index_report["desk_days"] = {}
             index_report["date_issues"] = []
-            index_report["following_date"] = following
+            index_report["actual_dates"] = actual_dates
             charts.update(publish_supplemental(REPO, root, outputs, report_calendar, business["facts"], config,
                                               args.no_wind, report_state, allocation_tables=tables,
                                               contract_tables=contract_tables, start=chart_start,
-                                              latest_days=index_report["desk_days"], following=following,
+                                              latest_days=index_report["desk_days"], actual_dates=actual_dates,
                                               date_issues=index_report["date_issues"]))
             atomic_json(state_path, report_state)
             index_report["supplemental_content"] = report_state["_supplemental"]
@@ -522,6 +558,8 @@ def _generate(args, root, outputs, now, stack):
         from .strategy_reconciliation import publish_strategy
 
         account_days = [day for day in days if account_day is None or day <= account_day]
+        if unified:
+            account_days = [d for d in account_days if d <= actual_dates[target]["strategy"]]
         strategy_day = publish_strategy(REPO, root, outputs, account_days, source=strategy_source,
                                        account_positions=positions, swap_exposure=index_report["exposure_by_day"],
                                        business_report=index_report,
@@ -532,7 +570,7 @@ def _generate(args, root, outputs, now, stack):
             return 2
         if unified:
             pending = incomplete_reports(target, strategy_day, index_report)
-            if pending or account_day != target:
+            if pending or account_day != ledger_end:
                 args.missing_reports = pending or ["场内账户"]
                 print(f"统一截止日 {target} 待补：{'、'.join(args.missing_reports)}。暂缓正式汇总。", flush=True)
                 return 2
@@ -547,7 +585,8 @@ def _generate(args, root, outputs, now, stack):
     if account_day:
         status = f"更新完成：计划检查至 {target}，账户收益截至 {account_day}"
         if strategy_day:
-            status += f"，策略台对账截至 {strategy_day}"
+            status += (f"，策略台实际日 {actual_dates[target]['strategy']}" if unified
+                       else f"，策略台对账截至 {strategy_day}")
         print(status + "。", flush=True)
     return 0
 
@@ -562,10 +601,10 @@ def manual_rerun(args):
     calendar, _ = trading_days("2025-12-30", now.date(), calendar_root)
     cutoff = report_target(calendar)
     if cutoff < REPORTING_START:
-        raise ValueError("尚无可补跑的完整收益日。")
+        raise ValueError("尚无可补跑的完整报表日。")
     print(f"可补跑 {REPORTING_START} 至 {cutoff} 之间的交易日，完成后可选择发送邮件。")
     while True:
-        raw = input("请输入收益日（例如 2026-12-15 或 20261215，直接回车取消）：").strip()
+        raw = input("请输入盈亏统计报表日（例如 2026-12-15 或 20261215，直接回车取消）：").strip()
         if not raw:
             print("已取消补跑。")
             return 0
@@ -589,7 +628,7 @@ def manual_rerun(args):
             return result
         report = latest_report(outputs, current=True)
         if report[0]["day"] != day:
-            raise ValueError("归档日期与指定收益日不一致，已停止发送。")
+            raise ValueError("归档日期与指定报表日不一致，已停止发送。")
     print(f"{day} 补跑成功，报表保存在 {outputs}。")
     return show_resend(REPO, outputs, args.work_root, root, rerun=report)
 
@@ -629,7 +668,7 @@ def main(argv=None):
     parser.add_argument("--work-root", type=Path, help="显式指定工作自动化工作台目录")
     parser.add_argument("--task-time", default="09:25", help="登记时间，北京时间，默认 09:25")
     parser.add_argument("--wa-output", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--rerun-ui", action="store_true", help="输入收益日完整补跑，成功后确认发送")
+    parser.add_argument("--rerun-ui", action="store_true", help="输入盈亏统计报表日完整补跑，成功后确认发送")
     parser.add_argument("--resend-ui", action="store_true", help="显示最近完整汇总及强制发送按钮")
     parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--company-run", action="store_true", help=argparse.SUPPRESS)

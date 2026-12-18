@@ -289,6 +289,10 @@ class DailyReportTests(unittest.TestCase):
                  **quote, "标的估值价格": 1200, MARKET: 12500},
                 {**row("F", "IH2612.CFE", "多头", "收取", desk="量化策略交易台1", values=(0, 0, value * 100, 0)),
                  **quote, "标的乘数": 300, MARKET: 2000000}])
+            source = load_workbook(swaps[stamp])
+            source.active["B31"], source.active["C31"] = "当日累计总盈亏：", value
+            source.save(swaps[stamp])
+            source.close()
             folder = pnl_archive / stamp
             folder.mkdir(parents=True)
             book = Workbook()
@@ -299,13 +303,19 @@ class DailyReportTests(unittest.TestCase):
             for desk in DESKS:
                 book.active.append((desk, value, 2, value - 2))
             book.active.append(("境内权益互换台", value * 5, 4, value * 3))
+            book.active.append(("互换日报", value))
+            book.active.append(("策略合约", value * 2))
             daily_sheet = book.create_sheet("每日盈亏统计")
             daily_sheet.append(("日期", *DESKS))
             daily_sheet.append((date.fromisoformat(stamp), value, value))
             book.save(folder / f"盈亏统计_{stamp}_linear_real.xlsx")
             book.close()
         for stamp in (BASE_DAY, prior, earlier, day):
-            make_report(strategy, stamp, [(DESK, BASE_DAY, "600001.SH", "股票", "CNY", 1, 2, 3, 4)])
+            path = make_report(strategy, stamp, [(DESK, BASE_DAY, "600001.SH", "股票", "CNY", 1, 2, 3, 4)])
+            source = load_workbook(path)
+            source.active["C12"], source.active["D12"] = "总计", {BASE_DAY: 0, prior: 12, earlier: 20, day: 56}[stamp]
+            source.save(path)
+            source.close()
         result = self.root / "wa-result.json"
         args = ["--data", str(self.root), "--output", str(self.outputs), "--scheduled", "--no-download",
                 "--no-wind", "--strategy-source-dir", str(strategy), "--wa-output", str(result)]
@@ -352,17 +362,52 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(sheet["sha256"], sha256(self.outputs / "补充业务收益.xlsx"))
             self.assertNotEqual(sheet["sha256"], first_checksum)
             revised = load_workbook(desk_path)
-            revised["每日盈亏统计"]["B2"] = -75
+            revised["累积盈亏统计"]["B9"] = -75
             revised.save(desk_path)
             revised.close()
             self.assertEqual(app.main(manual), 2)
             self.assertEqual(sheet["sha256"], sha256(self.outputs / "补充业务收益.xlsx"))
-            with self.assertRaisesRegex(ValueError, "收益日待核"):
+            with self.assertRaisesRegex(ValueError, "无法唯一匹配"):
                 latest_report(self.outputs, current=True)
+            for swap_day, strategy_day, swap_pnl, strategy_pnl in (
+                    (earlier, day, 10, 56), (day, earlier, 28, 20), (earlier, earlier, 10, 20)):
+                desk_path.write_bytes(original_desk)
+                revised = load_workbook(desk_path)
+                revised["累积盈亏统计"]["B9"] = swap_pnl
+                revised["累积盈亏统计"]["B10"] = strategy_pnl
+                revised.save(desk_path)
+                revised.close()
+                self.assertEqual(app.main([*manual, "--chart-start", day]), 0)
+                mapped = app.read_json(self.outputs / INDEX_REPORT)
+                self.assertEqual(mapped["actual_dates"][day], {"swap": swap_day, "strategy": strategy_day})
+                self.assertEqual(mapped["reporting"]["exposure"]["latest"], day)
+                self.assertEqual(mapped["reporting"]["exposure"]["rows"][-1]["actual_day"], swap_day)
+                self.assertEqual(mapped["account"]["through"], max(swap_day, strategy_day))
+                pointer, sent = latest_report(self.outputs, current=True)
+                self.assertEqual(pointer["day"], day)
+                self.assertIn(f"5526 实际日 {strategy_day}", sent["html_body"])
+                self.assertIn(f"5524 实际日 {swap_day}", sent["html_body"])
+                check = load_workbook(self.outputs / "策略台PnL对账.xlsx", read_only=True, data_only=True)
+                try:
+                    row = list(check["每日PnL"].values)[-1]
+                    self.assertEqual((row[0].date().isoformat(), row[-1]), (day, strategy_day))
+                    amounts = {r[1]: r[2] for r in check["四业务核对"].values}
+                    self.assertEqual(amounts["对应两报合计"], swap_pnl + strategy_pnl)
+                    self.assertEqual(amounts["四业务减对应两报"], amounts["四业务减组内互换及策略"])
+                finally:
+                    check.close()
+                check = load_workbook(self.outputs / "补充业务收益.xlsx", read_only=True, data_only=True)
+                try:
+                    last = list(check["指增收益日汇总"].values)[-1]
+                    self.assertEqual((last[0].date().isoformat(), last[-1]), (day, swap_day))
+                    self.assertEqual(last[4], 406 if swap_day == earlier else 1827)
+                finally:
+                    check.close()
             desk_path.write_bytes(original_desk)
             self.assertEqual(app.main(manual), 0)
             pointer, _ = latest_report(self.outputs)
-            with patch("account_daily_pnl.swap_report.check_swap", return_value={**swap, "date": earlier}):
+            with patch("account_daily_pnl.swap_report.check_swap", return_value={"date": None, "notes": []}), \
+                    patch("account_daily_pnl.index_enhancement.check_swap_history", return_value=({earlier: swaps[earlier]}, [])):
                 self.assertEqual(app.main([*args[:-1], str(self.root / "missing.json")]), 0)
                 notice = app.read_json(self.root / "missing.json")["mail"]
                 self.assertIn(f"收益互换日报({day})-D1.xlsx", notice["body"])
@@ -377,7 +422,7 @@ class DailyReportTests(unittest.TestCase):
             values = {r[1]: r[2] for r in check["四业务核对"].values}
             self.assertEqual(values["指增"], 1827)
             self.assertEqual(values["四业务合计"], 1827 + 18 + 23 + values["策略台"])
-            self.assertIsNone(values["四业务减同日两报"])
+            self.assertEqual(values["四业务减对应两报"], values["四业务合计"] - 84)
             self.assertEqual(values["组内扣两台后收入"], 84)
             self.assertEqual(values["pnl1 组内净利润变动"], 54)
         finally:
@@ -400,17 +445,17 @@ class DailyReportTests(unittest.TestCase):
                     raw = book[f"{business}合约原表"]
                     calc = book[f"{business}合约计算"]
                     head, *rows = list(calc.values)
-                    self.assertEqual(len(head), 21)
+                    self.assertEqual(len(head), 22)
                     self.assertEqual(sum(r[9] for r in rows if r[0].date().isoformat() == day and r[9] is not None), expected)
                     self.assertEqual({r[0].date().isoformat() for r in rows}, {day})
                     self.assertEqual(head[3:10], ("合约编号", "标的代码", "标的名称", "我方资产方向", "我方利率方向",
                                                  "标的名义数量", "当日收益（元）"))
                     raw_header, *original_rows = list(raw.values)
-                    self.assertEqual(raw_header[7:], swap_columns)
+                    self.assertEqual(raw_header[7:-1], swap_columns)
                     self.assertEqual({(r[0].date().isoformat(), r[6]) for r in original_rows}, {(day, "当日估值")})
                 row_a = list(book["融券合约原表"].values)[1]
                 self.assertEqual(row_a[5], 3)
-                self.assertEqual(row_a[-2:], ("源明细001", datetime(2026, 12, 10, 9, 30)))
+                self.assertEqual(row_a[-3:-1], ("源明细001", datetime(2026, 12, 10, 9, 30)))
                 _, index_client, index_hedge, *_ = list(book["指增合约计算"].values)
                 self.assertEqual((index_client[3], index_client[9], index_client[16:18]), ("C", 18, (5, 5)))
                 self.assertEqual((index_hedge[3], index_hedge[9]), ("D", 9))

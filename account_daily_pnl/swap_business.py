@@ -453,7 +453,7 @@ def supplement_prices(calendar, trace, accounts, root, config, no_wind):
 
 
 def publish_swap_business(outputs, calendar, start, sources, cache_root, *, accounts, tables, contract_audit=None,
-                          data_root=None, config=None, no_wind=True):
+                          data_root=None, config=None, no_wind=True, actual_dates=None):
     from .business_charts import write_swap_business_chart
     from .hedge_attribution import attribute
 
@@ -471,7 +471,7 @@ def publish_swap_business(outputs, calendar, start, sources, cache_root, *, acco
     for group, title in METRICS.items():
         groups[group] = {}
         review = exposure_review(audit, title, review_day)
-        for scope, (first, rows) in profit_views(calendar, start, amounts[group]).items():
+        for scope, (first, rows) in profit_views(calendar, start, amounts[group], actual_dates=actual_dates).items():
             name = CHARTS[group][scope]
             path = outputs / name
             incomplete = [row[0].isoformat() for row in audit[0][2]
@@ -482,5 +482,5 @@ def publish_swap_business(outputs, calendar, start, sources, cache_root, *, acco
             groups[group][scope] = {"start": first, "latest": latest["day"] if latest else None, "rows": stored_rows(rows)}
             charts[name] = sha256(path)
         day = groups[group]["history"]["latest"] or "待补"
-        print(f"{title}图：{outputs / CHARTS[group]['annual']}、{outputs / CHARTS[group]['history']}。实际数据日 {day}。", flush=True)
+        print(f"{title}图：{outputs / CHARTS[group]['annual']}、{outputs / CHARTS[group]['history']}。报表日 {day}。", flush=True)
     return {"groups": groups, "trace": trace, "charts": charts}

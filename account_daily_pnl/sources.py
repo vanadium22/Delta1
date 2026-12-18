@@ -201,7 +201,7 @@ def write_book(path, tables, *, column_widths=None, number_formats=None, filter_
                     cell.alignment = Alignment(vertical="center")
             sheet.append(headers)
             formats = ["0.00%" if column.endswith("收益率") else "yyyy-mm-dd"
-                       if column in {"交易日", "起始日", "起始交易日", "截止交易日"}
+                       if column in {"交易日", "报表日", "起始日", "起始交易日", "截止交易日"}
                        else (number_formats or {}).get(column) for column in columns]
             last_row = 1
             for last_row, row in enumerate(rows, 2):

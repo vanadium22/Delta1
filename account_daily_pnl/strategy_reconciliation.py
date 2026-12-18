@@ -250,7 +250,10 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
                      account_positions=None, swap_exposure=None, chart_calendar=None, chart_start=REPORTING_START,
                      business_report=None):
     target = days[-1]
-    series = load_series(outputs / SERIES_FILENAME, required_through=target)
+    dates = (business_report or {}).get("actual_dates", {})
+    display_day = max(dates) if dates else target
+    series = load_series(outputs / SERIES_FILENAME, required_through=(
+        max(dates[display_day].values()) if dates else target))
     accounts = {row["trading_date"]: row for row in series["rows"] if row["account_id"] == "5526"}
     requested = [BASE_DAY, *days]
     paths, source_notes = (source if source is not None else
@@ -263,7 +266,7 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
             print(f"策略台数据检查：{note}", flush=True)
         return None
     report_day = latest["report_date"]
-    if target >= REPORTING_START and report_day != target:
+    if display_day >= REPORTING_START and report_day != target:
         print(f"策略台 {target} 日报或 5526 收益待补，最近可对账日为 {report_day}。", flush=True)
         return None
     selection = f"账户截止 {target}，对账使用 {report_day} 日报及同日 5526。"
@@ -275,20 +278,23 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
     report_days = [day for day in days if day <= report_day]
     timeline = reconcile(report_days, snapshots, accounts)
     current = timeline[-1]
-    if target >= REPORTING_START and current["daily"]["replacement"] is None:
+    if display_day >= REPORTING_START and current["daily"]["replacement"] is None:
         print(f"策略台 {target} 当日合计缺少可比数据，暂停发送。", flush=True)
         return None
-    latest_by_year = {row["day"][:4]: row for row in timeline}
+    display_day = display_day if dates else report_day
+    by_actual = {pair["strategy"]: day for day, pair in dates.items()}
+    displayed = [row for row in timeline if not dates or row["day"] in by_actual]
+    latest_by_year = {by_actual.get(row["day"], row["day"])[:4]: row for row in displayed}
     summary = [(label, *(rounded(current[period][key]) for period in ("daily", "annual", "history")))
                for key, label in METRICS]
 
     def table_row(row, period):
-        return (date.fromisoformat(row["day"]), *(rounded(row[period][key]) for key, _ in METRICS),
-                "；".join(row["notes"]))
+        return (date.fromisoformat(by_actual.get(row["day"], row["day"])),
+                *(rounded(row[period][key]) for key, _ in METRICS), "；".join(row["notes"]), row["day"])
 
     metrics_columns = tuple(label.strip() for _, label in METRICS)
-    columns = ("交易日", *metrics_columns, "状态")
-    summary_columns = (f"项目 · {report_day}", "当日（元）", "年内累计（元）", "历史累计（元）")
+    columns = ("报表日" if dates else "交易日", *metrics_columns, "状态", "策略及5526实际日")
+    summary_columns = (f"项目 · {display_day}", "当日（元）", "年内累计（元）", "历史累计（元）")
     start_columns = ("起始日", "类别", "明细行数", "已实现余额（元）", "待实现余额（元）")
     etf_columns = ("年末交易日", "开年交易日", "标的代码", "年末行数", "开年行数",
                    "年末已实现（元）", "开年已实现（元）", "年末待实现（元）", "开年待实现（元）",
@@ -310,36 +316,48 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
                                rounded(Decimal(sums["realized"])), rounded(Decimal(sums["unrealized"]))))
     tables = [
         ("收益汇总", summary_columns, summary),
-        ("每日PnL", columns, (table_row(row, "daily") for row in timeline)),
-        ("年内累计", columns, (table_row(row, "annual") for row in timeline)),
-        ("历史累计", columns, (table_row(row, "history") for row in timeline)),
+        ("每日PnL", columns, (table_row(row, "daily") for row in displayed)),
+        ("年内累计", columns, (table_row(row, "annual") for row in displayed)),
+        ("历史累计", columns, (table_row(row, "history") for row in displayed)),
         ("年度汇总", ("年度", *columns), ((year, *table_row(row, "annual")) for year, row in latest_by_year.items())),
         ("ETF跨年核对", etf_columns, _etf_year_comparisons(report_days, snapshots)),
         ("合约起始日", start_columns, start_rows),
         ("数据检查", ("交易日", "检查说明"), [*source_checks, *checks]),
         ("计算口径", ("项目", "检查说明"), RULES),
     ]
-    if business_report and "swap_business" in business_report and report_day >= chart_start:
-        from .business_check import comparison_table
-        prior = max((day for day in (chart_calendar or days) if day < report_day), default=None)
-        tables.append(comparison_table(repo, report_day, prior, business_report, paths, current["daily"]["replacement"]))
+    if dates and "swap_business" in business_report:
+        from .business_check import comparison_table, mapping_table
+        prior = max((day for day in (chart_calendar or days) if day < display_day), default=None)
+        tables.append(mapping_table(dates))
+        tables.append(comparison_table(repo, display_day, prior, business_report, paths, current["daily"]["replacement"]))
     workbook = outputs / BOOK_NAME
     from .position_reconciliation import write_position_sheet
+
+    def add_positions(book):
+        if not dates:
+            return write_position_sheet(book, days, snapshots, account_positions or {}, swap_exposure or {},
+                                        plot_from=chart_start)
+        holdings = account_positions or {}
+        mapped = {day: {account: holdings.get(pair[key], {}).get(account)
+                        for account, key in (("5524", "swap"), ("5526", "strategy"))}
+                  for day, pair in dates.items()}
+        write_position_sheet(book, list(dates), {d: snapshots.get(pair["strategy"]) or {} for d, pair in dates.items()},
+                             mapped, {d: (swap_exposure or {}).get(pair["swap"]) for d, pair in dates.items()},
+                             plot_from=chart_start, actual_dates=dates)
 
     write_book(workbook, tables, column_widths={summary_columns[0]: 36, "类别": 32, "检查说明": 80},
                number_formats=dict.fromkeys(("金额（元）", *summary_columns[1:], *metrics_columns, *start_columns[-2:],
                                               *etf_columns[5:12], *etf_columns[13:15]), "#,##0.00"),
-               add_sheets=lambda book: write_position_sheet(book, days, snapshots, account_positions or {},
-                                                            swap_exposure or {}, plot_from=chart_start))
+               add_sheets=add_positions)
 
     from .business_charts import write_strategy_chart
 
     views = profit_views(chart_calendar if chart_calendar is not None else days, chart_start,
                          {row["day"]: row["daily"]["replacement"] for row in timeline},
-                         {row["day"]: row["daily"]["difference"] for row in timeline})
+                         {row["day"]: row["daily"]["difference"] for row in timeline}, actual_dates=dates, business="strategy")
     for scope, name in (("annual", CHART_NAME), ("history", HISTORY_CHART_NAME)):
         start, chart_rows = views[scope]
-        position_check = latest_position_check([row["day"] for row in chart_rows], snapshots, account_positions or {})
+        position_check = latest_position_check([row.get("actual_day", row["day"]) for row in chart_rows], snapshots, account_positions or {})
         write_strategy_chart(outputs / name, chart_rows, start=start, scope=scope, positions=position_check)
     print(f"策略台对账：{workbook}", flush=True)
     print(f"策略台收益图：{outputs / CHART_NAME}、{outputs / HISTORY_CHART_NAME}", flush=True)
@@ -347,4 +365,4 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
         print(f"策略台数据检查：{note}", flush=True)
     if current["notes"]:
         print(f"策略台 {report_day}：{'；'.join(current['notes'])}", flush=True)
-    return report_day
+    return display_day
