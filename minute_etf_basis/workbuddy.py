@@ -69,6 +69,8 @@ def snapshot(root, name):
 def digest(item):
     canonical = (ast.dump(formula.parse(item["脚本"])) if "脚本" in item
                  else json.dumps(item["规则"], sort_keys=True))
+    if item.get("合约","00")!="00":
+        canonical = item["合约"]+"|"+canonical
     return sha256(canonical.encode()).hexdigest()
 
 

@@ -24,14 +24,16 @@ def parse(source):
     return tree
 
 
-def generate(raw, first, last, source, product="IM", side=1):
+def generate(raw, first, last, source, product="IM", side=1, slot="00"):
+    if slot not in ("00","01","02","03"):
+        raise ValueError("合约须为 00 至 03")
     tree = parse(source)
-    front = raw.loc[raw.series.eq(product+"00") & raw.trade_date.le(last)].sort_values("minute_end")
+    front = raw.loc[raw.series.eq(product+slot) & raw.trade_date.le(last)].sort_values("minute_end")
     days = front.trade_date.unique().tolist()
     n = len(TIMES)
     if (first not in days or last not in days or len(front) != n*len(days)
             or front.minute_end.dt.strftime("%H:%M").tolist() != list(TIMES)*len(days)):
-        raise ValueError(f"{product}00 分钟不完整")
+        raise ValueError(f"{product}{slot} 分钟不完整")
     offset = days.index(first)
     bars = front.iloc[offset*n:]
     fields = dict(basis="index_annualized_pct", etf="etf_annualized_pct",
@@ -110,5 +112,5 @@ def generate(raw, first, last, source, product="IM", side=1):
     prev[::n] = np.nan
     zone[zone == prev] = np.nan
     return pd.DataFrame({"日期":bars.trade_date.to_numpy(), "时间":bars.minute_end.dt.strftime("%H:%M").to_numpy(),
-                         "期货":product+"00", "ETF":PRODUCTS[product][1][:6], "信号":side*np.sign(zone),
-                         "目标仓位":zone, "允许交易合约":product+"00"})
+                         "期货":product+slot, "ETF":PRODUCTS[product][1][:6], "信号":side*np.sign(zone),
+                         "目标仓位":zone, "允许交易合约":product+slot})

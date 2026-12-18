@@ -1,49 +1,8 @@
-"""One initial capital budget. Reserve each ETF sleeve before the first order."""
-from dataclasses import replace
+"""Read-only historical portfolio metrics and turnover report formatting."""
 from math import sqrt
-
 import pandas as pd
-
-from .. import workbuddy as wb
 from ..backtest import annualized
-from ..signals import normalize_intents
-from . import evolution, screen
-
-
-def allocation(items, rows):
-    if not isinstance(items,list) or not 2<=len(items)<=4:
-        raise ValueError("组合需要 2–4 个不同品种")
-    result = {}
-    for item in items:
-        if not isinstance(item,dict):
-            raise ValueError("组合格式错误")
-        key,weight = item.get("编号"),item.get("比例")
-        if type(key) is not int or key not in rows or not evolution.usable(rows[key]):
-            raise ValueError("组合须引用有成交的历史训练编号")
-        product = rows[key]["品种"]
-        if product in result or type(weight) is not int or not 1<=weight<=99:
-            raise ValueError("每品种只分配一次，比例须为整数百分数")
-        result[product] = dict(编号=key,比例=weight)
-        other = item.get("反向编号")
-        if other is not None:
-            if (type(other) is not int or other not in rows or not evolution.usable(rows[other])
-                    or rows[other]["品种"]!=product or screen.direction(rows[key])!=-screen.direction(rows[other])):
-                raise ValueError("反向须为同品种另一方向的有效训练编号")
-            result[product]["反向编号"] = other
-    if sum(i["比例"] for i in result.values())!=100:
-        raise ValueError("总比例须等于100%")
-    return result
-
-
-def automatic(rows):
-    best = {}
-    for t in sorted((r for r in rows.values() if evolution.usable(r) and not r.get("原因")),
-                    key=evolution.low_score,reverse=True):
-        best.setdefault(t["品种"],t["编号"])
-    if len(best)<2:
-        return {}
-    return allocation([dict(编号=k,比例=100//len(best)+int(j<100%len(best)))
-                       for j,k in enumerate(best.values())],rows)
+from . import evolution
 
 
 def combine(first,second):
@@ -57,43 +16,6 @@ def combine(first,second):
     signed = (first.信号.ffill().fillna(0.)+second.信号.ffill().fillna(0.)).where(active,0.)
     trigger = first.信号.notna() | second.信号.notna()
     return first.drop(columns="原因",errors="ignore").assign(信号=signed.where(trigger),目标仓位=target.where(trigger))
-
-
-def replay(root, state, weights, rows):
-    parts = []
-    total = wb.POLICY.initial_cash
-    a,b = wb.SPANS["训练"]
-    for product,spec in weights.items():
-        raw,prepared,digest = wb.prepare(root,"训练",product,state["区间"])
-        if digest!=state["摘要"].get(product+"训练"):
-            raise ValueError("行情摘要不一致")
-        def frame(end):
-            frames = []
-            for k in ("编号","反向编号"):
-                if k in spec:
-                    t = rows[spec[k]]
-                    if "脚本" in t:
-                        data = wb.formula.generate(raw,a,end,t["脚本"],product,screen.direction(t))
-                    else:
-                        data = wb.rules.signals(raw.loc[raw.trade_date.le(end)],product,a,end,t["规则"])
-                    frames.append(data)
-            return combine(*frames) if len(frames)==2 else frames[0]
-        signals = frame(b)
-        if not frame(a).equals(signals.loc[signals.日期.eq(a)]):
-            raise ValueError("组合前缀检查失败")
-        cash = total*spec["比例"]/100
-        policy = replace(wb.POLICY,initial_cash=cash,order_cash=cash)
-        out = wb.lab.simulate(root,normalize_intents(signals),b,policy,wb.CFG,prepared=prepared)
-        wb.lab.audit(out)
-        d = out["每日"].set_index("日期")
-        if not d.额度本金.eq(cash).all() or not d.index.is_unique:
-            raise ValueError("分配额度或日期错误")
-        part = d[["净损益","手续费","印花税","滑点成本","分红损益"]].copy()
-        part["占用"] = out["组合"].set_index("日期").ETF份额使用率*cash
-        part["成交额"] = out["成交"].groupby("日期").成交额.sum().reindex(d.index,fill_value=0).astype(float)
-        parts.append((product,part))
-        del raw,prepared,out
-    return aggregate(parts,total)
 
 
 def aggregate(parts,total):
@@ -122,14 +44,6 @@ def aggregate(parts,total):
     return m
 
 
-def public(m):
-    fields = ("交易日","收益","年化收益","回撤","夏普","年化双腿成交额倍数","成交日","费用率","滑点率",
-              "平均份额使用率","最高份额使用率","份额使用日占比","使用日平均份额率","净损益贡献率",
-              "半基点年化","一基点年化","年度累计","季度累计")
-    return {k:m[k] for k in fields if k in m}
-
-
-
 def caption(weights):
     return "、".join(f"{p} #{s['编号']}"+(f"/#{s['反向编号']}" if "反向编号" in s else "")+
                     f" {s['比例']}%" for p,s in weights.items())
@@ -140,6 +54,8 @@ def sections(rounds, candidates):
     lines = ["","## 共享底仓回放","",
              "总额度先按比例分配，各品种重新撮合并独立复算，逐日合并净损益。闲置额度不跨品种挪用。"
              "同品种相反意图同时有效时目标归零。比例和成员经过训练期选择，结果仅作样本内研究。"]
+    if not rounds:
+        lines = []
     for n,r in enumerate(rounds,1):
         m = r.get("组合绩效")
         if not m:
@@ -173,21 +89,3 @@ def sections(rounds, candidates):
             if results:
                 lines.append(f"\n- #{t['编号']} {key} "+"、".join(k+" "+pct(v) for k,v in results.items()))
     return lines
-
-
-def publish(root,cycle):
-    # A separate, read-only task keeps portfolio rows out of the strategy parent pool.
-    state = wb.initial()
-    state["配置"].update(品种="共享资金",方向="组合",轮次=len(cycle["轮报"]))
-    state["状态"] = "共享资金训练 · 未终检"
-    state["区间"] = {"训练":wb.SPANS["训练"]}
-    for n,r in enumerate(cycle["轮报"],1):
-        if "组合绩效" in r:
-            m = r["组合绩效"]
-            reasons = wb.feedback.reasons(m,state["配置"])
-            state["试验"].append(dict(编号=n,轮次=n,品种="共享资金",策略名=caption(r["组合"]),分配=r["组合"],
-                                     状态="待优化" if reasons else "训练候选",原因="、".join(reasons),
-                                     模型="WorkBuddy",来源="WorkBuddy",依据={"假设":cycle.get("目标","")},训练=m))
-    if state["试验"]:
-        path = wb.local_path(wb.lab.folder(root)/("Pool-"+cycle["任务"]+".json"))
-        wb.save(path,state,state["状态"])

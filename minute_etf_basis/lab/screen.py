@@ -8,7 +8,7 @@ from uuid import uuid4
 from .. import workbuddy as wb
 from ..basis import PRODUCTS
 from ..signals import normalize_intents
-from . import experiment as lab, feedback, formula, rules, evolution
+from . import experiment as lab, feedback, formula, rules, evolution, carry
 
 ALL = "全部"
 LONG, SHORT = "卖ETF买期货","买ETF卖期货"
@@ -44,15 +44,20 @@ def simulate(t, state, data, root, policy, cfg, check):
         check()
         a,b = state["区间"][phase]
         def signal(last):
+            if "基准" in trial:
+                return carry.signals(raw,product,a,last,trial["基准"],prepared[0][1],policy)
             if "脚本" in trial:
-                return formula.generate(raw,a,last,trial["脚本"],product,trial["方向值"])
+                return formula.generate(raw,a,last,trial["脚本"],product,trial["方向值"],trial.get("合约","00"))
             return rules.signals(raw.loc[raw.trade_date.le(last)],product,a,last,trial["规则"])
         try:
             frame = signal(b)
             if not signal(a).equals(frame.loc[frame.日期.eq(a)]):
                 raise ValueError("前缀不一致")
             trial["开始回测"] = True
-            out = lab.simulate(root,normalize_intents(frame),b,policy,cfg,check,prepared=prepared)
+            selected = trial.get("基准") or ("B3" if trial.get("合约","00")!="00" else "")
+            out = lab.simulate(root,normalize_intents(frame),b,carry.policy(policy,selected),cfg,check,prepared=prepared)
+            if selected=="B1":
+                trial["理论收敛"] = carry.theoretical(raw,a,b)
             trial[phase] = lab.metrics(out)
             if phase=="训练" and state.get("来源")=="WorkBuddy":
                 evolution.annotate(trial,frame,out)
@@ -94,7 +99,7 @@ def batch(root, state, policy, cfg, phases, check, save, links=None):
         for i,t in enumerate(group,len(rows)+1):
             t.update(轮次=state["当前"]["轮次"],编号=i)
             if "状态" not in t:
-                t["版本摘要"] = wb.digest(t)
+                t["版本摘要"] = "carry-v1-"+t["基准"] if "基准" in t else wb.digest(t)
                 key = product,direction(t),t["版本摘要"]
                 if key in seen:
                     t.update(状态="重复",原因="同品种同方向已有相同策略")
@@ -107,6 +112,8 @@ def batch(root, state, policy, cfg, phases, check, save, links=None):
             for trial in pool.map(work,tasks):
                 if state.get("来源")=="WorkBuddy":
                     evolution.compare(trial,rows)
+                    if "脚本" in trial:
+                        trial["持有对照"] = carry.incremental(trial,rows)
                 rows.append(trial)
                 pending.pop(0)
                 if phases[-1] in trial:
@@ -133,7 +140,7 @@ def wb_run(root,scripts,note):
         if "当前" not in s:
             s["配置"].update(品种=ALL,方向="综合",并行=2)
             s["配置"]["轮次"]+=1
-            items = [dict(来源="WorkBuddy",模型="WorkBuddy",策略名=k,依据={"假设":note},研究方向=v["方向"],脚本=v["脚本"],继承=v.get("继承"))
+            items = [dict(来源="WorkBuddy",模型="WorkBuddy",策略名=k,依据={"假设":note},研究方向=v["方向"],脚本=v["脚本"],继承=v.get("继承"),合约=v.get("合约","00"))
                      for k,v in scripts.items()]
             jobs = []
             for p in PRODUCTS:
@@ -141,7 +148,14 @@ def wb_run(root,scripts,note):
                                       依据={"假设":"30日 25/90 镜像对照"})], [p]):
                     if not any(r.get("品种")==p and r.get("规则")==t["规则"] and "训练" in r for r in s["试验"]):
                         jobs.append(t)
+                for code,name in carry.NAMES.items():
+                    if not any(r.get("品种")==p and r.get("基准")==code and ("训练" in r or scripts)
+                               for r in s["试验"]):
+                        jobs.append(dict(品种=p,方向值=1,基准=code,来源="WorkBuddy",模型="固定基准",
+                                         策略名=name,依据={"假设":name+"，独立额度重放"}))
                 jobs.extend(expand(items,[p]))
+            if not jobs:
+                return
             s["当前"] = dict(轮次=s["配置"]["轮次"],待测=jobs,文件=list(scripts))
         if s["当前"]["文件"] != list(scripts):
             raise ValueError("请先续跑原批次")

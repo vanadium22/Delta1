@@ -96,7 +96,7 @@ def annotate(trial,frame,out):
     m = trial["训练"]
     m.update(stress(d.净损益.reset_index(drop=True),volume.reset_index(drop=True),float(d.额度本金.iloc[0])))
     m.update(periods(d.日期,d.额度收益率))
-    trial["信号摘要"] = fingerprint(frame.loc[frame.信号.notna(),["日期","时间","信号","目标仓位"]])
+    trial["信号摘要"] = fingerprint(frame.loc[frame.信号.notna(),["日期","时间","期货","信号","目标仓位" if "目标仓位" in frame else "本次比例"]])
     if len(f):
         trial["成交摘要"] = fingerprint(f[["日期","分钟","实际标的","方向","数量","成交价","手续费","印花税"]])
 

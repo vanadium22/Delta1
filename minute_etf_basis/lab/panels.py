@@ -377,6 +377,8 @@ class Library(ttk.Frame):
                 stress = state.get("压力", {}) if locked else {}
                 drawdown = f"{test['回撤']:.2%}" if test else "—"
                 name = trial.get("研究方向") or trial.get("策略名") or trial.get("规则", {}).get("factor","—")
+                if trial.get("合约"):
+                    name = trial["合约"]+" "+name
                 task = "验收 "+path.stem[9:19] if path.stem.startswith("WB-check-") else path.stem[:15]
                 key = self.tree.insert("", "end", values=(task, actual, str(trial["轮次"])+" #"+str(trial.get("编号","—")),
                     name, side, status, annual_text(trial.get("训练")), annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
@@ -406,6 +408,12 @@ class Library(ttk.Frame):
                  trial.get("脚本") or f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
                  f"样本   {state['区间']}    主模型 {state['配置']['模型']}    本轮 {trial.get('模型','—')}",
                  f"累计调用 {state['调用']} 次，已报告 {state['tokens']} tokens，缺少用量 {state['未报用量']} 次。"]
+        if trial.get("合约"):
+            lines.append(f"策略合约 {trial['合约']}  ·  方向 {screen.label(trial)}")
+        if trial.get("持有对照"):
+            for k,change in trial["持有对照"].items():
+                lines.append(f"相对 {k}  "+"  ".join(f"{key} {value:+.2%}" if key!="年化双腿成交额倍数"
+                              else f"年化换手 {value:+.2f} 倍" for key,value in change.items()))
         if trial.get("继承"):
             lines.append(f"继承 #{trial['继承']}，同标的同方向对照 {trial.get('对照编号','—')}，改变量 {trial.get('改变量','—')}")
         if trial.get("同成交"):
