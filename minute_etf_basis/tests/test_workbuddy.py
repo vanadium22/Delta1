@@ -17,7 +17,7 @@ from ..test_validation import session
 class BuddyTests(TestCase):
     @classmethod
     def setUpClass(cls):
-        parent = LOCAL_ARTIFACTS/"validation"/"2026-12-17"/"minute_etf_basis"
+        parent = LOCAL_ARTIFACTS/"validation"/"2026-12-18"/"minute_etf_basis"
         parent.mkdir(parents=True, exist_ok=True)
         temp = TemporaryDirectory(dir=parent)
         cls.addClassCleanup(temp.cleanup)
@@ -89,7 +89,7 @@ class BuddyTests(TestCase):
         from threading import Event
         from .. import buddy_cycle as cycle
         from ..lab import screen
-        with TemporaryDirectory(dir=self.root) as tmp, patch.object(wb,"SPANS",self.spans), patch.multiple(
+        with patch.object(wb,"CALENDAR",{"2026-12-10":"2026-12-11","2026-12-11":"2026-12-14"}), TemporaryDirectory(dir=self.root) as tmp, patch.object(wb,"SPANS",self.spans), patch.multiple(
                 wb.dividends,FIRST="2026-01-01",LAST="2026-12-31",VERSION="test",
                 DISTRIBUTIONS=[("2026-12-01","2026-11-30","512100",.01)]):
             root = Path(tmp)
@@ -104,6 +104,50 @@ class BuddyTests(TestCase):
             self.assertEqual(len(result["组合结果"]),8)
             self.assertEqual(sum(g["完成"] for g in result["组合结果"]),24,result["本轮反馈"][:3])
             self.assertTrue(all("验证" not in t for t in cycle.ledger(root,True)["试验"]))
+            self.assertTrue(result["历史模板"])
+            from ..lab import shared
+            history = cycle.ledger(root,True)
+            rows = {t["编号"]:t for t in history["试验"]}
+            ids = {p:next(k for k,t in rows.items() if t["品种"]==p and t.get("脚本") and
+                          t["训练"]["成交日"] and not t.get("同成交")) for p in ("IM","IC")}
+            allocation = [dict(编号=ids["IM"],比例=60),dict(编号=ids["IC"],比例=40)]
+            with self.assertRaises(ValueError):
+                shared.allocation([allocation[0],allocation[0]],rows)
+            with self.assertRaises(ValueError):
+                shared.allocation([allocation[0],dict(编号=ids["IC"],比例=39)],rows)
+            parent = result["历史模板"][0]
+            jobs[0] = dict(继承=parent["编号"],修改={"enter":"confirm(basis <= 9, 5)"},方向="复合条件")
+            Path(result["方案文件"]).write_text(json.dumps(dict(轮次=2,参照=result["可用参照"][0],
+                分析="降低换手",假设="持续确认",候选=jobs,组合=allocation)))
+            with patch.object(wb,"prepare",wraps=wb.prepare) as watched:
+                result = cycle.run(root,"submit",True)
+                self.assertEqual(set(c.args[1] for c in watched.call_args_list),{"训练"})
+            pool = result["组合历程"][-1]["结果"]
+            self.assertIsInstance(pool,dict,pool)
+            self.assertEqual(set(pool["净损益贡献率"]),{"IM","IC"})
+            self.assertNotIn("净值",pool)
+            self.assertTrue(any(i["继承"]==parent["编号"] for i in result["本轮反馈"]))
+            self.assertIn("半基点年化",pool)
+            stored = wb.lab.load(next(wb.lab.folder(root).glob("Pool-*.json")))
+            self.assertEqual(stored["配置"]["品种"],"共享资金")
+            self.assertEqual(list(stored["区间"]),["训练"])
+            self.assertIn("共享底仓",wb.report(stored))
+            self.assertIn("组合",Path(result["报告"]).read_text(encoding="utf8"))
+            for n in (3,4):
+                jobs[0]["继承"] = result["历史模板"][0]["编号"]
+                jobs[0]["修改"]["enter"] = f"confirm(basis <= 9, {n+5})"
+                Path(result["方案文件"]).write_text(json.dumps(dict(轮次=n,参照=result["可用参照"][0],
+                    分析="私有分析",假设="确认分钟扰动",候选=jobs,组合=allocation)))
+                if n==3:
+                    with patch.object(shared,"replay",side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        cycle.run(root,"submit",True)
+                    self.assertEqual(cycle.run(root,"start",True)["状态"],"续测")
+                result = cycle.run(root,"submit",True)
+            self.assertEqual(result["状态"],"完成")
+            self.assertEqual(len(result["组合历程"]),4)
+            self.assertEqual(len(cycle.ledger(root,True)["试验"]),104)
+            self.assertNotIn("私有分析",Path(result["报告"]).read_text(encoding="utf8"))
+            self.assertTrue(cycle.run(root,"new",True)["历史模板"])
             cfg = dict(品种="全部",方向="综合",起始="2026-12-07",结束="2026-12-14",轮次=2,分钟=10,
                        调用上限=2,模型="test",复核模型="",最少成交日=1,回撤上限=.05,**{"训练%":34,"验证%":33})
             def ask(model,prompt):
@@ -127,6 +171,7 @@ class BuddyTests(TestCase):
                 sparse = Path(sub)
                 for _,group in self.raw.groupby(self.raw.trade_date.str[:7]):
                     wb.research.save_month(sparse,[group])
+                jobs[0] = dict(方向="窗口",代码=["enter = basis <= 9","leave = basis >= 14"])
                 result = cycle.run(sparse,"start",True)
                 Path(result["方案文件"]).write_text(json.dumps(dict(轮次=1,参照=0,分析="测试",假设="对照",候选=jobs)))
                 result = cycle.run(sparse,"submit",True)
@@ -155,6 +200,10 @@ class BuddyTests(TestCase):
         first,last = self.spans["训练"]
         def generate(code):
             return formula.generate(self.raw,first,last,code)
+        confirmed = generate("enter = confirm(basis > 0, 4)\nleave = basis < 0")
+        for _,block in confirmed.groupby("日期"):
+            self.assertTrue(block.信号.iloc[:3].isna().all())
+            self.assertEqual(block.信号.iloc[3],1)
         result = generate(wb.EXAMPLE)
         reference = rules.signals(self.raw,"IM",first,last,wb.BASE)
         for k in ("日期","时间","信号","目标仓位"):

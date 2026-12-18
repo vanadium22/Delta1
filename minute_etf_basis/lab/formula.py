@@ -69,6 +69,15 @@ def generate(raw, first, last, source, product="IM", side=1):
             return OPS[type(x.ops[0])](read(x.left), read(x.comparators[0]))
         if isinstance(x, ast.Call) and isinstance(x.func, ast.Name) and not x.keywords:
             name, args = x.func.id, x.args
+            if (name=="confirm" and len(args)==2 and isinstance(args[1],ast.Constant)
+                    and type(args[1].value) is int and 1<=args[1].value<=n):
+                mask = np.asarray(read(args[0]))
+                if mask.dtype.kind!="b" or mask.shape!=(len(bars),):
+                    raise ValueError("confirm 需要逐分钟条件")
+                length = args[1].value
+                sums = np.cumsum(mask.reshape(-1,n),axis=1)
+                sums[:,length:] -= sums[:,:-length].copy()
+                return (sums==length).ravel()
             if name == "where" and len(args) == 3:
                 return np.where(*(read(a) for a in args))
             if name == "abs" and len(args) == 1:

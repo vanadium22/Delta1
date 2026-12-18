@@ -317,7 +317,7 @@ class Library(ttk.Frame):
         actions.pack(fill="x")
         self.product_filter = tk.StringVar(value=screen.ALL)
         self.side_filter = tk.StringVar(value=screen.ALL)
-        for title,var,choices in (("标的",self.product_filter,list(screen.PRODUCTS)),
+        for title,var,choices in (("标的",self.product_filter,list(screen.PRODUCTS)+["共享资金"]),
                                   ("方向",self.side_filter,[screen.LONG,screen.SHORT])):
             ttk.Label(actions,text=title).pack(side="left")
             box = ttk.Combobox(actions,textvariable=var,values=[screen.ALL]+choices,state="readonly",width=12)
@@ -406,9 +406,20 @@ class Library(ttk.Frame):
                  trial.get("脚本") or f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
                  f"样本   {state['区间']}    主模型 {state['配置']['模型']}    本轮 {trial.get('模型','—')}",
                  f"累计调用 {state['调用']} 次，已报告 {state['tokens']} tokens，缺少用量 {state['未报用量']} 次。"]
+        if trial.get("继承"):
+            lines.append(f"继承 #{trial['继承']}，同标的同方向对照 {trial.get('对照编号','—')}，改变量 {trial.get('改变量','—')}")
+        if trial.get("同成交"):
+            lines.append(f"实际成交与 #{trial['同成交']} 相同")
         for phase, s in (("训练", trial.get("训练")), ("验证", trial.get("验证")), ("留出", test), ("压力", stress)):
             if s:
                 sharpe = "—" if s["夏普"] is None else f"{s['夏普']:.2f}"
+                if "半基点年化" in s:
+                    lines.append(f"年化双腿成交 {s['年化双腿成交额倍数']:.2f} 倍，额外 0.5 / 1 基点年化 "
+                                 f"{performance.pct(s['半基点年化'])} / {performance.pct(s['一基点年化'])}")
+                    lines.append(f"分年累计 {s['年度累计']}　分季累计 {s['季度累计']}")
+                if "分配" in trial:
+                    lines.append(f"总额度比例及来源 {trial['分配']}，净损益占总额度 {s['净损益贡献率']}")
+                    continue
                 lines.append(f"{phase}   年化 {annual_text(s)}   累计 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   夏普 {sharpe}   成交 {s['成交日']}/{s['交易日']} 日   费用滑点 {s['费用滑点']:.2f} 元")
                 if "平均份额使用率" in s:
                     lines.append(f"收盘ETF份额使用率　日均 {s['平均份额使用率']:.2%}　最高 {s['最高份额使用率']:.2%}　"
@@ -426,7 +437,7 @@ class Library(ttk.Frame):
 
     def copy_rule(self):
         trial = self.chosen()[2]
-        rule = trial.get("脚本") or trial.get("规则")
+        rule = trial.get("脚本") or trial.get("规则") or trial.get("分配")
         if rule:
             self.clipboard_clear()
             self.clipboard_append(rule if isinstance(rule,str) else json.dumps(rule, ensure_ascii=False))

@@ -8,7 +8,7 @@ from uuid import uuid4
 from .. import workbuddy as wb
 from ..basis import PRODUCTS
 from ..signals import normalize_intents
-from . import experiment as lab, feedback, formula, rules
+from . import experiment as lab, feedback, formula, rules, evolution
 
 ALL = "全部"
 LONG, SHORT = "卖ETF买期货","买ETF卖期货"
@@ -54,6 +54,8 @@ def simulate(t, state, data, root, policy, cfg, check):
             trial["开始回测"] = True
             out = lab.simulate(root,normalize_intents(frame),b,policy,cfg,check,prepared=prepared)
             trial[phase] = lab.metrics(out)
+            if phase=="训练" and state.get("来源")=="WorkBuddy":
+                evolution.annotate(trial,frame,out)
             issues.extend(phase+x for x in feedback.reasons(trial[phase],state["配置"]))
         except (ArithmeticError,ValueError,TypeError,KeyError,RecursionError,SyntaxError) as exc:
             trial.pop(phase,None)
@@ -103,6 +105,8 @@ def batch(root, state, policy, cfg, phases, check, save, links=None):
             return t if "状态" in t else simulate(t,state,data,root,policy,cfg,check)
         with ThreadPoolExecutor(max_workers=state["配置"].get("并行",1)) as pool:
             for trial in pool.map(work,tasks):
+                if state.get("来源")=="WorkBuddy":
+                    evolution.compare(trial,rows)
                 rows.append(trial)
                 pending.pop(0)
                 if phases[-1] in trial:
@@ -129,7 +133,7 @@ def wb_run(root,scripts,note):
         if "当前" not in s:
             s["配置"].update(品种=ALL,方向="综合",并行=2)
             s["配置"]["轮次"]+=1
-            items = [dict(来源="WorkBuddy",模型="WorkBuddy",策略名=k,依据={"假设":note},研究方向=v["方向"],脚本=v["脚本"])
+            items = [dict(来源="WorkBuddy",模型="WorkBuddy",策略名=k,依据={"假设":note},研究方向=v["方向"],脚本=v["脚本"],继承=v.get("继承"))
                      for k,v in scripts.items()]
             jobs = []
             for p in PRODUCTS:

@@ -3,6 +3,8 @@
   "release_date": "2026-12-18",
   "workbuddy_command": "/im00",
   "workbuddy_all_command": "/basis",
+  "workbuddy_goal": true,
+  "shared_training": "fixed_budget_replay",
   "etf_share_usage": "daily_close_gross",
   "company_training_check": "run_IM00_check.cmd",
   "business_guide": "分钟基差业务与开发说明.md",

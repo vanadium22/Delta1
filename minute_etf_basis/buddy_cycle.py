@@ -8,7 +8,7 @@ from uuid import uuid4
 from . import workbuddy as wb
 from .app_settings import DEFAULT_OUTPUT, Settings, local_path, output_directory
 from .lab.performance import pct
-from .lab import screen
+from .lab import screen, evolution, shared
 
 ROUNDS = 4
 TAGS = ("窗口", "开平阈值", "绝对贴水", "期限结构", "变化速度", "波动", "时段", "动态仓位", "复合条件")
@@ -19,7 +19,7 @@ def ledger(root,multi=False):
     return wb.lab.load(path) if path.exists() else wb.initial()
 
 
-def read_plan(path, expected, prior):
+def read_plan(path, expected, prior, parents=None, rows=None):
     if path.stat().st_size > 64000 or path.stat().st_nlink != 1:
         raise ValueError("方案文件过大或为硬链接")
     obj = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -39,6 +39,8 @@ def read_plan(path, expected, prior):
         if not isinstance(item,dict) or item.get("方向") not in TAGS:
             raise ValueError("研究方向须使用给定选项")
         lines = item.get("代码")
+        if "继承" in item:
+            lines = [evolution.derive(item,parents or {})]
         if not isinstance(lines,list) or not lines or not all(isinstance(x,str) for x in lines):
             raise ValueError("代码须为非空字符串数组")
         source = "\n".join(lines)
@@ -47,7 +49,16 @@ def read_plan(path, expected, prior):
             raise ValueError("本轮脚本重复，请提出不同的策略")
         seen.add(key)
         result.append(dict(方向=item["方向"],脚本=source))
-    return dict(参照=obj["参照"],分析=obj["分析"],假设=obj["假设"],候选=result)
+        if "继承" in item:
+            result[-1]["继承"] = item["继承"]
+    plan = dict(参照=obj["参照"],分析=obj["分析"],假设=obj["假设"],候选=result)
+    if "组合" in obj:
+        plan["组合"] = shared.allocation(obj["组合"],rows or {})
+    goal = obj.get("目标","")
+    if not isinstance(goal,str) or len(goal)>180:
+        raise ValueError("目标须为 180 字以内")
+    plan["目标"] = goal.strip()
+    return plan
 
 
 def score(t):
@@ -171,6 +182,8 @@ def summary(cycle, state):
         m = t["训练"]
         lines.append(f"- #{t['编号']} {features(t)}。年化双腿成交额为额度的 {m['年化双腿成交额倍数']:.2f} 倍，"
                      f"持仓日占比 {pct(m['持仓日占比'])}，周期胜率 {pct(m['周期胜率'])}。")
+    if multi:
+        lines.extend(shared.sections(cycle["轮报"],top))
     lines.extend(["", "多轮训练筛选存在过拟合风险。盈利月含首尾不完整月份，低交易次数需谨慎解释。"])
     return "\n".join(lines)+"\n"
 
@@ -202,9 +215,14 @@ def run(root, action, multi=False):
         previous = rounds[-1]["编号"] if rounds else []
         by_id = {t["编号"]:t for t in state["试验"]}
         prior = [i for i in previous if "训练" in by_id[i]] or [cycle.get("基准",0)]
+        if multi and state["试验"] and any(state[k]!=wb.initial()[k] for k in ("交易","撮合","分红版本","区间")):
+            raise ValueError("研究配置、训练区间或分红版本已变化，不能混用历史模板")
+        parents = evolution.shortlist(state) if multi else {}
         if action=="submit" and n<=ROUNDS:
             if "待测" not in cycle:
-                cycle["待测"] = read_plan(plan,n,prior)
+                cycle["待测"] = read_plan(plan,n,prior,parents,by_id if multi else None)
+                if multi and not cycle.get("目标"):
+                    cycle["目标"] = cycle["待测"].get("目标") or "降低换手并检验组合收益与回撤"
                 wb.lab.save(checkpoint,cycle)
             batch = cycle["待测"]
             scripts = {f"wb{uid}_{n}_{i}.py":c for i,c in enumerate(batch["候选"],1)}
@@ -214,6 +232,7 @@ def run(root, action, multi=False):
             missing = [key for key in scripts if key not in completed(state)]
             note = f"第{n}轮 参照#{batch['参照']}。{batch['分析']}。{batch['假设']}"
             if multi:
+                note = cycle.get("目标","")+"。"+note
                 if "当前" in state or missing:
                     screen.wb_run(root,scripts,note)
             elif missing:
@@ -231,14 +250,29 @@ def run(root, action, multi=False):
                 previous = [t["编号"] for t in state["试验"] if t["策略名"] in scripts]
             rounds.append(dict(编号=previous,参照=batch["参照"],方向=[
                 scripts[state["试验"][i-1]["策略名"]]["方向"] for i in previous]))
+            if multi:
+                indexed = {t["编号"]:t for t in state["试验"]}
+                weights = batch.get("组合") or shared.automatic(indexed)
+                entry = rounds[-1]
+                entry["组合"] = weights
+                if weights:
+                    try:
+                        entry["组合绩效"] = shared.replay(root,state,weights,indexed)
+                    except (ValueError,ArithmeticError,KeyError,FileNotFoundError) as exc:
+                        entry["组合异常"] = type(exc).__name__
+                else:
+                    entry["组合异常"] = "不足两个达标且有成交的品种"
             del cycle["待测"]
             wb.lab.save(checkpoint,cycle)
             by_id = {t["编号"]:t for t in state["试验"]}
             prior = [i for i in previous if "训练" in by_id[i]] or [cycle["基准"]]
         report = None
         if rounds:
+            if multi:
+                shared.publish(root,cycle)
             report = local_path(root/"workbuddy"/"reports"/(("ALL-" if multi else "IM00-")+uid+".md"))
-            wb._atomic_bytes(report,summary(cycle,state).encode("utf8"))
+            if action=="submit" or not report.exists():
+                wb._atomic_bytes(report,summary(cycle,state).encode("utf8"))
         recent = [by_id[i] for i in previous]
         result = dict(已完成轮次=len(rounds),状态="完成" if len(rounds)==ROUNDS else
                       "续测" if "待测" in cycle else "生成下一轮",可用参照=prior,
@@ -246,12 +280,25 @@ def run(root, action, multi=False):
                       本轮前三=[t["编号"] for t in rank(recent)[:3]],
                       历史训练前三=[brief(t) for t in wb.training_order(state)[:3]])
         if multi:
+            result["目标"] = cycle.get("目标","")
+            result["历史模板"] = [dict(编号=k,品种=t["品种"],方向=screen.label(t),赋值=evolution.template(t),
+                                      年化=t["训练"]["年化收益"],回撤=t["训练"]["回撤"],夏普=t["训练"]["夏普"],
+                                      年度累计=t["训练"].get("年度累计"),季度累计=t["训练"].get("季度累计"),
+                                      不足=wb.view(t)["训练不足"],
+                                      换手=t["训练"]["年化双腿成交额倍数"],低换手评分=evolution.low_score(t))
+                                  for k,t in evolution.shortlist(state).items()]
+            result["低换手前三"] = [brief(t) for t in sorted(
+                (t for t in recent if evolution.usable(t)),key=evolution.low_score,reverse=True)[:3]]
+            result["组合历程"] = [dict(分配=r.get("组合"),结果=shared.public(r["组合绩效"]) if "组合绩效" in r
+                                      else r.get("组合异常","旧记录未测")) for r in rounds]
             result["各组合基准"] = [brief(t) for t in state["试验"] if t.get("规则",{}).get("factor")=="初步信号00" and "训练" in t]
             result["组合结果"] = [dict(品种=p,方向=label,完成=len(group),训练达标=sum(not t["原因"] for t in group),
-                                         前三=[brief(t) for t in rank(group)[:3]])
+                                         前三=[brief(t) for t in rank([r for r in group if not r.get("同成交")])[:3]])
                                  for p in screen.PRODUCTS for label in (screen.LONG,screen.SHORT)
                                  for group in [[t for t in recent if t["品种"]==p and screen.label(t)==label and "训练" in t]]]
             result["本轮反馈"] = [dict(编号=t["编号"],品种=t["品种"],方向=screen.label(t),状态=t["状态"],
+                                     继承=t.get("继承"),对照=t.get("对照编号"),改变量=t.get("改变量"),
+                                     同成交=t.get("同成交"),同信号=t.get("同信号"),
                                      原因=t.get("原因",""),策略序号=t["策略名"].split("_")[-1].split(".")[0])
                                  for t in recent]
         if rounds:

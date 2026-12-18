@@ -161,6 +161,11 @@ def training_order(s):
 
 def report(s):
     from .lab.screen import label
+    if s["配置"]["品种"]=="共享资金":
+        from .lab.shared import sections
+        return "\n".join(sections([dict(组合=t["分配"],组合绩效=t["训练"]) if t else {}
+                    for n in range(1,s["配置"]["轮次"]+1)
+                    for t in [next((x for x in s["试验"] if x["轮次"]==n),None)]],[]))
     lines = ["# WorkBuddy "+("全部" if s["配置"]["品种"]=="全部" else "IM00")+" 研究", "", f"{s['状态']}，仅训练和锁定验证。外部模型用量未接入。",
              f"样本 {s['区间']}。同步成交，普通 TWAP 不加滑点。分红版本 {s['分红版本']}。",
              f"训练累计收益减回撤前三 {[t['编号'] for t in training_order(s)[:3]]}。",
