@@ -4,6 +4,7 @@
   "workbuddy_command": "/im00",
   "workbuddy_all_command": "/basis",
   "workbuddy_goal": true,
+  "discount_benchmark": "four-slot-index-daily-v1",
   "front_autonomous": "CodeBuddy API",
   "training_windows": [60, 120, 252],
   "walk_forward": {"fit": 252, "test": 60, "pool": "B1-B5"},

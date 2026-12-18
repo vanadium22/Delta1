@@ -395,6 +395,8 @@ class BacktestPanel(Panel):
             bottom = int(bottom*.60)
             draw_usage(c,[(92,right-92,seq)],92,right,bottom+44,lower)
         lines = [("额度净值", "#1763aa"), ("实际净值", "#bd6323")]
+        if "基准净值" in data:
+            lines.append(("基准净值", "#803aa7"))
         values = [1.] + [v for k, _ in lines for v in data[k]]
         low, high = min(values), max(values)
         span = high-low or .001
@@ -403,7 +405,7 @@ class BacktestPanel(Panel):
             c.create_line(92, y, right, y, fill="#d9e3eb")
             c.create_text(86, y, text=f"{low+span*i/4:.6f}", anchor="e")
         for i, (key, color) in enumerate(lines):
-            c.create_text(100+i*130, 14, text=key.replace("额度", "底仓").replace("实际", "峰值占用"), fill=color, anchor="w")
+            c.create_text(100+i*130, 14, text=key.replace("额度", "底仓").replace("实际", "峰值占用").replace("基准净值","理论贴水基准"), fill=color, anchor="w")
             coords = [(92+(right-92)*j/len(data), bottom-(v-low)/span*(bottom-34))
                       for j, v in enumerate([1., *data[key]])]
             c.create_line(*coords, fill=color, width=2, dash=(6, 3) if i else ())

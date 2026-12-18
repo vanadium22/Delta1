@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+from .. import benchmark
 from .. import diagnostics as diag
 from ..app_settings import local_path, output_directory, stored_password
 from ..backtest_ui import PARAMETERS
@@ -466,6 +467,8 @@ class Library(ttk.Frame):
             lines.append(f"实际成交与 #{trial['同成交']} 相同")
         for phase, s in (("训练", trial.get("训练")), ("验证", trial.get("验证")), ("留出", test), ("压力", stress)):
             if s:
+                if benchmark.describe(s):
+                    lines.append(f"{phase}　"+benchmark.describe(s))
                 sharpe = "—" if s["夏普"] is None else f"{s['夏普']:.2f}"
                 if "半基点年化" in s:
                     lines.append(f"年化双腿成交 {s['年化双腿成交额倍数']:.2f} 倍，额外 0.5 / 1 基点年化 "

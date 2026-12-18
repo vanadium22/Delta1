@@ -2,7 +2,7 @@
 from datetime import datetime
 from uuid import uuid4
 
-from . import workbuddy as wb
+from . import workbuddy as wb, benchmark
 from .app_settings import DEFAULT_OUTPUT, Settings, local_path, output_directory
 from .lab.performance import overview, pct
 
@@ -51,6 +51,11 @@ def check(root, lines):
                 t.update(状态="模拟异常",原因=type(exc).__name__)
                 lines.append(f"|{label}|失败|{type(exc).__name__}|—|—|—|—|—|")
             state["试验"].append(t)
+        lines.extend(["","## 理论贴水对比",""])
+        for t in state["试验"]:
+            if "训练" in t:
+                lines.append("- "+t["策略名"]+"　"+benchmark.describe(t["训练"]))
+                lines.extend(benchmark.curves(t["训练"]))
         wb.save(path,state,"验收完成" if success else "部分失败")
         return success
 

@@ -163,6 +163,7 @@ def training_order(s):
 
 def report(s):
     from .lab.screen import label
+    from . import benchmark
     if s["配置"]["品种"]=="共享资金":
         from .lab.shared import sections
         return "\n".join(sections([dict(组合=t["分配"],组合绩效=t["训练"]) if t else {}
@@ -179,6 +180,9 @@ def report(s):
         for phase in SPANS:
             if phase in t:
                 m = t[phase]
+                if benchmark.describe(m):
+                    lines.append(f"- {phase} "+benchmark.describe(m))
+                    lines.extend(benchmark.curves(m))
                 lines.append(f"- {phase}年化 {feedback.annual_text(m)}，最大回撤 {m['回撤']:.3%}，"
                              f"成交 {m['成交日']} 天，完整周期 {m['完整周期']}，盈利月占比 {m['盈利月占比']:.1%}，"
                              f"平均偏离 {m['平均ETF偏离率']:.1%}，成本率 {m['费用率']+m['滑点率']:.3%}。")

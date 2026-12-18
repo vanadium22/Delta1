@@ -5,7 +5,7 @@ from datetime import datetime
 from time import monotonic
 from uuid import uuid4
 
-from .. import workbuddy as wb
+from .. import workbuddy as wb, benchmark
 from ..basis import PRODUCTS
 from ..signals import normalize_intents
 from . import experiment as lab, feedback, formula, rules, evolution, carry, regimes
@@ -101,8 +101,11 @@ def batch(root, state, policy, cfg, phases, check, save, links=None):
             base = next((t["训练"] for t in rows if t.get("基准")=="B1" and
                          t["品种"]==product and "训练" in t),None)
             for old in rows:
-                if old["品种"]==product and "训练" in old and "稳定性" not in old:
-                    old["稳定性"] = regimes.evaluate(old["训练"],codes,base)
+                if old["品种"]==product and "训练" in old:
+                    upgrade = "基准缺失日" not in old["训练"]
+                    benchmark.enrich(root,product,old["训练"])
+                    if "稳定性" not in old or upgrade:
+                        old["稳定性"] = regimes.evaluate(old["训练"],codes,base)
         tasks = []
         for i,t in enumerate(group,len(rows)+1):
             t.update(轮次=state["当前"]["轮次"],编号=i)
@@ -171,7 +174,7 @@ def wb_run(root,scripts,note,*,model="WorkBuddy",check=None,progress=None):
             if not scripts:
                 for p in PRODUCTS:
                     old = [t for t in s["试验"] if t["品种"]==p and "训练" in t]
-                    if not any("稳定性" not in t for t in old) or any(t["品种"]==p for t in jobs):
+                    if not any("稳定性" not in t or "基准缺失日" not in t["训练"] for t in old) or any(t["品种"]==p for t in jobs):
                         continue
                     if check:
                         check()
@@ -181,7 +184,9 @@ def wb_run(root,scripts,note,*,model="WorkBuddy",check=None,progress=None):
                     codes = regimes.classes(raw,p)
                     base = next((t["训练"] for t in old if t.get("基准")=="B1"),None)
                     for t in old:
-                        if "稳定性" not in t:
+                        upgrade = "基准缺失日" not in t["训练"]
+                        benchmark.enrich(root,p,t["训练"])
+                        if "稳定性" not in t or upgrade:
                             t["稳定性"] = regimes.evaluate(t["训练"],codes,base)
                     del raw,_
             if not jobs:

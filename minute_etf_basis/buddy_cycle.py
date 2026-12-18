@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from uuid import uuid4
 
-from . import workbuddy as wb
+from . import workbuddy as wb, benchmark
 from .app_settings import DEFAULT_OUTPUT, Settings, local_path, output_directory
 from .lab.performance import pct
 from .lab import screen, evolution, carry, shared, regimes
@@ -201,6 +201,12 @@ def summary(cycle, state):
         lines.append(f"|{t['编号']}|{caption(t)}{t.get('合约','')} {labels[t['编号']]}|{pct(m['年化收益'])}|{pct(m['收益'])}|"
                      f"{pct(m['回撤'])}|{sharpe}|{pct(m['盈利月占比'])}|{pct(m['最差月损益率'])}|"
                      f"{pct(m.get('平均份额使用率'))}|{pct(m.get('份额使用日占比'))}|{pct(m.get('使用日平均份额率'))}|{m['成交日']}|{m['完整周期']}|{pct(m['费用率']+m['滑点率'])}|")
+    lines.extend(["","## 理论贴水对比","",
+                  "按各品种四档日均指数年化等权取负，00 到期使用三档。只作事后比较。"])
+    for t in references+top:
+        if benchmark.describe(t["训练"]):
+            lines.append(f"- #{t['编号']} {caption(t)}"+benchmark.describe(t["训练"]))
+            lines.extend(benchmark.curves(t["训练"]))
     lines.extend(["","## 领先策略的指标与成本",""])
     for t in traded[:3]:
         m = t["训练"]
@@ -351,6 +357,7 @@ def run(root, action, multi=False, *, driver=None, proposal=None, **hooks):
             controls = {(t["品种"],t["基准"]):t for t in state["试验"] if "基准" in t}
             result["基准失败"] = [brief(t) for t in controls.values() if "训练" not in t]
             result["历史模板"] = [dict(编号=k,品种=t["品种"],方向=screen.label(t),合约=t.get("合约","00"),赋值=evolution.template(t),
+                                      贴水对比={field:t["训练"].get(field) for field in benchmark.FIELDS},
                                       年化=t["训练"]["年化收益"],回撤=t["训练"]["回撤"],夏普=t["训练"]["夏普"],
                                       年度累计=t["训练"].get("年度累计"),季度累计=t["训练"].get("季度累计"),
                                       不足=wb.view(t)["训练不足"],

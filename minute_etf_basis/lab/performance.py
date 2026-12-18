@@ -79,8 +79,22 @@ def draw(canvas, state, trial):
 
     covered = " + ".join(k for k,c in zip(PHASES,cards[1:]) if c)
     text(12,15,"额度净值   /   "+(covered or "暂无已完成阶段"),size=14,bold=True)
-    text(w-12,15,"各段独立起仓，净值按日复合衔接   ·   不含压力测试",gray,anchor="e")
-    values = [v for phase in paths for v in phase]
+    text(w-12,15,"各段独立起仓 · 不含压力测试",gray,anchor="e")
+    parts = [trial.get("训练"),trial.get("验证"),state.get("留出") if is_winner(state,trial) else None]
+    overlay = {}
+    offset = 0.
+    for i,(part,block) in enumerate(zip(parts,paths),1):
+        if not block:
+            continue
+        nav = part.get("基准净值") or []
+        if len(nav)!=len(block)-1:
+            overlay.clear()
+            break
+        overlay[i] = [1+offset]+[v+offset for v in nav]
+        offset += nav[-1]-1
+    if overlay:
+        text(w*.47,15,"紫虚线 · 理论贴水","#803aa7",12,"center")
+    values = [v for phase in paths+list(overlay.values()) for v in phase]
     top, bottom = 52,h-176-min(120,max(65,(h-210)*.36))
     if values:
         low, high = min(values),max(values)
@@ -109,10 +123,12 @@ def draw(canvas, state, trial):
             canvas.create_line(59,y(level),w-13,y(level),fill="#cbd6df",dash=(3,4))
         for i,x,length,block in blocks:
             points = [(x+j*length/(len(block)-1),y(v)) for j,v in enumerate(block)]
+            if i in overlay:
+                curve = [(x+j*length/(len(block)-1),y(v)) for j,v in enumerate(overlay[i])]
+                canvas.create_line(*curve,fill="#803aa7",width=2,dash=(5,3))
             canvas.create_line(*points,fill=COLORS[i],width=2)
             a,b = points[-1]
             canvas.create_oval(a-3,b-3,a+3,b+3,fill=COLORS[i],outline="white")
-        parts = [trial.get("训练"),trial.get("验证"),state.get("留出") if is_winner(state,trial) else None]
         usage = []
         for i,x,length,block in blocks:
             seq = parts[i-1].get("份额使用序列") or []
@@ -136,7 +152,10 @@ def draw(canvas, state, trial):
         sharpe = m["夏普"]
         metrics = [("年化收益",pct(m["年化收益"])),("绝对收益率",pct(m["收益"])),
                    ("Sharpe","—" if sharpe is None else f"{sharpe:.2f}"),("最大回撤",pct(m["回撤"]))]
+        if overlay:
+            base = annualized(offset,m["交易日"]) if i==0 else parts[i-1].get("基准年化收益率")
+            metrics.append(("基准年化",pct(base)))
         for j,(name,val) in enumerate(metrics):
-            yy = y0+66+j*25
+            yy = y0+61+j*(21 if overlay else 25)
             text(x+10,yy,name,gray)
             text(right-10,yy,val,color if not j else ink,17 if not j else 13,"e",not j)

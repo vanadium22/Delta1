@@ -238,7 +238,12 @@ def run_backtest(source, root, settings=None, *, through=None, progress=None):
         raise ValueError("以下指令日缺行情 " + ", ".join(instructions))
     if book.daily[-1]["日期"] != last:
         raise ValueError("估值结束日缺行情，请指定已下载交易日")
-    return results(book, orders, signals)
+    out = results(book, orders, signals)
+    if len(products)==1:
+        from .benchmark import attach
+        return attach(root,products[0],out)
+    out["绩效"]["基准说明"] = "混合品种无单一贴水基准"
+    return out
 
 
 def annualized(total, days):

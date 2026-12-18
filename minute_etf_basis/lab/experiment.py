@@ -13,7 +13,7 @@ import pandas as pd
 
 from ..app_settings import local_path, output_directory, _atomic_bytes
 from ..backtest import export_results, market_days
-from .. import dividends
+from .. import dividends, benchmark
 from ..diagnostics import log
 from ..execution import MULTIPLIER
 from ..liquidity import history_start
@@ -70,7 +70,7 @@ def metrics(out):
     r = d.额度收益率
     vol = r.std()
     performance = out["绩效"].iloc[0]
-    return dict(**statistics(out), 年化收益=performance.额度年化收益率, 峰值口径年化收益=performance.实际年化收益率,
+    return dict(**statistics(out), **benchmark.metrics(out), 年化收益=performance.额度年化收益率, 峰值口径年化收益=performance.实际年化收益率,
                 收益=float(d.额度净值.iloc[-1]-1), 回撤=float(d.额度回撤.max()),
                 分红损益=float(d.分红损益.sum()), 分红覆盖=performance.分红覆盖,
                 ETF损益=float(d.ETF损益.sum()), 期货损益=float(d.期货损益.sum()),
@@ -145,6 +145,16 @@ def summary(state):
                 delta = "—" if a is None or b is None else f"{100*(a-b):+.3f} 个百分点"
                 lines.append(f"\n验证改为{label}，年化收益变化 {delta}，"
                              f"回撤变化 {m['回撤']-base['回撤']:+.3%}。")
+    lines.extend(["","## 理论贴水对比",""])
+    for t in state["试验"]:
+        for phase in ("训练","验证"):
+            note = benchmark.describe(t.get(phase))
+            if note:
+                lines.append(f"- #{t.get('编号',t['轮次'])} {t.get('品种',cfg['品种'])} {phase}　"+note)
+                lines.extend(benchmark.curves(t[phase]))
+    if benchmark.describe(state.get("留出")):
+        lines.append("- 锁定留出　"+benchmark.describe(state["留出"]))
+        lines.extend(benchmark.curves(state["留出"]))
     lines.extend(round_text(state))
     lines.extend(["", "## WorkBuddy 复核", "",
                   "按项目规范复查模拟异常、日历缺口、未来数据扰动与逐日现金流。失败记录保留，修复后另开研究并重新划分样本，不用已查看的留出收益调参。"])

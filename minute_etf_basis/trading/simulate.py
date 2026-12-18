@@ -233,4 +233,5 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                                    组数=len(frame[["日期", "交易组"]].drop_duplicates()),
                                    委托手数=frame.loc[frame.标的.ne(etf), "数量"].sum(),
                                    委托份额=frame.loc[frame.标的.eq(etf), "数量"].sum())
-    return out
+    from ..benchmark import attach
+    return attach(root,product,out)

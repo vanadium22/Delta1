@@ -49,6 +49,14 @@ def evaluate(m, codes, base=None):
             v = recent[str(n)] = stats(r[-n:])
             if len(usage)==len(r):
                 v["利用率"] = round(float(np.mean(usage[-n:])),4)
+            curve = m.get("基准净值") or []
+            if len(curve)==len(r):
+                from ..backtest import annualized
+                # The benchmark adds simple interest, so reset by subtraction at the window start.
+                value = annualized(curve[-1]-(curve[-n-1] if len(curve)>n else 1.),n)
+                if value is not None:
+                    v["理论贴水年化"] = round(value,7)
+                    v["超额年化"] = round(v["年化"]-value,7)
             if b is not None:
                 v["超B1年化差"] = round(v["年化"]-stats(b[-n:])["年化"],7)
     for key,name in LABELS.items():

@@ -416,7 +416,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         holdings.append({"日期": day, "组合": product+"00 / "+etf, "实际合约": contract,
                          "到期日": expiry, "临期阶段": stage,
                          "期货手数": book.net(contract), "ETF底仓": base, "ETF实仓": actual,
-                         "ETF偏离": actual-base, "零头寸": not residual,
+                         "ETF偏离": actual-base, "ETF份额使用率": abs(actual-base)/base if base else None, "零头寸": not residual,
                          "当日开仓手数": sum(o["成交"] for o in futures if o["方向"].endswith("开")),
                          "当日平仓手数": sum(o["成交"] for o in futures if o["方向"].endswith("平")),
                          "当日撤余手数": sum(o["撤销"] for o in futures),
@@ -441,7 +441,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         "委托份额": data.loc[data.标的.eq(etf), "数量"].sum(),
         **vars(cfg), **vars(policy), **(vars(strategy) if imported is None else {"product": product, "来源": "初步信号"}),
     }])
-    return result
+    from .benchmark import attach
+    return attach(root,product,result)
 
 
 SNAPSHOT = "实际合约 ETF底仓 ETF实仓 期货手数 日内方向 在途".split()

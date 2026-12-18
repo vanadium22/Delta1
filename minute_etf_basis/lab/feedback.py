@@ -4,14 +4,14 @@ import math
 
 from ..backtest import annualized
 from ..utilization import usage_stats
-from .. import dividends
+from .. import dividends, benchmark
 from .rules import DEFAULT, FRONT, HOLD, OPTIONS, validate
 
 LONG_ONLY = "只卖ETF买期货"
 
 DIRECTIONS = ("综合", "基差择时", "跨期限选约", "仓位调整", "波动过滤", "速度趋势", "均线偏离", LONG_ONLY)
 DEFAULTS = {"候选数": 6, "保留数": 3, "探索%": 50, "并行": 2, "Token预算": 0, "停滞轮数": 4}
-FIELDS = ("半基点年化","一基点年化","交易日", "收益", "回撤", "夏普", "成交笔数", "成交日", "开仓信号", "退出信号", "指令行",
+FIELDS = benchmark.FIELDS + ("半基点年化","一基点年化","交易日", "收益", "回撤", "夏普", "成交笔数", "成交日", "开仓信号", "退出信号", "指令行",
           "完整周期", "周期胜率", "盈亏比", "平均占用率", "平均ETF偏离率",
           "平均份额使用率","最高份额使用率","份额使用日占比","使用日平均份额率", "费用率", "滑点率",
           "红利差额率", "年化双腿成交额倍数", "持仓日占比", "持仓日平均偏离", "盈利月占比", "最差月损益率", "ETF成交率")
@@ -181,6 +181,8 @@ def diagnose(trial, cfg):
             issues.append("多数交易日空仓，检查机会稀疏程度，勿强行增加交易")
         if m.get("盈利月占比",1) < .5:
             issues.append("盈利月不足一半，检查收益集中及最差月份")
+        if (m.get("贴水捕获率") is not None and m["贴水捕获率"]<1):
+            issues.append("低于理论贴水，分辨利用率、分红、成本与择时影响")
         if m["回撤"] > cfg["回撤上限"]:
             issues.append("回撤超限，先减仓")
     if (a["收益"]>0) != (b["收益"]>0):
