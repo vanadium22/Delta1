@@ -23,6 +23,7 @@
 
 ## 最近发布
 
+- 2026-12-18 分钟基差策略库新增分段净值和四张绩效卡。双击模块内 run_IM00_check.cmd 可执行[三组固定训练验收](minute_etf_basis/PROJECT_HANDOFF.md#公司一键验收)。
 - 2026-12-17 分钟基差增加批量研究、单向持有基准和监控，研究与回测优先展示复合年化，保留原评分。新增分红记账、次月余量恢复、00 择机和历史问题对照。普通回测和新建 AI 研究默认两腿同步，09 模板可调窗口与分位。[WorkBuddy](minute_etf_basis/WORKBUDDY.md) 可在独立目录写 IM00 策略并与 API 共用策略库。公司在现有任务结束后更新并按交接单独放置分红文件，原策略库和暂停记录留在原目录。[更新与验收](minute_etf_basis/PROJECT_HANDOFF.md)
 
 - 2026-12-17 账户收益汇总缺表时按日期和 Excel 提醒一次。下次运行先补发已齐的旧报，再处理本次 T-2。[验收说明](account_daily_pnl/PROJECT_HANDOFF.md)

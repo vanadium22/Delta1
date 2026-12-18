@@ -36,6 +36,24 @@ class BuddyTests(TestCase):
             wb.research.save_month(cls.root,[group])
         cls.spans = {"训练":["2026-12-09","2026-12-10"], "验证":["2026-12-11","2026-12-14"]}
 
+    def test_company_check(self):
+        from .. import company_check
+        with patch.object(wb,"SPANS",self.spans), patch.multiple(
+                wb.dividends,FIRST="2026-01-01",LAST="2026-12-31",VERSION="test",
+                DISTRIBUTIONS=[("2026-12-01","2026-11-30","512100",.01)]), patch.object(
+                company_check,"DEFAULT_OUTPUT",self.root), patch.object(company_check,"Settings") as settings:
+            settings.return_value.data = {"output_directory":str(self.root)}
+            with redirect_stdout(io.StringIO()), patch.object(wb,"prepare",wraps=wb.prepare) as prepare:
+                self.assertEqual(company_check.main(),0)
+                prepare.assert_called_once_with(self.root,"训练")
+            report = next((self.root/"company_checks").glob("*.md")).read_text(encoding="utf8")
+            for k in ("30日 25/90","15日 25/90","25日 35/90"):
+                self.assertIn(k,report)
+            for k in ("日期",str(self.root),"example.py","512100","basis","成交价"):
+                self.assertNotIn(k,report)
+            self.assertFalse(wb.record(self.root).exists())
+            self.assertEqual(len(list(wb.lab.folder(self.root).glob("WB-check-*.json"))),1)
+
     def test_formula_boundaries(self):
         first,last = self.spans["训练"]
         def generate(code):

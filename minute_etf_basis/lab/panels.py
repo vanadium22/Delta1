@@ -16,7 +16,8 @@ from . import experiment as lab
 from . import provider
 from .rules import plugin_parameters
 from .feedback import DIRECTIONS, LONG_ONLY, annual_text, reasons
-from .monitor import Monitor, curve
+from .monitor import Monitor
+from . import performance
 
 
 class Logs(ttk.Frame):
@@ -308,23 +309,25 @@ class Library(ttk.Frame):
         button(actions, "复制参数", self.copy_rule)
         button(actions, "导出所选结果", self.export_rule)
         button(actions, "任务监控与报告", lambda: Monitor(ctrl, self.chosen()[0]))
-        cols = ("研究", "组合", "轮次", "因子", "状态", "验证年化", "留出年化", "留出回撤", "压力年化")
+        cols = ("研究", "组合", "轮次", "策略", "状态", "训练年化", "验证年化", "留出年化", "留出回撤", "压力年化")
         area = ttk.Frame(self)
         area.pack(fill="x", pady=6)
-        self.tree = ttk.Treeview(area, columns=cols, show="headings", height=8, selectmode="browse")
+        self.tree = ttk.Treeview(area, columns=cols, show="headings", height=5, selectmode="browse")
         for k in cols:
             self.tree.heading(k, text=k)
-            self.tree.column(k, width=130 if k == "研究" else 76, anchor="center", minwidth=42)
+            self.tree.column(k, width={"研究":120,"策略":144,"轮次":60}.get(k,73), anchor="center", minwidth=42)
         scroll = ttk.Scrollbar(area, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.tree.pack(fill="x")
         self.tree.bind("<<TreeviewSelect>>", self.show)
-        self.chart = tk.Canvas(self, background="#f5f8fa", height=135, highlightthickness=0)
-        self.chart.pack(fill="x")
+        detail = ttk.Notebook(self)
+        detail.pack(fill="both", expand=True)
+        self.chart = tk.Canvas(detail, background="#f5f8fa", height=310, highlightthickness=0)
         self.chart.bind("<Configure>", self.show)
-        self.text = ScrolledText(self, height=9, wrap="word")
-        self.text.pack(fill="both", expand=True)
+        self.text = ScrolledText(detail, height=9, wrap="word")
+        detail.add(self.chart, text="分段绩效")
+        detail.add(self.text, text="策略源码、参数与成交统计")
         self.bind("<Map>", lambda _: self.refresh())
 
     def refresh(self, selected=None):
@@ -342,8 +345,7 @@ class Library(ttk.Frame):
                 diag.log("研究", "记录不可读", error=exc)
                 continue
             for trial in state["试验"] or [dict(轮次=0, 状态="尚无结果")]:
-                locked = (state["锁定编号"] == trial.get("编号") if "锁定编号" in state
-                          else state.get("锁定轮次") == trial["轮次"])
+                locked = performance.is_winner(state,trial)
                 status = state["状态"] if locked or not trial["轮次"] else {"未通过":"待优化","模拟异常":"失败","格式无效":"失败"}.get(trial["状态"],trial["状态"])
                 if self.only.get() and status != "通过筛选":
                     continue
@@ -351,8 +353,10 @@ class Library(ttk.Frame):
                 test = state.get("留出", {}) if locked else {}
                 stress = state.get("压力", {}) if locked else {}
                 drawdown = f"{test['回撤']:.2%}" if test else "—"
-                key = self.tree.insert("", "end", values=(path.stem[:15], product, str(trial["轮次"])+" #"+str(trial.get("编号","—")),
-                    trial.get("规则", {}).get("factor", trial.get("策略名","—")), status, annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
+                name = trial.get("策略名") or trial.get("规则", {}).get("factor","—")
+                task = "验收 "+path.stem[9:19] if path.stem.startswith("WB-check-") else path.stem[:15]
+                key = self.tree.insert("", "end", values=(task, product, str(trial["轮次"])+" #"+str(trial.get("编号","—")),
+                    name, status, annual_text(trial.get("训练")), annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
                 self.items[key] = path, state, trial, test, stress
                 if path == selected and locked:
                     focus = key
@@ -361,6 +365,7 @@ class Library(ttk.Frame):
             self.tree.selection_set(key)
             self.tree.see(key)
         else:
+            self.chart.create_text(20,30,text="暂无符合条件的策略，请检查筛选条件和行情目录。",anchor="w")
             self.text.insert("end", "暂无符合条件的策略。通过筛选仅表明历史模拟达到门槛。")
 
     def chosen(self):
@@ -373,17 +378,7 @@ class Library(ttk.Frame):
         if not self.tree.selection():
             return
         path, state, trial, test, stress = self.chosen()
-        c = self.chart
-        c.delete("all")
-        series = test or trial.get("验证") or trial.get("训练")
-        if series:
-            nav = [1.]+series["净值"]
-            title = "留出" if test else ("验证" if trial.get("验证") else "训练")
-            peak, dd = 1., []
-            for v in nav:
-                peak = max(peak, v)
-                dd.append(1-v/peak)
-            curve(c, {"累计收益":[v-1 for v in nav], "回撤":dd}, title+" · 每日")
+        performance.draw(self.chart,state,trial)
         lines = [f"任务 {state['状态']}   {trial.get('来源','旧记录')}   {trial.get('原因','')}  {trial.get('依据','')}",
                  trial.get("脚本") or f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
                  f"样本   {state['区间']}    主模型 {state['配置']['模型']}    本轮 {trial.get('模型','—')}",

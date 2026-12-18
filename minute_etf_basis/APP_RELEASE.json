@@ -1,6 +1,7 @@
 {
   "module": "minute_etf_basis",
-  "release_date": "2026-12-17",
+  "release_date": "2026-12-18",
+  "company_training_check": "run_IM00_check.cmd",
   "business_guide": "分钟基差业务与开发说明.md",
   "plugin_examples": ["05_单合约模板", "06_多合约动态选约", "07_分位阶梯", "08_自动研究规则", "09_当月初步信号"],
   "cash_distributions": "local_artifacts/minute_etf_basis/etf_dividends.json",
