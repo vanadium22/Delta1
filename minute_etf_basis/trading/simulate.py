@@ -4,6 +4,7 @@ from datetime import date
 
 import pandas as pd
 
+from ..utilization import share_usage
 from ..backtest import Book, market_days, results
 from ..basis import PRODUCTS
 from ..execution import MULTIPLIER, Settings, schedule
@@ -215,7 +216,10 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             carry.update(closing)
         else:
             carry.clear()
+        usage = share_usage(base, book.net(etf), [book.net(c) for c in stages],
+                            indices[-1], MULTIPLIER[product], stream[TIMES[-1]][etf][0])
         holdings.append(dict(日期=day, ETF底仓=base, ETF实仓=base+book.net(etf), ETF偏离=book.net(etf),
+                             ETF份额使用率=usage,
                              实际持仓=str({c: book.net(c) for c in stages if book.net(c)}),
                              临期阶段="日历不足" if any(s[2] == "日历不足" for s in stages.values()) else str(stages),
                              待恢复ETF份数=-book.net(etf) if carry else 0,

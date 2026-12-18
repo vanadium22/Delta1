@@ -72,20 +72,20 @@ def digest(item):
     return sha256(canonical.encode()).hexdigest()
 
 
-def prepare(root, phase):
-    first, last = SPANS[phase]
+def prepare(root, phase, product="IM", spans=None, links=None):
+    first, last = (spans or SPANS)[phase]
     for month in pd.period_range(first, last, freq="M"):
-        if not research._path(root, "IM", str(month)).is_file():
-            raise ValueError(f"缺少 IM {month} 分区")
-    raw = research.read_minutes(root, "IM", history_start(date.fromisoformat(first), 60), last)
+        if not research._path(root, product, str(month)).is_file():
+            raise ValueError(f"缺少 {product} {month} 分区")
+    raw = research.read_minutes(root, product, history_start(date.fromisoformat(first), 60), last)
     front = raw.loc[raw.slot.eq("00")].sort_values("minute_end")
     if raw.trade_date.max() != last or first not in set(front.trade_date):
         raise ValueError("样本首末日缺失")
-    lab.resolve(front, front.trade_date.min(), last, "IM")
+    lab.resolve(front, front.trade_date.min(), last, product)
     calendar = dict(zip(front.anchor_date, front.trade_date))
-    calendar.update(CALENDAR)
+    calendar.update(CALENDAR if links is None else links)
     history = volume_profile(front), calendar, raw.loc[raw.trade_date.ge(first)]
-    prepared = history, tuple(lab.market_days(root, ["IM"], first, last))
+    prepared = history, tuple(lab.market_days(root, [product], first, last))
     fingerprint = sha256(pd.util.hash_pandas_object(raw, index=False).values.tobytes()).hexdigest()
     return raw, prepared, fingerprint
 
@@ -114,6 +114,8 @@ def view(trial):
             issues.append("成本高，检查换手和开平间距")
         if m.get("ETF成交率") is not None and m["ETF成交率"] < .9:
             issues.append("ETF成交不足，检查目标仓位和时段")
+        if m.get("平均份额使用率",1)<.25:
+            issues.append("日均收盘份额使用不足四分之一，比较使用天数和仓位，勿追求频繁成交")
         if m.get("盈利月占比",1) < .5:
             issues.append("检查收益集中与最差月")
         result["训练不足"] = issues
@@ -158,13 +160,14 @@ def training_order(s):
 
 
 def report(s):
-    lines = ["# WorkBuddy IM00 研究", "", f"{s['状态']}，仅训练和锁定验证。外部模型用量未接入。",
+    from .lab.screen import label
+    lines = ["# WorkBuddy "+("全部" if s["配置"]["品种"]=="全部" else "IM00")+" 研究", "", f"{s['状态']}，仅训练和锁定验证。外部模型用量未接入。",
              f"样本 {s['区间']}。同步成交，普通 TWAP 不加滑点。分红版本 {s['分红版本']}。",
              f"训练累计收益减回撤前三 {[t['编号'] for t in training_order(s)[:3]]}。",
              f"验证名单 {s.get('验证名单','未锁定')}。验证累计收益减回撤排名 {s.get('排行榜',[])}，含待优化方案。",
              "各段从中性仓开始。年化按 252 个交易日复合。未进行最终检验。"]
     for t in s["试验"]:
-        lines.extend(["", f"## 第 {t['轮次']} 轮 #{t['编号']} {t['策略名']}  {t['状态']}",
+        lines.extend(["", f"## 第 {t['轮次']} 轮 #{t['编号']} {t.get('品种','IM')} {label(t) if '品种' in t else '卖ETF买期货'} {t['策略名']}  {t['状态']}",
                       t["依据"]["假设"], t.get("原因",""), t.get("版本摘要","")])
         for phase in SPANS:
             if phase in t:
@@ -184,7 +187,7 @@ def save(path, s, stage):
     _atomic_bytes(local_path(path.with_suffix(".md")), report(s).encode())
 
 
-def run(root, action, names, note=""):
+def run(root, action, names, note="", *, proposals=None):
     if action not in ("train", "validate"):
         raise ValueError("不支持的研究动作")
     path = record(root)
@@ -242,7 +245,11 @@ def run(root, action, names, note=""):
             save(path,s,f"{phase} #{t['编号']} 生成信号与复算")
             try:
                 if phase == "训练":
-                    t.update(snapshot(root, job["文件"]) if "文件" in job else job)
+                    if "文件" in job and proposals is not None:
+                        proposal = proposals[job["文件"]]
+                        t.update(脚本=proposal["脚本"],研究方向=proposal["方向"])
+                    else:
+                        t.update(snapshot(root, job["文件"]) if "文件" in job else job)
                     t["版本摘要"] = digest(t)
                     prior = next((r for r in rows[:-1] if r.get("版本摘要")==t["版本摘要"] and "训练" in r),None)
                     if prior:

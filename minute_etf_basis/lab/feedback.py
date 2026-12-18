@@ -3,6 +3,7 @@ import json
 import math
 
 from ..backtest import annualized
+from ..utilization import usage_stats
 from .. import dividends
 from .rules import DEFAULT, FRONT, HOLD, OPTIONS, validate
 
@@ -11,7 +12,8 @@ LONG_ONLY = "只卖ETF买期货"
 DIRECTIONS = ("综合", "基差择时", "跨期限选约", "仓位调整", "波动过滤", "速度趋势", "均线偏离", LONG_ONLY)
 DEFAULTS = {"候选数": 6, "保留数": 3, "探索%": 50, "并行": 2, "Token预算": 0, "停滞轮数": 4}
 FIELDS = ("交易日", "收益", "回撤", "夏普", "成交笔数", "成交日", "开仓信号", "退出信号", "指令行",
-          "完整周期", "周期胜率", "盈亏比", "平均占用率", "平均ETF偏离率", "费用率", "滑点率",
+          "完整周期", "周期胜率", "盈亏比", "平均占用率", "平均ETF偏离率",
+          "平均份额使用率","最高份额使用率","份额使用日占比","使用日平均份额率", "费用率", "滑点率",
           "红利差额率", "年化双腿成交额倍数", "持仓日占比", "持仓日平均偏离", "盈利月占比", "最差月损益率", "ETF成交率")
 
 
@@ -52,7 +54,7 @@ def statistics(out):
     reasons = {}
     if len(decisions):
         reasons = decisions.loc[decisions.处理.ne("无新信号"), "处理"].value_counts().head(4).to_dict()
-    return dict(开仓信号=int(frame.信号.isin([-1, 1]).sum()), 退出信号=int(frame.信号.eq(0).sum()),
+    return dict(**usage_stats(pos), 开仓信号=int(frame.信号.isin([-1, 1]).sum()), 退出信号=int(frame.信号.eq(0).sum()),
                 指令行=len(out["指令"]), 决策摘要=reasons, 完整周期=len(pnl),
                 周期胜率=float((pnl > 0).mean()) if len(pnl) else None,
                 盈亏比=float(-pnl[pnl > 0].mean()/pnl[pnl < 0].mean()) if pnl.min()<0<pnl.max() else None,
@@ -104,6 +106,8 @@ def number(x):
 
 def public_feedback(trial):
     data = {"状态": trial["状态"] if trial["状态"] in ("格式无效", "模拟异常", "重复", "未通过", "候选") else "未知"}
+    if trial.get("品种") in ("IF","IH","IC","IM"):
+        data["品种"]=trial["品种"]
     reason = trial.get("原因", "")
     if reason in ("预热不足", "未返回有效候选列表", "规则字段、选项或范围错误", "已有同参数规则", "违反研究方向", "未按要求生成当月持有"):
         data["原因"] = reason
@@ -130,6 +134,8 @@ def sensitivity(rows):
     pairs = []
     for i, a in enumerate(top[:12]):
         for b in top[i+1:]:
+            if a.get("品种") != b.get("品种"):
+                continue
             keys = [k for k in DEFAULT if a["规则"][k] != b["规则"][k]]
             if len(keys) == 1:
                 k = keys[0]
@@ -169,7 +175,9 @@ def diagnose(trial, cfg):
             issues.append("相对底仓少收红利，核对跨除息持仓影响")
         if m.get("ETF成交率") is not None and m["ETF成交率"] < .9:
             issues.append("ETF未足额成交，优先减量或换时段")
-        if m.get("持仓日占比",1) < .5:
+        if m.get("平均份额使用率",1)<.25:
+            issues.append("收盘份额使用不足四分之一，分别检查持仓天数与使用日仓位")
+        if m.get("份额使用日占比",m.get("持仓日占比",1)) < .5:
             issues.append("多数交易日空仓，检查机会稀疏程度，勿强行增加交易")
         if m.get("盈利月占比",1) < .5:
             issues.append("盈利月不足一半，检查收益集中及最差月份")
@@ -216,6 +224,10 @@ def prompt(state, review=False, count=None):
     recent = rows[-max(10, cfg["候选数"]):]
     if history:
         recent = [t for t in rows if t["轮次"] >= history[-1]["轮次"]][-32:]
+    if cfg.get("品种")=="全部" and history:
+        last = [t for t in rows if t["轮次"]==history[-1]["轮次"]]
+        recent = [t for p in ("IF","IH","IC","IM") for t in [r for r in last if r.get("品种")==p][-6:]]
+        recent.extend([t for t in last if not t.get("品种")][-3:])
     feedback = []
     for t in recent:
         item = public_feedback(t)
@@ -239,6 +251,10 @@ def prompt(state, review=False, count=None):
                 单参数敏感性=sensitivity(rows), 上轮评分变化=number(history[-1]["变化"]) if history else None,
                 累计=counts(rows), 选项=OPTIONS,
                 格式={"候选": [{"规则": dict(DEFAULT, days=min(5,int(state["最大窗口"]))), "假设": "简述", "修改原因": "简述", "预期": "简述", "下一步": "简述"}]})
+    if cfg.get("品种")=="全部":
+        info["跨标的筛选"]="同一参数在四种标的独立评估。任一标的达标即可保留，按标的分析反馈。"
+        if cfg["方向"]!=LONG_ONLY:
+            info["方向对照"]="仅提 side=1，每套都会自动测试镜像反向。勿提交仅方向相反的重复策略。"
     if cfg["方向"] == LONG_ONLY:
         info["硬约束"] = "只允许side=1，禁止买ETF卖开期货。"
         info["选项"] = dict(OPTIONS,side=[1])
@@ -248,12 +264,15 @@ def prompt(state, review=False, count=None):
             info["当月持有参数"] = HOLD
     else:
         info["选项"] = dict(OPTIONS, factor=[v for v in OPTIONS["factor"] if v != "当月持有"])
+    if cfg.get("品种")=="全部":
+        info["选项"] = dict(info["选项"],side=[1])
+        info["格式"]["候选"][0]["规则"]["side"]=1
     if int(state["最大窗口"]) >= 30:
         info["初步信号00参数"] = FRONT
     else:
         info["选项"] = dict(info["选项"],factor=[v for v in info["选项"]["factor"] if v != "初步信号00"])
     return ("以低频择机和扣费后跨期稳定为目标，结合历史问题频次及单参数对照提出可证伪的修正。"
-            "days 为1至最大窗口的整数。年化收益按252交易日复合，收益字段为区间累计值，收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
+            "days 为1至最大窗口的整数。年化收益按252交易日复合，收益字段为区间累计值，份额使用按收盘ETF底仓份数计，多空相加可达200%，平均占用率是双腿名义峰值均值除额度。收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
             "时段按成交分钟，合约按匿名顺序，仅供归因。敏感性依次为字段、原值、新值、验证评分差。"
             +json.dumps(info, ensure_ascii=False, allow_nan=False))
 

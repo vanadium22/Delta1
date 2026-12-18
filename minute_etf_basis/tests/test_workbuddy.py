@@ -23,7 +23,7 @@ class BuddyTests(TestCase):
         cls.addClassCleanup(temp.cleanup)
         cls.root = Path(temp.name)
         dates = pd.bdate_range(end="2026-12-15", periods=36)
-        data = session(10,9).query("product=='IM'")
+        data = session(10,9)
         parts = []
         for a,b in zip(dates,dates[1:]):
             bars = data.assign(trade_date=str(b.date()), anchor_date=str(a.date()),
@@ -31,10 +31,107 @@ class BuddyTests(TestCase):
                                remaining_days=(pd.to_datetime(data.expiry)-b).dt.days,
                                index_annualized_pct=data.minute_end.dt.hour.astype(float))
             parts.append(bars)
-        cls.raw = pd.concat(parts, ignore_index=True)
+        cls.all_raw = pd.concat(parts, ignore_index=True)
+        cls.raw = cls.all_raw.query("product=='IM'").reset_index(drop=True)
         for _,group in cls.raw.groupby(cls.raw.trade_date.str[:7]):
             wb.research.save_month(cls.root,[group])
         cls.spans = {"训练":["2026-12-09","2026-12-10"], "验证":["2026-12-11","2026-12-14"]}
+
+    def test_autonomous_cycle(self):
+        from .. import buddy_cycle as cycle
+        with TemporaryDirectory(dir=self.root) as tmp, patch.object(wb,"SPANS",self.spans), patch.multiple(
+                wb.dividends,FIRST="2026-01-01",LAST="2026-12-31",VERSION="test",
+                DISTRIBUTIONS=[("2026-12-01","2026-11-30","512100",.01)]), patch.object(
+                wb,"prepare",wraps=wb.prepare) as prepare:
+            root = Path(tmp)
+            for _,group in self.raw.groupby(self.raw.trade_date.str[:7]):
+                wb.research.save_month(root,[group])
+            response = cycle.run(root,"start")
+            self.assertEqual(response["已完成轮次"],0)
+            for n in range(1,5):
+                folder = Path(response["方案文件"])
+                jobs = [dict(方向="窗口",代码=[f"enter = basis <= q(basis, {n+2}, {p})",
+                                               "leave = basis >= q(basis, 10, 95)"]) for p in (20,25,30)]
+                plan = dict(轮次=n,参照=response["可用参照"][0],分析="私有分析",假设="对照",候选=jobs)
+                if n==2:
+                    folder.write_text(json.dumps(dict(plan,参照=999)))
+                    with self.assertRaisesRegex(ValueError,"参照"):
+                        cycle.run(root,"submit")
+                    jobs[2]["代码"] = ["import os"]
+                folder.write_text(json.dumps(plan))
+                if n==3:
+                    with patch.object(wb,"run",side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        cycle.run(root,"submit")
+                    self.assertEqual(cycle.run(root,"start")["状态"],"续测")
+                    folder.write_text("invalid")
+                response = cycle.run(root,"submit")
+                self.assertEqual(response["已完成轮次"],n)
+                self.assertEqual(len(response["本轮前三"]),2 if n==2 else 3)
+                self.assertNotIn("净值",str(response))
+                self.assertTrue(Path(response["报告"]).is_file())
+            self.assertEqual(response["状态"],"完成")
+            text = Path(response["报告"]).read_text(encoding="utf8")
+            self.assertIn("完成 4 轮，提交 12 套，完成回测 11 套",text)
+            for token in ("私有分析","import os","basis",tmp):
+                self.assertNotIn(token,text)
+            self.assertEqual(cycle.run(root,"start")["报告"],response["报告"])
+            self.assertEqual(cycle.run(root,"submit")["状态"],"完成")
+            self.assertEqual([c.args[1] for c in prepare.call_args_list],["训练"]*4)
+            self.assertEqual(len(cycle.ledger(root)["试验"]),13)
+            self.assertEqual(cycle.run(root,"new")["已完成轮次"],0)
+            obj = cycle.ledger(root)
+            obj["验证名单"] = [1]
+            wb.lab.save(wb.record(root),obj)
+            with self.assertRaisesRegex(ValueError,"锁定"):
+                cycle.run(root,"start")
+
+    def test_multi(self):
+        from threading import Event
+        from .. import buddy_cycle as cycle
+        from ..lab import screen
+        with TemporaryDirectory(dir=self.root) as tmp, patch.object(wb,"SPANS",self.spans), patch.multiple(
+                wb.dividends,FIRST="2026-01-01",LAST="2026-12-31",VERSION="test",
+                DISTRIBUTIONS=[("2026-12-01","2026-11-30","512100",.01)]):
+            root = Path(tmp)
+            for _,group in self.all_raw.groupby(self.all_raw.trade_date.str[:7]):
+                wb.research.save_month(root,[group])
+            sig = formula.generate(self.raw,*self.spans["训练"],"enter = basis <= -13\nleave = basis >= -10","IM",-1)
+            self.assertIn(-1,sig.信号.values)
+            result = cycle.run(root,"start",True)
+            jobs = [dict(方向="窗口",代码=[f"enter = basis <= {p}","leave = basis >= 14"]) for p in (9,10,11)]
+            Path(result["方案文件"]).write_text(json.dumps(dict(轮次=1,参照=0,分析="测试",假设="对照",候选=jobs)))
+            result = cycle.run(root,"submit",True)
+            self.assertEqual(len(result["组合结果"]),8)
+            self.assertEqual(sum(g["完成"] for g in result["组合结果"]),24,result["本轮反馈"][:3])
+            self.assertTrue(all("验证" not in t for t in cycle.ledger(root,True)["试验"]))
+            cfg = dict(品种="全部",方向="综合",起始="2026-12-07",结束="2026-12-14",轮次=2,分钟=10,
+                       调用上限=2,模型="test",复核模型="",最少成交日=1,回撤上限=.05,**{"训练%":34,"验证%":33})
+            def ask(model,prompt):
+                self.assertIn("镜像",prompt)
+                return json.dumps(dict(rules.DEFAULT,slots=["00"],days=1,side=1)),17
+            stop = Event()
+            stop.set()
+            args = (root,cfg,wb.POLICY,wb.CFG,ask,lambda *_:None,stop)
+            path = screen.api_run(*args)
+            self.assertEqual(wb.lab.load(path)["状态"],"暂停")
+            stop.clear()
+            state = wb.lab.load(screen.api_run(*args,resume=path))
+            self.assertNotIn("留出",state)
+            self.assertEqual(len(state["轮报"]),2)
+            self.assertEqual(sum(t["状态"]=="重复" for t in state["试验"]),8)
+            self.assertEqual(sum("验证" in t for t in state["试验"]),16,state["试验"][0].get("原因"))
+
+            self.assertIn("ETF",monitor.ranking(state))
+            self.assertIn("全部",monitor.overview(state,1))
+            with TemporaryDirectory(dir=self.root) as sub:
+                sparse = Path(sub)
+                for _,group in self.raw.groupby(self.raw.trade_date.str[:7]):
+                    wb.research.save_month(sparse,[group])
+                result = cycle.run(sparse,"start",True)
+                Path(result["方案文件"]).write_text(json.dumps(dict(轮次=1,参照=0,分析="测试",假设="对照",候选=jobs)))
+                result = cycle.run(sparse,"submit",True)
+                self.assertEqual(sum(g["完成"] for g in result["组合结果"]),6)
+                self.assertIn("行情缺失",Path(result["报告"]).read_text(encoding="utf8"))
 
     def test_company_check(self):
         from .. import company_check

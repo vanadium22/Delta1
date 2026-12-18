@@ -39,7 +39,7 @@ def overview(state, seconds):
     cfg, batch = state["配置"], state.get("当前", {})
     rounds, rows = state.get("轮报", []), state["试验"]
     if state.get("来源") == "WorkBuddy":
-        return (f"WorkBuddy IM00  第 {cfg['轮次']} 轮  {state['状态']}  已记录 {len(rows)} 套  "
+        return (f"WorkBuddy {cfg['品种']}  第 {cfg['轮次']} 轮  {state['状态']}  已记录 {len(rows)} 套  "
                 f"训练完成 {sum('训练' in t for t in rows)}  验证完成 {sum('验证' in t for t in rows)}  "
                 f"耗时 {seconds:.0f} 秒  外部模型用量未接入")
     n = len(rounds)
@@ -82,18 +82,21 @@ def history_lines(state):
 
 
 def ranking(state):
+    from .screen import label
+    def tag(t):
+        return f"{t['品种']} {label(t)} " if "品种" in t else ""
     lines = ["全局验证排名  ·  累计收益减最大回撤，含待优化方案。年化按 252 交易日复合"]
     if state.get("来源") == "WorkBuddy":
         lines = ["训练排名  ·  累计收益减最大回撤，含待优化方案"]
         for t in training_order(state)[:10]:
             m = t["训练"]
-            lines.append(f"#{t['编号']} {t['策略名']}  年化 {annual_text(m)}  回撤 {m['回撤']:.3%}")
+            lines.append(f"#{t['编号']} {tag(t)}{t['策略名']}  年化 {annual_text(m)}  回撤 {m['回撤']:.3%}")
         lines += ["", "验证排名  ·  仅锁定名单，未经终检"]
     if state.get("锁定编号"):
         lines.append(f"锁定 #{state['锁定编号']}  {state['状态']}  {'、'.join(state.get('终检原因',[]))}")
     for i,t in enumerate(rank(state["试验"])[:state["配置"].get("保留数",3)],1):
         m = t["验证"]
-        lines.append(f"{i}   #{t.get('编号','—')} 第{t['轮次']}轮 {t.get('规则',{}).get('factor',t.get('策略名','—'))}  "
+        lines.append(f"{i}   #{t.get('编号','—')} 第{t['轮次']}轮 {tag(t)}{t.get('规则',{}).get('factor',t.get('策略名','—'))}  "
                      f"年化 {annual_text(m)}  累计 {m['收益']:.3%}  回撤 {m['回撤']:.3%}  评分 {score(t):.3%}  {t['状态']}")
     for r in reversed(state.get("轮报", [])):
         c = r["统计"]
@@ -102,7 +105,7 @@ def ranking(state):
         lines += ["", f"第{r['轮次']}轮  {r['方向']}  {rates}  较上轮 {delta}  {r['提醒']}"]
         for idx in r["排名"][:3]:
             t = state["试验"][idx-1]
-            lines.append(f"  #{idx} {t.get('规则',{}).get('factor',t.get('策略名','—'))} 年化 {annual_text(t['验证'])} 评分 {score(t):.3%}  {t.get('原因') or t['状态']}")
+            lines.append(f"  #{idx} {tag(t)}{t.get('规则',{}).get('factor',t.get('策略名','—'))} 年化 {annual_text(t['验证'])} 评分 {score(t):.3%}  {t.get('原因') or t['状态']}")
         lines.append("下一步  "+r["计划"])
     return "\n".join(lines)
 
@@ -169,7 +172,7 @@ class Monitor(tk.Toplevel):
                 display(self.instructions, "方向  "+s.get("当前",{}).get("方向",s["配置"]["方向"])+"\n"+system_prompt()
                         +"\n\n最近请求正文（仅含允许反馈的字段）\n"+s.get("最近请求正文","尚未请求"))
                 if s.get("来源") == "WorkBuddy":
-                    display(self.instructions, "IM00 本地策略研究。仅训练和锁定验证，任务说明见 WORKBUDDY.md。")
+                    display(self.instructions, "WorkBuddy 本地策略研究。仅训练和锁定验证，任务说明见 WORKBUDDY.md。")
                     display(self.report, workbuddy_report(s))
                 else:
                     display(self.report, lab.summary(s) if s.get("版本")==2 else "旧版报告见原目录")

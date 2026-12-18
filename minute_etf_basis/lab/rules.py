@@ -43,7 +43,7 @@ def validate(spec):
         raise ValueError("阈值或仓位越界")
     if spec["factor"] == "当月持有" and spec != dict(HOLD, size=spec["size"]):
         raise ValueError("当月持有仅允许改变目标比例")
-    if spec["factor"] == "初步信号00" and spec != dict(FRONT, size=spec["size"]):
+    if spec["factor"] == "初步信号00" and spec != dict(FRONT, size=spec["size"], side=spec["side"]):
         raise ValueError("初步信号00 采用30日指数年化25/90，方向调整后填75/10，固定仓位")
     return spec
 
@@ -73,9 +73,11 @@ def features(market, end, factor, slots):
     return values
 
 
-def front_signals(market, product, start, end, size, window=30, entry=25, exit_level=90):
+def front_signals(market, product, start, end, size, window=30, entry=25, exit_level=90, side=1):
     from ..strategy import Strategy, intentions
     front = market.loc[market.slot.eq("00") & market.trade_date.le(end)]
+    if side == -1:
+        front = front.assign(index_annualized_pct=-front.index_annualized_pct)
     series = intentions(front, Strategy(product, "index", window, entry, exit_level))
     frame = series.loc[series.日期.ge(start)].reset_index(drop=True)
     if frame.empty or frame.历史日数.min() < window:
@@ -83,13 +85,16 @@ def front_signals(market, product, start, end, size, window=30, entry=25, exit_l
     frame["目标仓位"] = frame.信号 * size
     frame["允许交易合约"] = product+"00"
     frame["原因"] = frame.信号.map({1: f"指数年化低于等于{entry:g}分位", 0: f"指数年化高于等于{exit_level:g}分位"})
+    if side == -1:
+        frame["信号"] *= -1
+        frame["原因"] = frame.信号.map({-1: "指数年化高分位买ETF卖期货", 0:"指数年化低分位退出"})
     return frame
 
 
 def signals(market, product, start, end, spec, cache=None):
     validate(spec)
     if spec["factor"] == "初步信号00":
-        return front_signals(market, product, start, end, spec["size"])
+        return front_signals(market, product, start, end, spec["size"], side=spec["side"])
     if spec["factor"] == "当月持有":
         bars = market.loc[market.slot.eq("00") & market.trade_date.between(start, end)].sort_values("minute_end")
         times = bars.minute_end.dt.strftime("%H:%M")

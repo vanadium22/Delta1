@@ -10,6 +10,28 @@ def sample(start,end,nav):
 
 
 class Performance(TestCase):
+    def test_usage(self):
+        import pandas as pd
+        from ..utilization import share_usage, usage_stats
+        from ..lab.feedback import public_feedback
+        def rate(net, lots):
+            return share_usage(1000000,net,lots,5000,200,2)
+        self.assertEqual(rate(0,[2,-2]),2.)
+        self.assertEqual(rate(-1000000,[2]),1.)
+        self.assertEqual(rate(500000,[1,-2]),1.5)
+        self.assertEqual(rate(0,[]),0.)
+        stats = usage_stats(pd.DataFrame({"ETF份额使用率":[0.,2.]}))
+        self.assertEqual(stats["平均份额使用率"],1.)
+        self.assertEqual(stats["使用日平均份额率"],2.)
+        m = dict(sample("01","02",[1.,1.]),**stats)
+        t = dict(状态="已训练",训练=m)
+        self.assertNotIn("份额使用序列",public_feedback(t)["训练"])
+        canvas = Mock()
+        canvas.winfo_width.return_value = 860
+        canvas.winfo_height.return_value = 425
+        draw(canvas,{},t)
+        self.assertTrue(any(c.kwargs["text"]=="200%" for c in canvas.create_text.call_args_list))
+
     def test_combination(self):
         t = dict(编号=2,轮次=1,训练=sample("01","02",[1.1,1.1]),验证=sample("03","04",[.9,.99]))
         s = dict(试验=[t],锁定编号=1,留出=sample("05","06",[2,3]),压力=sample("05","06",[3,4]))

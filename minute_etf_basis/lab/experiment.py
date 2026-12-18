@@ -119,7 +119,11 @@ def summary(state):
     for t in state["试验"]:
         train, valid = t.get("训练"), t.get("验证")
         values = [annual_text(train), annual_text(valid), f"{valid['回撤']:.3%}" if valid else "—"]
-        lines.append("| "+" | ".join([str(t["轮次"])+" #"+str(t.get("编号","—")), t["状态"], *values,
+        tag = ""
+        if "品种" in t:
+            from .screen import label
+            tag = f"{t['品种']} {label(t)} "
+        lines.append("| "+" | ".join([str(t["轮次"])+" #"+str(t.get("编号","—")), tag+t["状态"], *values,
                                       json.dumps(t.get("规则"), ensure_ascii=False)])+" |")
     if "留出" in state:
         lines.extend(["", f"## 第 {state['锁定轮次']} 轮锁定后的表现", ""])
@@ -554,6 +558,9 @@ def round_text(state):
                     lines.append(f"  {k}年化 {annual_text(m)}，累计 {m['收益']:.3%}，回撤 {m['回撤']:.3%}，开仓信号 {m.get('开仓信号','—')}，"
                                  f"指令 {m.get('指令行','—')} 行，成交 {m['成交笔数']} 笔/{m['成交日']} 日，"
                                  f"平均占用率 {m.get('平均占用率','—')}，周期胜率 {m.get('周期胜率','—')}。")
+                    if "平均份额使用率" in m:
+                        lines.append(f"  收盘份额使用率日均 {m['平均份额使用率']:.2%}，最高 {m['最高份额使用率']:.2%}，"
+                                     f"使用日占比 {m['份额使用日占比']:.2%}。")
                     if "分红损益" in m:
                         lines.append(f"  {k}分红差额 {m['分红损益']:,.2f} 元，{m['分红覆盖']}。"
                                      f"持仓日占比 {m['持仓日占比']:.1%}，年化双腿成交额为额度的 {m['年化双腿成交额倍数']:.1f} 倍。")

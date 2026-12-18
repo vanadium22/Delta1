@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from ..signals import TIMES
+from ..basis import PRODUCTS
 
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
        ast.Div: operator.truediv, ast.BitAnd: operator.and_, ast.BitOr: operator.or_,
@@ -23,22 +24,24 @@ def parse(source):
     return tree
 
 
-def generate(raw, first, last, source):
+def generate(raw, first, last, source, product="IM", side=1):
     tree = parse(source)
-    front = raw.loc[raw.series.eq("IM00") & raw.trade_date.le(last)].sort_values("minute_end")
+    front = raw.loc[raw.series.eq(product+"00") & raw.trade_date.le(last)].sort_values("minute_end")
     days = front.trade_date.unique().tolist()
     n = len(TIMES)
     if (first not in days or last not in days or len(front) != n*len(days)
             or front.minute_end.dt.strftime("%H:%M").tolist() != list(TIMES)*len(days)):
-        raise ValueError("IM00 分钟不完整")
+        raise ValueError(f"{product}00 分钟不完整")
     offset = days.index(first)
     bars = front.iloc[offset*n:]
     fields = dict(basis="index_annualized_pct", etf="etf_annualized_pct",
                   points="index_basis_points", dte="remaining_days")
     history = {k: front[v].to_numpy(dtype=float, na_value=np.nan) for k,v in fields.items()}
+    for key in ("basis","etf","points"):
+        history[key] = side*history[key]
     values = {k:v[offset*n:] for k,v in history.items()}
     values["clock"] = (bars.minute_end.dt.hour*100 + bars.minute_end.dt.minute).to_numpy()
-    values["next_basis"] = (raw.loc[raw.series.eq("IM01")].set_index("minute_end")
+    values["next_basis"] = side*(raw.loc[raw.series.eq(product+"01")].set_index("minute_end")
                             .index_annualized_pct.reindex(bars.minute_end).to_numpy(dtype=float, na_value=np.nan))
 
     @lru_cache(12)
@@ -98,5 +101,5 @@ def generate(raw, first, last, source):
     prev[::n] = np.nan
     zone[zone == prev] = np.nan
     return pd.DataFrame({"日期":bars.trade_date.to_numpy(), "时间":bars.minute_end.dt.strftime("%H:%M").to_numpy(),
-                         "期货":"IM00", "ETF":"512100", "信号":np.sign(zone),
-                         "目标仓位":zone, "允许交易合约":"IM00"})
+                         "期货":product+"00", "ETF":PRODUCTS[product][1][:6], "信号":side*np.sign(zone),
+                         "目标仓位":zone, "允许交易合约":product+"00"})

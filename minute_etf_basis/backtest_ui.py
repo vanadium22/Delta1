@@ -83,7 +83,7 @@ class BacktestPanel(Panel):
         plot = self.pages["净值"]
         for page in (plot, self.pages["绩效"]):
             ttk.Label(page, textvariable=self.summary, wraplength=540).pack(anchor="w", pady=6)
-        self.canvas = tk.Canvas(plot, background="white", height=180, highlightthickness=0)
+        self.canvas = tk.Canvas(plot, background="white", height=320, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.draw)
         self.stats_view = table(self.pages["绩效"])
@@ -387,6 +387,13 @@ class BacktestPanel(Panel):
         if data is None or c.winfo_width() < 150 or c.winfo_height() < 100:
             return
         right, bottom = c.winfo_width()-30, c.winfo_height()-34
+        from .utilization import draw_usage, usage_stats
+        pos = self.result.get("组合")
+        if pos is not None and bottom>140:
+            seq = usage_stats(pos).get("份额使用序列",[])
+            lower = bottom
+            bottom = int(bottom*.60)
+            draw_usage(c,[(92,right-92,seq)],92,right,bottom+44,lower)
         lines = [("额度净值", "#1763aa"), ("实际净值", "#bd6323")]
         values = [1.] + [v for k, _ in lines for v in data[k]]
         low, high = min(values), max(values)

@@ -1,5 +1,7 @@
 # ETF 与期指分钟基差
 
+**[WorkBuddy 自主研究](WORKBUDDY.md)**　在工作区根目录的 WorkBuddy 本地代码任务发送 `/basis` 研究四标的双向，或发送 `/im00` 仅研究 IM00 正向。代理按反馈分四轮生成和训练候选，回传报告在行情目录 workbuddy/reports。原有固定验收单独保留。
+
 **[公司一键验收](PROJECT_HANDOFF.md#公司一键验收)**　双击 `run_IM00_check.cmd` 比较三组固定训练策略，结果在「策略库 → 分段绩效」查看。仅回传自动打开目录中的本次 IM00 汇总 Markdown。
 
 **[WorkBuddy 公司研究任务书](WORKBUDDY.md)**　IM00 独立策略目录和命令行已接入现有策略库。先训练，锁定名单后才验证。此入口没有最终留出检验。原企业 API 研究流程保留。

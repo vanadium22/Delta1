@@ -3,6 +3,7 @@ from math import isfinite, sqrt
 from statistics import mean, stdev
 
 from ..backtest import annualized
+from ..utilization import draw_usage
 
 PHASES = ("训练", "验证", "留出")
 COLORS = ("#203750", "#12679e", "#087561", "#995310")
@@ -69,7 +70,7 @@ def draw(canvas, state, trial):
     canvas.delete("all")
     cards, paths = overview(state,trial)
     w = max(750,canvas.winfo_width())
-    h = max(288,canvas.winfo_height())
+    h = max(322,canvas.winfo_height())
     gray, ink = "#627182", "#19344b"
 
     def text(x,y,s,color=ink,size=12,anchor="w",bold=False):
@@ -80,7 +81,7 @@ def draw(canvas, state, trial):
     text(12,15,"额度净值   /   "+(covered or "暂无已完成阶段"),size=14,bold=True)
     text(w-12,15,"各段独立起仓，净值按日复合衔接   ·   不含压力测试",gray,anchor="e")
     values = [v for phase in paths for v in phase]
-    top, bottom = 52,h-176
+    top, bottom = 52,h-176-min(120,max(65,(h-210)*.36))
     if values:
         low, high = min(values),max(values)
         pad = max(.001,(high-low)*.08)
@@ -111,6 +112,12 @@ def draw(canvas, state, trial):
             canvas.create_line(*points,fill=COLORS[i],width=2)
             a,b = points[-1]
             canvas.create_oval(a-3,b-3,a+3,b+3,fill=COLORS[i],outline="white")
+        parts = [trial.get("训练"),trial.get("验证"),state.get("留出") if is_winner(state,trial) else None]
+        usage = []
+        for i,x,length,block in blocks:
+            seq = parts[i-1].get("份额使用序列") or []
+            usage.append((x,length,seq if len(seq)==len(block)-1 else []))
+        draw_usage(canvas,usage,59,w-13,bottom+29,h-176)
     else:
         text(w/2,(top+bottom)/2,"缺少完整有效的逐日净值，暂不合并" if covered else "暂无净值",gray,13,"center")
 

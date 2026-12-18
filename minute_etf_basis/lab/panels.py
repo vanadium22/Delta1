@@ -17,7 +17,7 @@ from . import provider
 from .rules import plugin_parameters
 from .feedback import DIRECTIONS, LONG_ONLY, annual_text, reasons
 from .monitor import Monitor
-from . import performance
+from . import performance, screen
 
 
 class Logs(ttk.Frame):
@@ -118,7 +118,7 @@ class Lab(ttk.Frame):
         form = ttk.Frame(self)
         form.pack(fill="x", pady=6)
         self.fields = editor(form, [
-            (("品种","组合",["IF","IH","IC","IM"]), ("起始","起始日",""), ("结束","结束日","")),
+            (("品种","组合",["IF","IH","IC","IM",screen.ALL]), ("起始","起始日",""), ("结束","结束日","")),
             (("方向","研究方向",list(DIRECTIONS)),
              ("轮次","最多轮次","6"), ("分钟","每次运行分钟","60")),
             (("训练%","训练 %","60"), ("验证%","验证 %","20"), ("调用上限","总调用上限","12")),
@@ -149,6 +149,7 @@ class Lab(ttk.Frame):
         self.trace = ScrolledText(self, height=6, state="disabled")
         self.trace.pack(fill="both", expand=True)
         self.library = Library(tabs, self)
+        self.fields["品种"].trace_add("write", self.scope_tip)
         self.after(200, self.poll)
 
     @staticmethod
@@ -202,17 +203,24 @@ class Lab(ttk.Frame):
         ttk.Label(box, text="验证成功才保存。留空使用已保存密钥。凭据仅供当前 Windows 用户使用。\n若提示缺少 SDK，请在公司电脑运行 install_research_sdk.cmd 后重启。").pack(anchor="w")
         return box
 
+    def scope_tip(self, *_):
+        if self.fields["品种"].get()==screen.ALL:
+            self.note.set("全部逐标的双向筛选，单向模式仅卖ETF。仅训练和验证，不终检。结束日最晚 2026-05-13。")
+        elif not self.seed:
+            self.note.set("新建研究沿用回测页的两腿同步开关、交易参数和模拟费用。")
+
     def clear(self):
         self.seed = None
         self.seed_end = ""
-        self.note.set("新建研究沿用回测页的两腿同步开关、交易参数和模拟费用。")
+        self.scope_tip()
 
     def coverage(self):
         from ..research import coverage
         if self.running:
             return
         root, product = self.directory(), self.fields["品种"].get()
-        self.launch(lambda: ("coverage", coverage(root, product)))
+        products = list(screen.PRODUCTS) if product==screen.ALL else [product]
+        self.launch(lambda: ("coverage", "  ".join(coverage(root,p) for p in products)))
 
     def config(self):
         v = {k: field.get().strip() for k, field in self.fields.items()}
@@ -247,7 +255,8 @@ class Lab(ttk.Frame):
         self.trace.configure(state="disabled")
         def report(path, text):
             self.queue.put(("progress", (path, text)))
-        self.launch(lambda: ("done", lab.run(root, cfg, p, settings, ask, report, self.stop, resume)))
+        runner = screen.api_run if cfg["品种"]==screen.ALL else lab.run
+        self.launch(lambda: ("done", runner(root, cfg, p, settings, ask, report, self.stop, resume)))
         self.master.select(self)
         self.status.set("读取行情，检查样本区间…")
 
@@ -306,16 +315,24 @@ class Library(ttk.Frame):
         button(bar, "打开结果目录", self.open)
         actions = ttk.Frame(self)
         actions.pack(fill="x")
+        self.product_filter = tk.StringVar(value=screen.ALL)
+        self.side_filter = tk.StringVar(value=screen.ALL)
+        for title,var,choices in (("标的",self.product_filter,list(screen.PRODUCTS)),
+                                  ("方向",self.side_filter,[screen.LONG,screen.SHORT])):
+            ttk.Label(actions,text=title).pack(side="left")
+            box = ttk.Combobox(actions,textvariable=var,values=[screen.ALL]+choices,state="readonly",width=12)
+            box.pack(side="left",padx=3)
+            box.bind("<<ComboboxSelected>>",lambda _: self.refresh())
         button(actions, "复制参数", self.copy_rule)
         button(actions, "导出所选结果", self.export_rule)
         button(actions, "任务监控与报告", lambda: Monitor(ctrl, self.chosen()[0]))
-        cols = ("研究", "组合", "轮次", "策略", "状态", "训练年化", "验证年化", "留出年化", "留出回撤", "压力年化")
+        cols = ("研究", "组合", "轮次", "策略", "方向", "状态", "训练年化", "验证年化", "留出年化", "留出回撤", "压力年化")
         area = ttk.Frame(self)
         area.pack(fill="x", pady=6)
         self.tree = ttk.Treeview(area, columns=cols, show="headings", height=5, selectmode="browse")
         for k in cols:
             self.tree.heading(k, text=k)
-            self.tree.column(k, width={"研究":120,"策略":144,"轮次":60}.get(k,73), anchor="center", minwidth=42)
+            self.tree.column(k, width={"研究":104,"策略":112,"轮次":60,"方向":104,"组合":47}.get(k,73), anchor="center", minwidth=42)
         scroll = ttk.Scrollbar(area, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -323,7 +340,7 @@ class Library(ttk.Frame):
         self.tree.bind("<<TreeviewSelect>>", self.show)
         detail = ttk.Notebook(self)
         detail.pack(fill="both", expand=True)
-        self.chart = tk.Canvas(detail, background="#f5f8fa", height=310, highlightthickness=0)
+        self.chart = tk.Canvas(detail, background="#f5f8fa", height=410, highlightthickness=0)
         self.chart.bind("<Configure>", self.show)
         self.text = ScrolledText(detail, height=9, wrap="word")
         detail.add(self.chart, text="分段绩效")
@@ -345,18 +362,24 @@ class Library(ttk.Frame):
                 diag.log("研究", "记录不可读", error=exc)
                 continue
             for trial in state["试验"] or [dict(轮次=0, 状态="尚无结果")]:
+                actual = trial.get("品种",product)
+                side = screen.label(trial)
+                if self.product_filter.get() not in (screen.ALL,actual) or self.side_filter.get() not in (screen.ALL,side):
+                    continue
                 locked = performance.is_winner(state,trial)
                 status = state["状态"] if locked or not trial["轮次"] else {"未通过":"待优化","模拟异常":"失败","格式无效":"失败"}.get(trial["状态"],trial["状态"])
+                if status=="已训练" and product==screen.ALL:
+                    status = "待优化" if trial.get("原因") else "训练达标"
                 if self.only.get() and status != "通过筛选":
                     continue
                 valid = trial.get("验证", {})
                 test = state.get("留出", {}) if locked else {}
                 stress = state.get("压力", {}) if locked else {}
                 drawdown = f"{test['回撤']:.2%}" if test else "—"
-                name = trial.get("策略名") or trial.get("规则", {}).get("factor","—")
+                name = trial.get("研究方向") or trial.get("策略名") or trial.get("规则", {}).get("factor","—")
                 task = "验收 "+path.stem[9:19] if path.stem.startswith("WB-check-") else path.stem[:15]
-                key = self.tree.insert("", "end", values=(task, product, str(trial["轮次"])+" #"+str(trial.get("编号","—")),
-                    name, status, annual_text(trial.get("训练")), annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
+                key = self.tree.insert("", "end", values=(task, actual, str(trial["轮次"])+" #"+str(trial.get("编号","—")),
+                    name, side, status, annual_text(trial.get("训练")), annual_text(valid), annual_text(test), drawdown, annual_text(stress)))
                 self.items[key] = path, state, trial, test, stress
                 if path == selected and locked:
                     focus = key
@@ -387,9 +410,12 @@ class Library(ttk.Frame):
             if s:
                 sharpe = "—" if s["夏普"] is None else f"{s['夏普']:.2f}"
                 lines.append(f"{phase}   年化 {annual_text(s)}   累计 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   夏普 {sharpe}   成交 {s['成交日']}/{s['交易日']} 日   费用滑点 {s['费用滑点']:.2f} 元")
+                if "平均份额使用率" in s:
+                    lines.append(f"收盘ETF份额使用率　日均 {s['平均份额使用率']:.2%}　最高 {s['最高份额使用率']:.2%}　"
+                                 f"使用日占比 {s['份额使用日占比']:.2%}　使用日平均 {performance.pct(s['使用日平均份额率'])}")
                 lines.append(f"分红损益 {s.get('分红损益','旧版未计')} 元　{s.get('分红覆盖','')}")
                 lines.append(f"开仓信号 {s.get('开仓信号','旧版未记')}   指令行 {s.get('指令行','—')}   成交 {s['成交笔数']} 笔   "
-                             f"平均占用率 {s.get('平均占用率','—')}   周期胜率 {s.get('周期胜率','—')}   "
+                             f"日峰值双腿名义占用率均值 {s.get('平均占用率','—')}   周期胜率 {s.get('周期胜率','—')}   "
                              f"{'、'.join(reasons(s,state['配置']))}   {s.get('决策摘要',{})}")
         if test:
             for label, s in state.get("对照", {}).items():
@@ -425,7 +451,7 @@ class Library(ttk.Frame):
         panel.choose()
         for key, value in plugin_parameters(trial["规则"]).items():
             panel.plugin.fields[key].set(value)
-        panel.config_vars["product"].set(state["配置"]["品种"])
+        panel.config_vars["product"].set(trial.get("品种",state["配置"]["品种"]))
         start, end = state["区间"]["验证"]
         panel.config_vars["first"].set(start)
         panel.config_vars["last"].set(end)
@@ -438,10 +464,12 @@ class Library(ttk.Frame):
             raise ValueError("仅标准规则可作 API 起点。自定义脚本请在 WorkBuddy 策略目录继续优化")
         ctrl = self.ctrl
         ctrl.seed = lab.validate(trial["规则"])
-        if ctrl.seed["factor"] in ("当月持有", "初步信号00") or state["配置"]["方向"] == LONG_ONLY:
+        if ctrl.seed["side"]==-1:
+            ctrl.fields["方向"].set("综合")
+        elif ctrl.seed["factor"] in ("当月持有", "初步信号00") or state["配置"]["方向"] == LONG_ONLY:
             ctrl.fields["方向"].set(LONG_ONLY)
         ctrl.seed_end = state["区间"]["留出" if "留出" in state else "验证"][1]
-        ctrl.fields["品种"].set(state["配置"]["品种"])
+        ctrl.fields["品种"].set(trial.get("品种",state["配置"]["品种"]))
         ctrl.note.set(f"第一轮复验所选规则，后续轮次继续优化。留出段须晚于 {ctrl.seed_end}。")
         self.master.select(ctrl)
 
