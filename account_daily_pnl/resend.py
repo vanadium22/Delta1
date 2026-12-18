@@ -50,8 +50,8 @@ def resend_request(mail, task):
             "subject_prefix": task.get("subject_prefix"), "mail_overrides": task.get("mail_overrides")}
 
 
-def show_resend(repo, outputs, work_root, data):
-    info, mail = latest_report(outputs, current=True)
+def show_resend(repo, outputs, work_root, data, *, rerun=None):
+    info, mail = rerun or latest_report(outputs, current=True)
     root = work_root.resolve() if work_root else find_work_automation(repo / "account_daily_pnl")
     sys.path.insert(0, str(root))
     try:
@@ -74,15 +74,16 @@ def show_resend(repo, outputs, work_root, data):
 
     app = QApplication.instance() or QApplication([])
     box = QMessageBox()
-    box.setWindowTitle("账户收益统计 · 重发完整汇总")
+    box.setWindowTitle("指定日期补跑成功 · 是否发送邮件？" if rerun else "账户收益统计 · 重发完整汇总")
     box.setTextFormat(Qt.PlainText)
     recipients = "\n".join(label + "  " + "、".join(preview[field])
                            for field, label in (("to", "收件人"), ("cc", "抄送"), ("bcc", "密送")) if preview.get(field))
     box.setText(f"{preview['subject']}\n截止日  {info['day']}\n生成时间  {info['generated']}\n"
-                f"{recipients}\n\n版本 {info['key'][:10]} · 已核对本地文件，确认重发。")
-    send = box.addButton("强制发送", QMessageBox.ButtonRole.AcceptRole)
-    cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                f"{recipients}\n\n版本 {info['key'][:10]} · 已核对本地文件。确认后将单独发送一次。")
+    send = box.addButton("发送邮件" if rerun else "强制发送", QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton("仅保留报表" if rerun else "取消", QMessageBox.ButtonRole.RejectRole)
     box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
     box.exec()
     if box.clickedButton() == send:
         with file_lock(data / ".writer.lock", timeout=3):
@@ -90,4 +91,6 @@ def show_resend(repo, outputs, work_root, data):
                 raise ValueError("预览期间报表已更新，请重新确认。")
             delivery = pipeline_api.send(store, request)
         QMessageBox.information(None, "已提交工作台", f"邮件已入队，投递状态请在工作台查看。\n编号 {delivery['id']}")
+    elif rerun:
+        print("已保留补跑报表，未发送邮件。")
     return 0

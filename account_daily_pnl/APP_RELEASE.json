@@ -31,6 +31,7 @@
   "index_position_swap_directions": ["多头＋收取", "空头＋支付"],
   "account_date_policy": "second trading day before Shanghai run date",
   "strategy_report_date_policy": "same T-2 as account, swaps, desk PnL and exposure",
+  "manual_rerun": "../收益统计_指定日期补跑.cmd",
   "manual_resend": "../收益统计_强制发送.cmd",
   "resend_state": "mail/current.json",
   "desk_earnings_date": {"sources": ["same session", "following session"], "match": "unique dated desk income", "tolerance_cny": 0.05, "cache_version": 3},

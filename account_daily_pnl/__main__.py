@@ -552,6 +552,48 @@ def _generate(args, root, outputs, now, stack):
     return 0
 
 
+def manual_rerun(args):
+    from .resend import latest_report, show_resend
+
+    root, outputs = args.data.resolve(), args.output.resolve()
+    calendar_root = root / "calendar"
+    calendar_root.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    calendar, _ = trading_days("2025-12-30", now.date(), calendar_root)
+    cutoff = report_target(calendar)
+    if cutoff < REPORTING_START:
+        raise ValueError("尚无可补跑的完整收益日。")
+    print(f"可补跑 {REPORTING_START} 至 {cutoff} 之间的交易日，完成后可选择发送邮件。")
+    while True:
+        raw = input("请输入收益日（例如 2026-12-15 或 20261215，直接回车取消）：").strip()
+        if not raw:
+            print("已取消补跑。")
+            return 0
+        if len(raw) == 8 and raw.isdigit():
+            raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+        try:
+            day = date_text(raw)
+        except ValueError:
+            print("日期格式或日期无效，请重新输入。")
+            continue
+        if day < REPORTING_START or day > cutoff or day not in calendar:
+            print(f"请选择 {REPORTING_START} 至 {cutoff} 之间的交易日。")
+            continue
+        break
+
+    args.date, args.company_run = day, True
+    with file_lock(root / ".writer.lock", timeout=3):
+        result = run(args, root, outputs, now)
+        if result:
+            print(f"{day} 补跑未完成，未发送邮件。")
+            return result
+        report = latest_report(outputs, current=True)
+        if report[0]["day"] != day:
+            raise ValueError("归档日期与指定收益日不一致，已停止发送。")
+    print(f"{day} 补跑成功，报表保存在 {outputs}。")
+    return show_resend(REPO, outputs, args.work_root, root, rerun=report)
+
+
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
@@ -587,6 +629,7 @@ def main(argv=None):
     parser.add_argument("--work-root", type=Path, help="显式指定工作自动化工作台目录")
     parser.add_argument("--task-time", default="09:25", help="登记时间，北京时间，默认 09:25")
     parser.add_argument("--wa-output", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--rerun-ui", action="store_true", help="输入收益日完整补跑，成功后确认发送")
     parser.add_argument("--resend-ui", action="store_true", help="显示最近完整汇总及强制发送按钮")
     parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--company-run", action="store_true", help=argparse.SUPPRESS)
@@ -598,6 +641,11 @@ def main(argv=None):
         parser.error("邮件任务需要账户、策略台和指数增强收益报表。")
     print(f"Python：{sys.executable}", flush=True)
     try:
+        if args.rerun_ui:
+            if any((args.date, args.resend_ui, args.scheduled, args.wa_output, args.setup_daily,
+                    args.only_day, args.skip_strategy, args.prepare, args.make_seed, args.chart_start)):
+                raise ValueError("指定日期补跑请单独运行。")
+            return manual_rerun(args)
         if args.resend_ui:
             if args.scheduled or args.wa_output:
                 raise ValueError("强制发送仅供人工操作。")

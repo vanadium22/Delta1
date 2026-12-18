@@ -2,6 +2,7 @@
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
 title 三账户场内持仓与盈亏
+if /i "%~1"=="--rerun-ui" title 收益统计 · 指定日期补跑
 if /i "%~1"=="--trade-summary" title 三账户当日成交汇总
 set "account_pnl_pause=1"
 if /i "%~1"=="--no-pause" set "account_pnl_pause=0"
