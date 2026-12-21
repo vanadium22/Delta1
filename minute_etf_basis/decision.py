@@ -123,7 +123,7 @@ class Decision:
 
 
 def decide(policy, position, *, day, minute, contract, signal, index_price, etf_price,
-           profile, group, restricted=False, force=False, instant=False):
+           profile, group, restricted=False, force=False, instant=False, target_lots=None):
     """Evaluate after minute close. Supply a snapshot of confirmed fills and open orders."""
     p = position
     root = contract[:2]
@@ -154,6 +154,8 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
         ratio = 1. if force else policy.reduce if signal == 0 else policy.fraction
         target = Decimal(abs(p.futures)) * Decimal(str(ratio))
         lots = max(1, int(target.to_integral_value(rounding=ROUND_HALF_UP))) if p.futures else 0
+        if target_lots is not None:
+            lots = min(abs(p.futures), abs(p.futures-target_lots))
         shares = (Decimal(abs(deviation) * lots) / abs(p.futures) if p.futures
                   else Decimal(abs(deviation)) * Decimal(str(ratio)))
         qty = min(abs(deviation), max(100, round_shares(shares))) if deviation else 0
@@ -189,6 +191,9 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
             # Exactly halfway rounds upward and would exceed available shares.
             return int(((shares+50)/per_lot).to_integral_value(rounding=ROUND_CEILING))-1
 
+        if target_lots is not None:
+            lots = max(0, (target_lots-p.futures)*signal)
+            lots = int(lots)
         lots = min(lots, capacity(room//100*100), capacity(limit//100*100)-abs(p.futures))
         if lots < 1:
             return Decision(reason="额度或可用底仓不足一手")

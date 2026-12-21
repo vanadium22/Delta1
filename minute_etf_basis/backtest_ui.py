@@ -9,7 +9,7 @@ import pandas as pd
 from . import dividends, trade_review
 from .backtest import Settings, export_results, run_backtest
 from .basis import PRODUCTS
-from .strategy import BatchStrategy, Strategy, run_intents
+from .strategy import TRIGGERS, BatchStrategy, Strategy, run_intents
 from .strategy_runner import BATCH, available, run_saved
 from .strategy_ui import SimulationMenu, interval, Panel, PolicyForm, display, show, table
 from .plugins.forms import PluginForm, toolbar
@@ -32,7 +32,7 @@ GROUPS = {
     "收益分析": {"绩效": "绩效总览", "净值": "净值曲线", "每日": "每日收益", "分红": "分红明细", "周期": "周期统计", "组合": "组合表现"},
     "交易明细": {"基差图": "合约基差图", "开平基差": "开平仓配对", "指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
     "持仓分析": {"持仓": "持仓明细", "资金": "资金占用", "敞口": "净敞口"},
-    "决策追溯": {"初步信号": "初步信号", "决策": "决策记录"},
+    "决策追溯": {"初步信号": "初步信号", "决策": "决策记录", "分位": "每日分位线", "分位复核": "分钟分位复核"},
 }
 
 
@@ -138,6 +138,10 @@ class BacktestPanel(Panel):
             field.grid(row=r, column=2*c+1, padx=(3, 8), pady=2)
             self.controls.append(field)
             var.trace_add("write", self.changed)
+        self.trigger = self.config_vars["trigger"] = tk.StringVar(value=TRIGGERS[0])
+        self.trigger.trace_add("write",self.changed)
+        self.mode_box = ttk.Combobox(self.config_box, textvariable=self.trigger, values=TRIGGERS, state="readonly",width=12)
+        self.controls.append(self.mode_box)
         self.extra = ttk.Frame(self.config_box)
         self.plugin = PluginForm(self.config_box, self.changed)
         self.batch_vars = {}
@@ -164,6 +168,10 @@ class BacktestPanel(Panel):
                 w.grid_remove()
             else:
                 w.grid()
+        if self.picker.get() in ("01_指数低分位开多","02_ETF低分位开多","03_指数高分位开空"):
+            self.mode_box.grid(row=2,column=0,columnspan=2,sticky="w")
+        else:
+            self.mode_box.grid_remove()
         staged = self.picker.get() in BATCH
         self.policy.batch_mode(staged)
         self.labels["entry"].configure(text="买开分位" if staged else "低分位")
@@ -234,6 +242,8 @@ class BacktestPanel(Panel):
                 continue
             self.nav.insert("", "end", iid=group, text=group, open=group == ("收益分析" if self.result else "回测设置"))
             for key, label in items.items():
+                if key in ("分位","分位复核") and key not in self.result:
+                    continue
                 if key != "组合" or joint:
                     self.nav.insert(group, "end", iid=key, text=label)
         self.nav.selection_set("净值" if self.result else "输入")
@@ -333,7 +343,7 @@ class BacktestPanel(Panel):
                                        float(extra["sell_entry"]), float(extra["sell_exit"]))
                 policy = replace(policy, fraction=ratio(extra["add"]+"%"), reduce=ratio(extra["cut"]+"%"))
             else:
-                config = Strategy(v["product"], "index", int(v["window"]), float(v["entry"]), float(v["exit"]))
+                config = Strategy(v["product"], "index", int(v["window"]), float(v["entry"]), float(v["exit"]), v.get("trigger",TRIGGERS[0]))
         options = {k: int(self.inputs[k].get()) if scale == 1 else
                    ratio(self.inputs[k].get().strip()+"%") if scale == 100 else float(self.inputs[k].get())/scale
                    for k, _, scale in PARAMETERS if not joint or k not in ("quota", "share_unit")}

@@ -119,6 +119,9 @@ def generate_plugin(root, name, product, first, last, values):
         result["指标"] = pd.to_numeric(result["指标"], errors="coerce")
     if not hit and use_cache:
         _write(result, cache, checksum)
+    if name == "09_当月初步信号":
+        result.attrs.update(触发模式=params["触发模式"],窗口=params["窗口"],低分位=params["开仓分位"],
+                            高分位=params["退出分位"],分位口径="index")
     result.attrs.update(**interval_info(*requested, first, last))
     result.attrs.update(策略=name, 策略参数=json.dumps(params, ensure_ascii=False), 信号缓存=key, 已复用=hit,
                         预热缺少=max(0, warmup-int(front.loc[front.trade_date.lt(first), "trade_date"].nunique())))

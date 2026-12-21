@@ -104,6 +104,9 @@ def saved_intents(root, name, first, last, config):
         raise ValueError("策略须为所选组合每个交易日输出全部分钟，无信号留空")
     if not hit:
         _write(data, csv, checksum)
+    if name in ("01_指数低分位开多","02_ETF低分位开多","03_指数高分位开空"):
+        data.attrs["分位配置"] = dict(vars(config),spot="etf" if name.startswith("02_") else "index")
+        data.attrs["反向分位"] = name.startswith("03_")
     data.attrs.update(interval_info(*requested, first, last))
     return data, hit, key
 

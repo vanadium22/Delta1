@@ -20,7 +20,7 @@ from .strategy_runner import available
 from .trading.portfolio import Inventory
 from .trading.simulate import point
 from .signals import read_inputs, read_table, write_signals, ratio
-from .strategy import Strategy, generate, SNAPSHOT, snapshot, decide_at
+from .strategy import TRIGGERS, Strategy, generate, SNAPSHOT, snapshot, decide_at
 
 
 def display(key, value):
@@ -310,7 +310,7 @@ class InitialPanel(Panel):
         self.fields = editor(form, [
             (("pair", "组合", pairs), ("spot", "年化口径", ["指数", "ETF 折算"]), ("window", "窗口（日）", "60")),
             (("first", "起始日", ""), ("last", "结束日", ""), ("entry", "开仓分位", "15")),
-            (("exit", "平仓分位", "80"),),
+            (("exit", "平仓分位", "80"), ("trigger","触发模式",list(TRIGGERS))),
         ])
         self.revision = 0
         for field in self.fields.values():
@@ -393,7 +393,7 @@ class InitialPanel(Panel):
         v = {k: f.get().strip() for k, f in self.fields.items()}
         strategy = (Strategy(v["pair"][:2]) if self.plugin.name else
                     Strategy(v["pair"][:2], "index" if v["spot"] == "指数" else "etf",
-                             int(v["window"]), float(v["entry"]), float(v["exit"])))
+                             int(v["window"]), float(v["entry"]), float(v["exit"]), v["trigger"]))
         root = self.root_path()
         self.data = pd.DataFrame()
         self.chart.delete("all")
@@ -508,7 +508,22 @@ class TradePanel(Panel):
         self.notice.set("已载入初步信号，请核对决策时点并填写对应的持仓快照。")
 
     def select_day(self, event=None):
-        self.rows = self.data.loc[self.data.日期.eq(self.day.get())].set_index("时间", drop=False)
+        data = self.data.loc[self.data.日期.eq(self.day.get())]
+        if self.data.attrs.get("触发模式") in ("成交确认","持续条件") and "条件" in data:
+            data = data.assign(信号=data.条件)
+            if "条件仓位" in data:
+                data = data.assign(目标仓位=data.条件仓位)
+        if "分位配置" in data.attrs and data.attrs["分位配置"]["trigger"] != "原始穿越":
+            from .strategy import attach_conditions
+            from .research import read_minutes
+            from .liquidity import history_start
+            from datetime import date
+            config = Strategy(**data.attrs["分位配置"])
+            day = self.day.get()
+            front = read_minutes(self.root_path(),config.product,history_start(date.fromisoformat(day),config.window),day,"00")
+            enriched = attach_conditions(data,front,config)
+            data = data.assign(信号=enriched.条件.to_numpy())
+        self.rows = data.set_index("时间", drop=False)
         self.minute.configure(values=list(self.rows.index.unique()))
         events = self.rows.dropna(subset=["信号"])
         self.minute.set((events if len(events) else self.rows).index[0])

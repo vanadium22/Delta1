@@ -18,6 +18,9 @@ from .sessions import interval_info, resolve
 from .signals import COLUMNS, TIMES, INTENT_COLUMNS, normalize_intents, normalize_signals
 
 
+TRIGGERS = ("成交确认", "原始穿越", "持续条件")
+
+
 @dataclass(frozen=True)
 class Strategy:
     product: str = "IF"
@@ -25,8 +28,11 @@ class Strategy:
     window: int = 60
     entry: float = 15
     exit: float = 80
+    trigger: str = TRIGGERS[0]
 
     def __post_init__(self):
+        if self.trigger not in TRIGGERS:
+            raise ValueError("未知触发模式")
         if self.product not in PRODUCTS or self.spot not in ("index", "etf"):
             raise ValueError("请核对组合和年化口径")
         if type(self.window) is not int or self.window < 1 or not 0 <= self.entry < self.exit <= 100:
@@ -81,6 +87,10 @@ def intentions(front, strategy):
         if samples.size:
             entry_line, exit_line = np.percentile(samples, levels)
         flags = np.full(len(rows), np.nan)
+        condition = flags.copy()
+        rank = flags.copy()
+        if samples.size:
+            rank[valid] = np.searchsorted(np.sort(samples), values[valid], side="right")*100/len(samples)
         zone = None
         for i in np.flatnonzero(valid):
             value = values[i]
@@ -93,12 +103,14 @@ def intentions(front, strategy):
                 current = 0
             elif opening:
                 current = -1 if staged and not selling else 1
+            if current is not None:
+                condition[i] = current
             if current is not None and zone != current:
                 flags[i] = current
             zone = current
         parts.append(pd.DataFrame({"日期": day, "时间": rows.minute_end.dt.strftime("%H:%M"),
                                    "期货": s.product+"00", "ETF": PRODUCTS[s.product][1][:6],
-                                   "信号": flags, "年化%": values, "开仓线": entry_line, "平仓线": exit_line,
+                                   "信号": flags, "条件": condition, "当前分位%": rank, "年化%": values, "开仓线": entry_line, "平仓线": exit_line,
                                    "历史日数": len(history), "样本数": len(samples)}))
         history.append(values[valid])
         prior = day
@@ -165,11 +177,26 @@ def generate(root, first, last, strategy):
     if frame.empty:
         raise ValueError("所选日期无本地交易日")
     frame.attrs.update(interval_info(*requested, first, last))
+    if isinstance(strategy, Strategy):
+        frame.attrs["分位配置"] = vars(strategy).copy()
     return frame[INTENT_COLUMNS], thresholds(frame)
 
 
 def thresholds(frame):
     return frame.drop_duplicates("日期")[["日期", "历史日数", "样本数", "开仓线", "平仓线"]]
+
+
+def attach_conditions(signals, front, config):
+    # Only known producers carry the trigger configuration. Never forward-fill arbitrary CSV events.
+    info = intentions(front, config)
+    if signals.attrs.get("反向分位"):
+        info["条件"] = info.条件.map({0: -1, 1: 0})
+    data = signals.merge(info.drop(columns=["信号","期货","ETF"]),on=["日期","时间"],
+                         how="left",validate="one_to_one")
+    data.attrs = {k:v for k,v in signals.attrs.items() if k!="分位配置"}
+    data.attrs.update(触发模式=config.trigger,窗口=config.window,低分位=config.entry,
+                      高分位=config.exit,分位口径=config.spot)
+    return data
 
 
 def run_intents(root, data, policy=Policy(), settings=None, *, through=None, progress=None, sell_signals=None):
@@ -188,6 +215,11 @@ def run_intents(root, data, policy=Policy(), settings=None, *, through=None, pro
         from .trading.simulate import simulate
         if sell_signals is not None:
             raise ValueError("旧版双侧脚本请沿用原交易参数或改用新版阶梯脚本")
+        if "分位配置" in signals.attrs:
+            config = Strategy(**signals.attrs["分位配置"])
+            front = read_minutes(root,config.product,history_start(date.fromisoformat(signals.日期.iloc[0]),
+                                 config.window), last, "00")
+            signals = attach_conditions(signals,front,config)
         return simulate(root, signals, last, policy, settings, progress)
     result = run_strategy(root, signals.日期.iloc[0], last, None, policy, settings,
                           progress=progress, imported=signals, sell_signals=sell_signals)
@@ -210,7 +242,11 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     etf = PRODUCTS[product][1][:6]
     if progress:
         progress("准备历史窗口")
-    front = read_minutes(root, product, history_start(first, strategy.window if imported is None else 30), last, "00")
+    config = strategy if isinstance(strategy, Strategy) else None
+    if imported is not None and "分位配置" in imported.attrs:
+        config = Strategy(**imported.attrs["分位配置"])
+    window = strategy.window if imported is None else config.window if config else 30
+    front = read_minutes(root, product, history_start(first, window), last, "00")
     if front.empty:
         raise ValueError("缺少组合行情")
     requested = first, last
@@ -235,6 +271,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         if missing:
             raise ValueError("初步信号或估值日缺行情 " + ", ".join(sorted(missing)))
         signals = imported
+        if config:
+            signals = attach_conditions(imported,front,config)
     signals = signals.loc[signals.日期.ge(str(first))].reset_index(drop=True)
     if signals.empty:
         raise ValueError("所选日期无本地交易日")
@@ -270,6 +308,9 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
             raise ValueError(f"{day} 分钟行情不完整")
         events = dict(zip(by_day[day].时间, by_day[day].信号)) if day in by_day else {}
+        mode = config.trigger if config else "原始穿越"
+        conditions = dict(zip(by_day[day].时间,by_day[day].条件)) if config and day in by_day else {}
+        target = None
         dual = sell_signals is not None and day in by_day
         if dual:
             sell = dict(zip(by_day[day].时间, by_day[day].卖侧))
@@ -303,7 +344,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
 
         def on_minute(t):
             nonlocal base, group_number, traded, first_fill
-            nonlocal watch, opening, held
+            nonlocal watch, opening, held, target
             price = stream[t][etf][0]
             if base is None and pd.notna(price) and price > 0:
                 base = policy.base(price)
@@ -316,7 +357,15 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                     continue_expiry(t)
                 return
             force = pre and t == trigger
-            intent = events.get(t, np.nan)
+            edge = events.get(t, np.nan)
+            intent = edge if mode == "原始穿越" else conditions.get(t, np.nan)
+            if pd.isna(intent) or pd.notna(edge):
+                target = None
+            if force:
+                target = None
+            if mode == "成交确认" and target is not None and not force:
+                if book.net(contract) == target and (target or not book.net(etf)):
+                    intent = np.nan
             if watch and all(o.filled == o.size for o in watch):
                 watch = []
             if dual:
@@ -345,6 +394,10 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             if watch:
                 active = any(o in pending for o in watch)
                 changed = pd.notna(intent) and (intent != opening if opening else intent == held)
+                if mode != "原始穿越" and pd.isna(conditions.get(t, np.nan)) and not force:
+                    changed = True
+                if active and not changed and mode != "原始穿越" and not force:
+                    return
                 if not active or (changed and not force):
                     if active:
                         cancelled = "信号变化撤单"
@@ -353,7 +406,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                                 o.cancelled_at, o.reason = t, cancelled
                         pending = [o for o in pending if not o.cancelled_at]
                         pos = replace(pos, pending=bool(pending))
-                    elif any(o.filled for o in watch) and not force:
+                    elif any(o.filled for o in watch) and not force and not (
+                            mode != "原始穿越" and cfg.sync and pd.notna(intent) and not changed):
                         cancelled = "窗口结束"
                     watch = []
             if pd.isna(intent) and not force and not cancelled:
@@ -372,17 +426,27 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                 decision = balance(policy, pos, day, t, contract, indices[i], price, group, restricted)
                 reason = cancelled+"，"+decision.reason
             else:
+                if mode == "成交确认" and not force and pd.isna(edge):
+                    if (intent == 0 and not pos.futures and pos.shares == base) or restricted and intent and not pos.futures:
+                        return
                 decision = decide(policy, available, day=day, minute=t, contract=contract, signal=intent,
                                   index_price=indices[i], etf_price=price, profile=profile, group=group,
-                                  restricted=restricted, force=force, instant=cfg.instant)
+                                  restricted=restricted, force=force, instant=cfg.instant,
+                                  target_lots=target if mode == "成交确认" else None)
                 reason = decision.reason
+                if mode == "成交确认" and not force and target is None and decision.rows:
+                    target = pos.futures + sum(r[4] if r[3].startswith("买") else -r[4]
+                                               for r in decision.rows if r[2] == contract)
             if stage == "日历不足" and reason == "临期禁止开仓或加仓":
                 reason = "日历不足，暂停开仓或加仓"
+            if mode == "成交确认" and not decision.rows and not force and pd.isna(edge) and audit and (
+                    audit[-1]["日期"] == day and audit[-1]["处理"] == reason):
+                return
             audit.append({"日期": day, "时间": t, "信号": intent, "强平": force,
                           "实际合约": contract, "期货手数": pos.futures, "ETF实仓": pos.shares,
                           "交易组": group if decision.rows else "",
                           "处理": ("扣除在途平仓量，" if force and pending else "") + reason,
-                          "预计分钟": (TIMES.index(decision.rows[0][6])-i) if decision.rows else 0})
+                          "预计分钟": (TIMES.index(decision.rows[0][6])-TIMES.index(decision.rows[0][5])+1) if decision.rows else 0})
             if decision.rows:
                 group_number += 1
                 frame = decision.orders()
@@ -432,7 +496,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     if resolved is not None:
         signals["信号"] = [resolved[d, t] for d, t in zip(signals.日期, signals.时间)]
     result["初步信号"] = signals[INTENT_COLUMNS]
-    if imported is None:
+    if imported is None or config:
         result["分位"] = thresholds(signals)
     result["决策"] = pd.DataFrame(audit, columns="日期 时间 信号 强平 实际合约 期货手数 ETF实仓 交易组 处理 预计分钟".split())
     result["参数"] = pd.DataFrame([{
@@ -443,6 +507,13 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         "委托份额": data.loc[data.标的.eq(etf), "数量"].sum(),
         **vars(cfg), **vars(policy), **(vars(strategy) if imported is None else {"product": product, "来源": "初步信号"}),
     }])
+    if config:
+        result["参数"] = result["参数"].assign(触发模式=config.trigger, 窗口=config.window,
+                                              低分位=config.entry, 高分位=config.exit, 分位口径=config.spot)
+        review = signals[["日期","时间","信号","条件","年化%","当前分位%","开仓线","平仓线"]].rename(
+            columns={"信号":"穿越信号"})
+        result["分位复核"] = review
+        result["决策"] = result["决策"].merge(review,how="left",on=["日期","时间"])
     from .benchmark import attach
     return attach(root,product,result)
 

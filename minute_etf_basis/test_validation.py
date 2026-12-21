@@ -297,6 +297,53 @@ class Audit(TestCase):
         codes = rolled["成交"].实际标的
         self.assertEqual(codes[codes.str.startswith("IF")].tolist(), ["IF2612", "IF2612", "IF2701"])
 
+    def test_confirmation_retries_only_the_unfilled_target(self):
+        from dataclasses import replace
+        from .strategy import generate
+        from .strategy_runner import run_saved
+        past = session(9,8).assign(index_annualized_pct=0.)
+        today = session(10,9).assign(index_annualized_pct=-20.,future_volume=1.)
+        save_month(self.root,[past,today])
+        config = Strategy(window=1)
+        day = "2026-12-10"
+        policy = Policy(initial_shares=3000000,lots=3,open_minutes=1)
+        cfg = Settings(instant=True,etf_limit=1.)
+        def run(mode):
+            return run_saved(self.root,"01_指数低分位开多",day,day,
+                             replace(config,trigger=mode),policy,cfg)
+        original = run("原始穿越")
+        self.assertTrue(original["成交"].empty)
+        result = run("成交确认")
+        self.assertEqual(result["参数"].触发模式.iloc[0],"成交确认")
+        orders = result["订单"]
+        self.assertEqual(orders.loc[orders.方向.eq("买开"),"数量"].tolist(),[3,2,1])
+        self.assertEqual(result["成交"].分钟.unique().tolist(),["09:32","09:33","09:34"])
+        self.assertEqual(result["组合"].期货手数.iloc[-1],3)
+        self.assertEqual(result["分位复核"].iloc[90]["当前分位%"],0.)
+        self.assertEqual(run("持续条件")["组合"].期货手数.iloc[-1],10)
+        data,_ = generate(self.root,day,day,config)
+        advanced = run_intents(self.root,data,replace(policy,long_limit=.5),replace(cfg,guaranteed=True))
+        self.assertEqual(advanced["成交"].分钟.tolist(),["09:32","09:32"])
+        self.assertEqual(advanced["成交"].数量.iloc[0],5)
+
+    def test_confirmation_expires_and_waits_for_pending_orders(self):
+        from dataclasses import replace
+        past = session(9,8)
+        past["index_annualized_pct"] = np.tile(np.arange(240),16)
+        today = session(10,9).assign(index_annualized_pct=100.)
+        today.loc[today.minute_end.dt.strftime("%H:%M").eq("09:31"),"index_annualized_pct"]=-20.
+        save_month(self.root,[past,today])
+        day = "2026-12-10"
+        policy = Policy(lots=2,open_minutes=4)
+        out = run_strategy(self.root,day,day,Strategy(window=1),policy,Settings(instant=True))
+        self.assertTrue(out["订单"].empty)
+        save_month(self.root,[today.assign(index_annualized_pct=-20.)])
+        out = run_strategy(self.root,day,day,Strategy(window=1),policy,Settings(unlimited=True))
+        self.assertEqual(len(out["订单"]),2)
+        self.assertEqual(out["组合"].期货手数.iloc[-1],2)
+        out = run_strategy(self.root,day,day,Strategy(window=1),replace(policy,no_open_days=10))
+        self.assertTrue(out["订单"].empty)
+
     def test_independent_simulation_options(self):
         from .execution import Order
         from .strategy_ui import SimulationMenu

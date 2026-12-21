@@ -6,6 +6,8 @@
   "workbuddy_command": "/im00",
   "workbuddy_all_command": "/basis",
   "workbuddy_goal": true,
+  "ic_positive_study": "/icstudy",
+  "percentile_trigger": "成交确认",
   "discount_benchmark": "far-03-index-daily-v2",
   "manual_replay": "continuous-with-holdout",
   "model_feedback": "training-only",

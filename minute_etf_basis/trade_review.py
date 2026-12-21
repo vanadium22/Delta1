@@ -16,11 +16,25 @@ def prepare(root, result):
     futures = fills.loc[~fills.实际标的.isin(ETF)].copy()
     days = result["每日"].日期
     curves = {}
-    for product in futures.实际标的.str[:2].unique():
-        raw = read_minutes(root,product,days.iloc[0],days.iloc[-1],
+    review = result.get("分位复核")
+    products = futures.实际标的.str[:2].unique() if review is None else [result["初步信号"].期货.iloc[0][:2]]
+    for product in products:
+        raw = read_minutes(root,product,days.iloc[0],days.iloc[-1],"00" if review is not None else None,
                            columns=["minute_end","contract","index_basis_points","index_annualized_pct"])
         raw["合约"] = raw.contract.str.removesuffix(".CFE")
-        for code, part in raw.loc[raw.合约.isin(futures.实际标的.unique())].groupby("合约"):
+        if review is None:
+            raw = raw.loc[raw.合约.isin(futures.实际标的.unique())]
+        else:
+            mapping = raw.set_index(raw.minute_end.dt.strftime("%Y-%m-%d %H:%M")).合约
+            time = review.日期+" "+review.时间
+            review["实际合约"] = time.map(mapping)
+            signed = futures.数量.where(futures.方向.str.startswith("买"),-futures.数量)
+            delta = signed.groupby(futures.日期+" "+futures.分钟).sum()
+            review["成交后手数"] = time.map(delta).fillna(0).cumsum().astype(int)
+            actions = result["决策"]
+            if not actions.empty:
+                result["分位复核"] = review.merge(actions[["日期","时间","处理"]],how="left",on=["日期","时间"])
+        for code, part in raw.groupby("合约"):
             series = part.sort_values("minute_end").set_index("minute_end")
             curves[code] = series[["index_basis_points","index_annualized_pct"]]
     points = []
@@ -111,13 +125,16 @@ class Review(ttk.Frame):
         bar.pack(fill="x")
         self.code = ttk.Combobox(bar,width=12,state="readonly")
         self.code.pack(side="left")
-        self.code.bind("<<ComboboxSelected>>",self.draw)
+        self.code.bind("<<ComboboxSelected>>",self.select_code)
+        self.day = ttk.Combobox(bar,width=11,state="readonly")
+        self.day.pack(side="left",padx=3)
+        self.day.bind("<<ComboboxSelected>>",self.draw)
         self.mode = tk.IntVar(value=1)
         for i,label in enumerate(("绝对基差（点）","年化基差（%）")):
             ttk.Radiobutton(bar,text=label,value=i,variable=self.mode,command=self.draw).pack(side="left",padx=5)
         ttk.Label(self,text="▲ 开仓    ▼ 平仓    ·    下图为同一时段的底仓净值").pack(anchor="w")
         self.info = tk.StringVar()
-        ttk.Label(self,textvariable=self.info).pack(anchor="w",pady=4)
+        ttk.Label(self,textvariable=self.info,wraplength=740).pack(anchor="w",pady=4)
         self.canvas = c = tk.Canvas(self,background="white",highlightthickness=0)
         c.pack(fill="both",expand=True)
         c.bind("<Configure>",self.draw)
@@ -128,8 +145,19 @@ class Review(ttk.Frame):
     def load(self, result, review):
         self.curves, self.fills = review
         self.daily = result["每日"].set_index("日期").额度净值
+        self.ranks = result.get("分位复核")
+        if self.ranks is not None:
+            self.ranks = self.ranks.set_index(["日期","时间"])
+        self.basis = result["参数"].iloc[0].get("分位口径","index")
         self.code.configure(values=list(self.curves))
         self.code.set(next(iter(self.curves),""))
+        self.select_code()
+
+    def select_code(self,*_):
+        if self.curves:
+            days = self.curves[self.code.get()].index.strftime("%Y-%m-%d").unique()
+            self.day.configure(values=["全部日期",*days])
+            self.day.set("全部日期")
         self.draw()
 
     def draw(self,*_):
@@ -143,6 +171,8 @@ class Review(ttk.Frame):
         self.info.set("悬停查看成交时间、方向、数量和当日净值")
         code = self.code.get()
         s = self.curves[code].iloc[:,self.mode.get()]
+        if self.day.get()!="全部日期":
+            s = s.loc[self.day.get()]
         right, h = c.winfo_width()-23, c.winfo_height()-28
         if right<180 or h<110:
             return
@@ -173,6 +203,8 @@ class Review(ttk.Frame):
         self.nav = self.daily.reindex(s.index.strftime("%Y-%m-%d")).to_numpy()
         plot(self.nav,h*.76,h,"#197968")
         for stamp,group in self.fills.loc[self.fills.实际标的.eq(code)].groupby("时刻"):
+            if stamp not in s.index:
+                continue
             i = s.index.get_loc(stamp)
             if not np.isfinite(s.iloc[i]):
                 continue
@@ -182,7 +214,7 @@ class Review(ttk.Frame):
                 c.create_polygon(a,b,a-5,b+10*d,a+5,b+10*d,fill="#087960" if d==1 else "#c45a22")
                 self.markers.append((a,b+5*d,i,f"{side} {g.数量.sum()} 手 · 成交均价 {np.average(g.成交价,weights=g.数量):.2f}"))
         for i,anchor in ((0,"w"),(len(s)-1,"e")):
-            c.create_text(x(i),h+14,text=str(s.index[i])[:10],anchor=anchor)
+            c.create_text(x(i),h+14,text=s.index[i].strftime("%H:%M" if self.day.get()!="全部日期" else "%Y-%m-%d"),anchor=anchor)
 
     def hover(self,event):
         if not self.scale:
@@ -199,4 +231,14 @@ class Review(ttk.Frame):
         x = 80+i*self.scale
         c.create_line(x,0,x,c.winfo_height()-23,fill="#8598a9",dash=(3,3),tags="cursor")
         value = f"{s.iloc[i]:.3f}" if pd.notna(s.iloc[i]) else "缺值"
+        if self.ranks is not None:
+            key = (s.index[i].strftime("%Y-%m-%d"),s.index[i].strftime("%H:%M"))
+            if key in self.ranks.index:
+                row = self.ranks.loc[key]
+                if pd.notna(row.get("处理")):
+                    label += "  "+str(row.处理)
+                label += f"  持仓 {row.成交后手数} 手"
+                if pd.notna(row.开仓线):
+                    basis = "ETF" if self.basis=="etf" else "指数"
+                    label += f"  {basis}年化分位 {row['当前分位%']:.1f}%  低/高线 {row.开仓线:.2f}% / {row.平仓线:.2f}%"
         self.info.set(f"{s.index[i]:%Y-%m-%d %H:%M}   基差 {value}   当日净值 {self.nav[i]:.5f}   {label}")

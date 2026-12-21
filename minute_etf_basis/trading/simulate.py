@@ -72,6 +72,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
         (front, calendar, raw), sessions = prepared
     if (set(data.日期) | {last})-set(raw.trade_date):
         raise ValueError("信号或估值日缺行情")
+    mode = data.attrs.get("触发模式","原始穿越")
     by_time = {}
     for row in data.to_dict("records"):
         by_time.setdefault((row["日期"], row["时间"]), []).append(row)
@@ -91,8 +92,10 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
         group, traded = 1, 0
         active, ticket, filled_etf, repairing = [], [], 0, False
         last_shares = book.net(etf)
+        confirmed = None
 
         def step(t):
+            nonlocal confirmed
             nonlocal base, traded, group, last_shares, active, ticket, filled_etf, repairing, previous
             i = TIMES.index(t) if t else -1
             if t:
@@ -123,7 +126,21 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 checks["urgent"] = (checks["urgent"] & closing) | carry
             forced = bool(checks["urgent"] & lots.keys() or checks["urgent"] and not lots and net)
             records = by_time.get((day, t), [])
+            if mode != "原始穿越":
+                records = [dict(r,信号=r["条件"],目标仓位=r.get("条件仓位",r.get("目标仓位"))) if "条件" in r else r for r in records]
             events = clean(records, mapping)
+            key = tuple((e["code"],e["信号"],e.get("目标仓位")) for e in events)
+            if mode == "成交确认":
+                if not events or forced:
+                    confirmed = None
+                elif confirmed == key and not forced:
+                    return
+                elif confirmed != key:
+                    confirmed = None
+                if active and not repairing and not forced and all(o.filled == o.size for o in active):
+                    previous_key = tuple((e["code"],e["信号"],e.get("目标仓位")) for e in ticket)
+                    if key and previous_key == key:
+                        confirmed = key
             pending = [o for o in active if not o.cancelled_at and o.filled < o.size and
                        (t < o.end or cfg.fast and t < o.fast_end)]
             if active and pd.notna(index) and pd.notna(price) and price > 0:
@@ -142,6 +159,8 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 events = next_stage(events, completed, cancelled, base, p.fraction, index*MULTIPLIER[product]/price)
             changed = events and ticket and [(r["code"], r["信号"], r.get("目标仓位")) for r in events] != [
                 (r["code"], r["信号"], r.get("目标仓位")) for r in ticket]
+            if mode != "原始穿越" and not events and not repairing and ticket and not forced:
+                changed = True
             if ticket and ticket[0].get("档位") and records and not any(pd.notna(r["信号"]) for r in records):
                 changed = True
             if pending:
@@ -155,6 +174,9 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                                 batch.remove(o)
                     o.cancelled_at = t
                 batches[:] = [b for b in batches if b]
+            if confirmed and not forced:
+                active = []
+                return
             repair = bool(active and not repairing and any(o.filled < o.size for o in active)
                           and any(o.filled for o in active) and not forced)
             active = []
@@ -229,6 +251,10 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
     out.update(组合=pd.DataFrame(holdings), 初步信号=data, 决策=pd.DataFrame(audit))
     out["参数"] = out["参数"].assign(**{"交易_"+k: v for k, v in vars(p).items()})
     out["参数"] = out["参数"].assign(**data.attrs)
+    if {"条件","当前分位%","开仓线","平仓线"}.issubset(data):
+        from ..strategy import thresholds
+        out["分位"] = thresholds(data)
+        out["分位复核"] = data[["日期","时间","信号","条件","年化%","当前分位%","开仓线","平仓线"]].rename(columns={"信号":"穿越信号"})
     out["参数"] = out["参数"].assign(版本="v1", 开始日=first, 结束日=last, 行数=len(frame),
                                    组数=len(frame[["日期", "交易组"]].drop_duplicates()),
                                    委托手数=frame.loc[frame.标的.ne(etf), "数量"].sum(),
