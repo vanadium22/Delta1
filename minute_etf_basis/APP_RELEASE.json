@@ -9,7 +9,12 @@
   "ic_positive_study": "/icstudy",
   "opportunity_minutes": 10,
   "volume_days": 30,
-  "trade_chart": "全历史开平与收益",
+  "trade_chart": "全历史开平与收益，独立窗口、联动缩放和平移",
+  "desktop_backtest_defaults": {
+    "first": "2023-01-01", "last": "2026-12-01",
+    "full_position": true, "algorithm": "TWAP", "fees": true, "slippage": false,
+    "unlimited": false, "guaranteed": false, "instant": false
+  },
   "percentile_trigger": "成交确认",
   "discount_benchmark": "far-03-index-daily-v2",
   "manual_replay": "continuous-with-holdout",

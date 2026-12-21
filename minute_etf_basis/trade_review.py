@@ -133,16 +133,21 @@ def envelope(indices, values, scale):
 
 
 class Review(ttk.Frame):
-    def __init__(self,parent):
+    def __init__(self,parent, expanded=False):
         super().__init__(parent)
+        self.popup = None
         self.bar = bar = ttk.Frame(self)
         bar.pack(fill="x")
+        if not expanded:
+            ttk.Button(bar,text="放大查看",command=self.expand,width=9).pack(side="left",padx=(0,5))
+        else:
+            ttk.Button(bar,text="返回",command=parent.destroy,width=7).pack(side="left",padx=(0,5))
         self.code = ttk.Combobox(bar,width=11,state="readonly")
         self.code.pack(side="left")
         self.code.bind("<<ComboboxSelected>>",self.select_code)
         self.day = ttk.Combobox(bar,width=11,state="readonly")
         self.day.pack(side="left",padx=3)
-        self.day.bind("<<ComboboxSelected>>",self.draw)
+        self.day.bind("<<ComboboxSelected>>",self.reset_view)
         self.mode = tk.IntVar(value=1)
         for i,label in enumerate(("点数","年化 %")):
             ttk.Radiobutton(bar,text=label,value=i,variable=self.mode,command=self.draw).pack(side="left",padx=3)
@@ -151,16 +156,98 @@ class Review(ttk.Frame):
         self.profit.pack(side="left",padx=4)
         self.profit.bind("<<ComboboxSelected>>",self.draw)
         self.info = tk.StringVar()
-        tk.Label(self,textvariable=self.info,wraplength=850,anchor="w",justify="left",height=3).pack(fill="x",pady=4)
+        details = tk.Label(self,textvariable=self.info,anchor="w",justify="left",height=2)
+        details.pack(fill="x",pady=3)
+        details.bind("<Configure>",lambda e: details.configure(wraplength=max(250,e.width-8)))
         self.canvas = c = tk.Canvas(self,background="white",highlightthickness=0)
         c.pack(fill="both",expand=True)
         c.bind("<Configure>",self.draw)
         c.bind("<Motion>",self.hover)
         c.bind("<Leave>",lambda _: c.delete("cursor"))
+        c.bind("<MouseWheel>",self.zoom)
+        c.bind("<ButtonPress-1>",self.begin_drag)
+        c.bind("<B1-Motion>",self.pan)
+        c.bind("<ButtonRelease-1>",self.end_drag)
+        c.bind("<Double-Button-1>",self.reset_view)
+        self.drag = self.pending_draw = None
         self.curves = {}
         self.scale = None
 
+    def expand(self):
+        if self.popup is not None and self.popup.winfo_exists():
+            self.popup.destroy()
+        self.popup = window = tk.Toplevel(self)
+        window.title("开平与收益   ·   滚轮缩放   拖动平移   双击复位   Esc 返回")
+        window.geometry("1180x760")
+        window.minsize(740,460)
+        window.bind("<Escape>",lambda _: window.destroy())
+        view = Review(window, expanded=True)
+        view.pack(fill="both",expand=True,padx=10,pady=8)
+        view.mode.set(self.mode.get())
+        view.load(self.result, (self.curves,self.fills))
+        view.code.set(self.code.get())
+        view.select_code()
+        view.day.set(self.day.get())
+        view.profit.current(self.profit.current())
+        view.left, view.span = self.left, self.span
+        try:
+            window.state("zoomed")
+        except tk.TclError:
+            window.geometry(f"{window.winfo_screenwidth()}x{window.winfo_screenheight()-80}+0+0")
+        view.draw()
+
+    def reset_view(self,*_):
+        self.left, self.span = 0, None
+        self.drag = None
+        self.draw()
+
+    def timeline(self):
+        day = self.day.get()
+        if day == "全部日期":
+            return self.grid_time
+        return self.grid_time[self.grid_time.slice_indexer(day,day)]
+
+    def redraw_later(self):
+        if self.pending_draw is None:
+            self.pending_draw = self.after(30,self.flush_draw)
+
+    def flush_draw(self):
+        self.pending_draw = None
+        self.draw()
+
+    def zoom(self,event):
+        if not self.scale or not event.delta:
+            return
+        size = len(self.timeline())
+        old = self.span or size
+        fraction = min(1,max(0,(event.x-78)/max(1,self.canvas.winfo_width()-103)))
+        new = min(size,max(12,round(old*(.65 if event.delta>0 else 1/.65))))
+        self.left = min(size-new,max(0,round(self.left+fraction*(old-new))))
+        self.span = new if new<size else None
+        self.redraw_later()
+        return "break"
+
+    def begin_drag(self,event):
+        if self.span and self.scale:
+            self.drag = event.x,self.left,self.scale
+            self.canvas.configure(cursor="fleur")
+
+    def pan(self,event):
+        if not self.drag or not self.span:
+            return
+        start,left,scale = self.drag
+        offset = round((start-event.x)/scale)
+        self.left = min(len(self.timeline())-self.span,max(0,left+offset))
+        self.redraw_later()
+
+    def end_drag(self,*_):
+        self.drag = None
+        self.canvas.configure(cursor="")
+
     def load(self, result, review):
+        if getattr(self,"popup",None) is not None and self.popup.winfo_exists():
+            self.popup.destroy()
+        self.result = result
         self.curves, self.fills = review
         self.daily = result["每日"].set_index("日期")
         self.quota = self.daily.额度本金.iloc[0]
@@ -187,7 +274,11 @@ class Review(ttk.Frame):
         offsets = pd.to_timedelta([t+":00" for t in TIMES]).to_numpy()
         grid = pd.to_datetime(days).to_numpy()[:,None]+offsets
         self.grid_time = pd.DatetimeIndex(grid.ravel()).tz_localize(zone)
-        self.draw()
+        self.by_close = defaultdict(list)
+        for pair in self.pairs.itertuples():
+            if pair.平仓时间 != "未平" and pair.实际合约 in self.parts:
+                self.by_close[pair.平仓时间,pair.实际合约].append(pair)
+        self.reset_view()
 
     def draw(self,*_):
         c = self.canvas
@@ -199,8 +290,9 @@ class Review(ttk.Frame):
         width, height = c.winfo_width()-25, c.winfo_height()-25
         if width<240 or height<180:
             return
-        day = self.day.get()
-        times = self.grid_time if day=="全部日期" else self.grid_time[self.grid_time.slice_indexer(day,day)]
+        times = self.timeline()
+        if self.span:
+            times = times[self.left:self.left+self.span]
         if not len(times):
             return
         self.times = times
@@ -223,7 +315,7 @@ class Review(ttk.Frame):
             if self.basis=="etf":
                 label += "    灰线为 ETF 信号"
                 guides.append((rank["年化%"].to_numpy(dtype=float),"#818b99"))
-        self.info.set("悬停查看成交与盈亏    ·    组合损益在双腿全部平仓时计入，分批平仓可选期货逐笔")
+        self.info.set(f"{times[0]:%Y-%m-%d %H:%M} 至 {times[-1]:%Y-%m-%d %H:%M}    ·    滚轮缩放    拖动平移    双击复位    悬停看明细")
         def panel(title, values, top, bottom):
             c.create_text(12,top+9,text=title,anchor="w",fill="#233e59")
             top += 26
@@ -260,10 +352,6 @@ class Review(ttk.Frame):
             if self.ranks is not None and ix[0]>0:
                 c.create_line(x(ix[0]),26,x(ix[0]),height*.43,fill="#becbd7",dash=(2,4))
             line(ix,a,y,("#365f98","#6887b3","#58759a")[j%3])
-        self.by_close = defaultdict(list)
-        for pair in self.pairs.itertuples():
-            if pair.平仓时间 != "未平" and pair.实际合约 in self.parts:
-                self.by_close[pair.平仓时间,pair.实际合约].append(pair)
         self.draw_profit(x,panel,height)
         # Merge fills only within a few screen pixels. Single-day views
         # keep the original minutes and weighted prices.
@@ -298,10 +386,17 @@ class Review(ttk.Frame):
         base = "基准净值" in self.nav
         cols = ["额度净值"]+(["基准净值"] if base else [])
         gains = (self.nav[cols]-1)*100
-        y = panel("累计收益 %    策略"+("    ·    金色为 03 贴水基准" if base else ""),
-                  gains.to_numpy(),height*.70,height)
+        title = "日终累计收益 %    策略"+("    ·    金色为 03 贴水基准" if base else "")
+        if len(closes)==1:
+            title = f"当日收盘累计    策略 {gains.iloc[0,0]:+.3f}%"
+            if base and pd.notna(gains.iloc[0,1]):
+                title += f"    03 基准 {gains.iloc[0,1]:+.3f}%"
+        y = panel(title,gains.to_numpy(),height*.70,height)
         for k,color in reversed(list(zip(cols,["#087b78","#cd902d"]))):
             a = gains[k].to_numpy()
+            if times[-1].strftime("%H:%M") != TIMES[-1]:
+                # A zoomed interval can stop before the daily close.
+                a = a[:-1]
             for run in np.split(np.arange(len(a)),np.flatnonzero(~np.isfinite(a))+1):
                 run = run[np.isfinite(a[run])]
                 if len(run)>1:
@@ -310,8 +405,9 @@ class Review(ttk.Frame):
                     j = run[0]
                     c.create_oval(x(closes[j])-3,y(a[j])-3,x(closes[j])+3,y(a[j])+3,fill=color)
         ticks = np.linspace(0,len(times)-1,min(7,max(2,int(width/139))),dtype=int)
+        fmt = "%H:%M" if len(closes)==1 else "%m-%d %H:%M" if len(closes)<len(ticks) else "%Y-%m-%d"
         for i in ticks:
-            c.create_text(x(i),height+13,text=times[i].strftime("%H:%M" if day!="全部日期" or len(closes)==1 else "%Y-%m-%d"),
+            c.create_text(x(i),height+13,text=times[i].strftime(fmt),
                           anchor="w" if i==0 else "e" if i==len(times)-1 else "center",fill="#52677b")
 
     def draw_profit(self,x,panel,height):

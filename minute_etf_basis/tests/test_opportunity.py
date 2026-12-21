@@ -25,6 +25,29 @@ class Windows(TestCase):
             today.loc[today.minute_end.dt.strftime("%H:%M")>="09:42","index_annualized_pct"]=100.
         save_month(self.root,[*history,today,fixtures.session(11,10).assign(index_annualized_pct=500.)])
 
+    def test_frontend_default_execution(self):
+        import tkinter as tk
+        from ..strategy_ui import SimulationMenu, RESEARCH_START, RESEARCH_END
+        self.assertEqual((RESEARCH_START,RESEARCH_END),("2023-01-01","2026-12-01"))
+        menu = SimulationMenu(tk.Tcl())
+        cfg = menu.settings(Settings())
+        self.assertTrue(cfg.full_position and cfg.sync)
+        self.assertFalse(cfg.instant or cfg.guaranteed or cfg.unlimited or cfg.fast)
+        self.assertEqual((cfg.etf_slip,cfg.future_slip),(0,0))
+        self.assertGreater(min(cfg.etf_fee,cfg.open_fee,cfg.close_fee,cfg.today_fee),0)
+        menu.toggle()
+        self.assertTrue(all(v.get() for v in menu.flags))
+        menu.toggle()
+        self.assertEqual(menu.settings(Settings()),cfg)
+        self.market()
+        out = run_intents(self.root,fixtures.flags((10,"09:31",1)),self.policy,cfg)
+        fills = out["成交"]
+        self.assertGreater(fills.手续费.sum(),0)
+        self.assertEqual(fills.滑点成本.sum(),0)
+        self.assertTrue(fills.分钟.between("09:32","09:41").all())
+        self.assertEqual(out["机会窗口"].申请份.tolist(),[1200000])
+        self.assertEqual(out["机会窗口"].委托份.tolist(),[300000])
+
     def test_multiple_windows(self):
         self.market()
         data,_ = generate(self.root,self.day,self.day,Strategy(window=1))
@@ -86,6 +109,31 @@ class Windows(TestCase):
         r.load(out,prepare(self.root,out))
         self.assertEqual(len(r.times),480)
         self.assertEqual(len(r.cycles),1)
+        r.after = mock.Mock(return_value="queued")
+        r.pending_draw = None
+        r.zoom(mock.Mock(x=496,delta=120))
+        r.flush_draw()
+        self.assertEqual(len(r.times),312)
+        self.assertEqual(r.left,84)
+        from .. import trade_review
+        r.popup = None
+        with mock.patch.object(trade_review.tk,"Toplevel") as top, mock.patch.object(trade_review,"Review") as view:
+            r.expand()
+            top.return_value.state.assert_called_once_with("zoomed")
+            self.assertEqual((view.return_value.left,view.return_value.span),(84,312))
+            view.return_value.draw.assert_called_once()
+        r.begin_drag(mock.Mock(x=300))
+        r.pan(mock.Mock(x=2000))
+        r.flush_draw()
+        self.assertEqual(r.left,0)
+        r.pan(mock.Mock(x=-2000))
+        r.flush_draw()
+        self.assertEqual(r.left,168)
+        r.end_drag()
+        r.reset_view()
+        self.assertEqual(len(r.times),480)
+        self.assertEqual(r.left,0)
+        self.assertIsNone(r.span)
         self.assertAlmostEqual(r.cycles.净损益.iloc[0],out["每日"].净损益.sum())
         a,b,*_ = r.markers[0]
         r.hover(mock.Mock(x=a,y=b))

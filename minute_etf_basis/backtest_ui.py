@@ -11,7 +11,7 @@ from .backtest import Settings, export_results, run_backtest
 from .basis import PRODUCTS
 from .strategy import TRIGGERS, BatchStrategy, Strategy, run_intents
 from .strategy_runner import BATCH, available, run_saved
-from .strategy_ui import SimulationMenu, interval, Panel, PolicyForm, display, show, table
+from .strategy_ui import RESEARCH_START, RESEARCH_END, SimulationMenu, interval, Panel, PolicyForm, display, show, table
 from .plugins.forms import PluginForm, toolbar
 from .plugins.runner import generate_plugin, metadata
 from .signals import EXAMPLE, normalize_signals, write_signals, ratio
@@ -42,7 +42,7 @@ class BacktestPanel(Panel):
         self.result, self.inputs = {}, {}
         self.kind, self.data = None, pd.DataFrame()
         self.sync, self.fast = tk.BooleanVar(value=Settings().sync), tk.BooleanVar()
-        self.twap_at_close = tk.BooleanVar(value=True)
+        self.twap_at_close = tk.BooleanVar(value=False)
         self.roll_mode = tk.StringVar(value="独立")
         self.end = tk.StringVar()
         ttk.Style(self).configure("Run.Primary.TButton", padding=(17, 11),
@@ -126,7 +126,7 @@ class BacktestPanel(Panel):
         self.controls = [self.picker]
         self.labels = {}
         for i, (key, label, default) in enumerate((
-                ("product", "组合", "IF"), ("first", "起始日", ""), ("last", "结束日", ""),
+                ("product", "组合", "IF"), ("first", "起始日", RESEARCH_START), ("last", "结束日", RESEARCH_END),
                 ("window", "窗口（日）", "60"), ("entry", "低分位", "15"), ("exit", "高分位", "80"))):
             r, c = divmod(i, 3)
             var = self.config_vars[key] = tk.StringVar(value=default)
@@ -228,7 +228,7 @@ class BacktestPanel(Panel):
                                                                    sticky="w", pady=8)
         ttk.Checkbutton(page, text="TWAP 按各分钟收盘价成交，不另加滑点", variable=self.twap_at_close
                         ).grid(row=6, column=0, columnspan=4, sticky="w")
-        ttk.Label(page, text=dividends.STATUS+"。勾选时滑点仅用于 GPercent 和快速补单。费用与滑点按万分之填写。融券利息暂不计。",
+        ttk.Label(page, text=dividends.STATUS+"。默认开启「零滑点」，忽略上方滑点值。取消后按万分之计，勾选上项可单独免除 TWAP 滑点。融券利息暂不计。",
                   wraplength=510).grid(row=7, column=0, columnspan=4, sticky="w")
 
     def navigation(self):

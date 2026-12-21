@@ -23,6 +23,9 @@ from .signals import read_inputs, read_table, write_signals, ratio
 from .strategy import TRIGGERS, Strategy, generate, SNAPSHOT, snapshot, decide_at
 
 
+RESEARCH_START, RESEARCH_END = "2023-01-01", "2026-12-01"
+
+
 def display(key, value):
     if pd.isna(value):
         return "—"
@@ -75,10 +78,10 @@ def editor(parent, rows):
 class SimulationMenu:
     labels = ("零手续费", "零滑点", "无限流动性", "保证成交", "即时成交")
 
-    def __init__(self):
-        self.flags = [tk.BooleanVar() for _ in self.labels]
-        self.full = tk.BooleanVar()
-        self.title = tk.StringVar(value="模拟条件 ▾")
+    def __init__(self, master=None):
+        self.flags = [tk.BooleanVar(master, value=label=="零滑点") for label in self.labels]
+        self.full = tk.BooleanVar(master, value=True)
+        self.title = tk.StringVar(master, value="模拟条件 · 零滑点 ▾")
 
     def mount(self, bar, invalidate):
         button = ttk.Menubutton(bar, textvariable=self.title)
@@ -93,16 +96,22 @@ class SimulationMenu:
         full.pack(side="left")
         def changed(*_):
             n = sum(v.get() for v in self.flags)
-            self.title.set(f"模拟条件 {n}/5 ▾" if n else "模拟条件 ▾")
+            if n == 1:
+                label = next(k for k,v in zip(self.labels,self.flags) if v.get())
+                self.title.set(f"模拟条件 · {label} ▾")
+            else:
+                self.title.set(f"模拟条件 {n}/5 ▾" if n else "模拟条件 ▾")
             invalidate()
         for flag in [*self.flags, self.full]:
             flag.trace_add("write", changed)
         return [button, full]
 
     def toggle(self):
-        value = not all(v.get() for v in self.flags)
-        for flag in self.flags:
-            flag.set(value)
+        enable = not all(v.get() for v in self.flags)
+        if enable:
+            self.previous = [v.get() for v in self.flags]
+        for i,flag in enumerate(self.flags):
+            flag.set(True if enable else getattr(self, "previous", [False]*5)[i])
 
     def settings(self, cfg):
         free, slip, volume, fill, instant = [flag.get() for flag in self.flags]
@@ -311,7 +320,7 @@ class InitialPanel(Panel):
         self.form = form
         self.fields = editor(form, [
             (("pair", "组合", pairs), ("spot", "年化口径", ["指数", "ETF 折算"]), ("window", "窗口（日）", "60")),
-            (("first", "起始日", ""), ("last", "结束日", ""), ("entry", "开仓分位", "15")),
+            (("first", "起始日", RESEARCH_START), ("last", "结束日", RESEARCH_END), ("entry", "开仓分位", "15")),
             (("exit", "平仓分位", "80"), ("trigger","触发模式",list(TRIGGERS))),
         ])
         self.revision = 0
