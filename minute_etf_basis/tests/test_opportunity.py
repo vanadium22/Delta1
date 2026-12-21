@@ -48,6 +48,55 @@ class Windows(TestCase):
         self.assertEqual(out["机会窗口"].申请份.tolist(),[1200000])
         self.assertEqual(out["机会窗口"].委托份.tolist(),[300000])
 
+    def test_ignore_window_is_independent(self):
+        import tkinter as tk
+        from ..strategy_ui import SimulationMenu
+        from ..strategy import decide_at
+        from ..decision import Position
+        from ..trading.portfolio import Inventory
+        from ..trading.simulate import point
+        self.market()
+        menu = SimulationMenu(tk.Tcl())
+        normal = menu.settings(Settings())
+        self.assertFalse(menu.policy(self.policy).ignore_opportunity)
+        menu.flags[menu.labels.index("忽略交易机会窗口")].set(True)
+        p = menu.policy(self.policy)
+        self.assertTrue(p.ignore_opportunity)
+        self.assertEqual(menu.settings(Settings()),normal)
+        data = fixtures.flags((10,"09:32",1))
+        pos = Position(1200000,1200000,0)
+        single = decide_at(self.root,data.iloc[0],p,"IF2612",pos)
+        multi = point(self.root,data,p,Inventory(pos.base,pos.shares,{}),normal)
+        for decision in (single,multi):
+            self.assertEqual(decision.orders().数量.tolist(),[4,1200000])
+        for policy in (p,replace(p,follow="完全跟随")):
+            out = run_intents(self.root,data,policy,normal)
+            self.assertTrue(out["机会窗口"].empty)
+            self.assertEqual(out["指令"].数量.tolist(),[4,1200000])
+            self.assertTrue((out["成交"].分钟>"09:32").all())
+            self.assertGreater(out["成交"].手续费.sum(),0)
+            self.assertTrue(out["参数"].filter(regex="ignore_opportunity$").iloc[0].item())
+
+    def test_ideal_window_wait_and_risk(self):
+        import tkinter as tk
+        from ..strategy_ui import SimulationMenu
+        self.market()
+        menu = SimulationMenu(tk.Tcl())
+        menu.full.set(False)
+        menu.toggle()
+        cfg = menu.settings(Settings())
+        self.assertFalse(cfg.full_position)
+        p = menu.policy(replace(self.policy,lots=1))
+        data = fixtures.flags((10,"09:32",1),(10,"09:33",1))
+        out = run_intents(self.root,data,p,cfg)
+        self.assertEqual(out["成交"].分钟.unique().tolist(),["09:32","09:33"])
+        limited = run_intents(self.root,data,replace(p,ignore_opportunity=False),cfg)
+        self.assertEqual(limited["成交"].分钟.unique().tolist(),["09:32"])
+        for policy in (replace(p,no_open_days=10),replace(p,initial_shares=100)):
+            self.assertTrue(run_intents(self.root,data,policy,cfg)["成交"].empty)
+        menu.toggle()
+        self.assertFalse(menu.policy(self.policy).ignore_opportunity)
+
     def test_multiple_windows(self):
         self.market()
         data,_ = generate(self.root,self.day,self.day,Strategy(window=1))

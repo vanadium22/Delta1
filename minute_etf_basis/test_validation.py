@@ -348,7 +348,7 @@ class Audit(TestCase):
         from .execution import Order
         from .strategy_ui import SimulationMenu
         from unittest.mock import Mock
-        menu = Mock(flags=[Mock() for _ in range(5)])
+        menu = Mock(flags=[Mock() for _ in SimulationMenu.labels])
         menu.full.get.return_value = False
         for flag in menu.flags:
             flag.get.return_value = False
@@ -367,7 +367,7 @@ class Audit(TestCase):
         from .trade_review import prepare
         from .strategy_ui import SimulationMenu
         from unittest.mock import Mock
-        menu = Mock(flags=[Mock() for _ in range(5)])
+        menu = Mock(flags=[Mock() for _ in SimulationMenu.labels])
         for flag in menu.flags:
             flag.get.return_value = True
         menu.full.get.return_value = True
@@ -403,6 +403,7 @@ class Audit(TestCase):
                               last="2026-12-10", entry="15", exit="80").items()}
         panel.inputs = {k: field(str(getattr(Settings(), k)*scale)) for k, _, scale in PARAMETERS}
         panel.simulation.settings.side_effect = lambda cfg: cfg
+        panel.simulation.policy.side_effect = lambda policy: policy
         panel.policy.values.return_value = Policy()
         panel.root_path.return_value = self.root
         with patch(__package__+".backtest_ui.show"):

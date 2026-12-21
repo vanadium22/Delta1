@@ -13,7 +13,8 @@ class Opportunities:
         self.policy = policy
         self.records = records
         self.next_start = 0
-        if policy.opportunity_minutes:
+        self.enabled = bool(policy.opportunity_minutes) and not policy.ignore_opportunity
+        if self.enabled:
             self.volume = bars[f"volume_sum_{policy.volume_days}"].to_numpy()
 
     def busy(self, minute, instant):
@@ -24,7 +25,7 @@ class Opportunities:
         rows = decision.rows
         p = self.policy
         spot = next((r for r in rows if r[2] in ETF), None)
-        if not spot or not p.opportunity_minutes:
+        if not spot or not self.enabled:
             return decision
         start = min(TIMES.index(r[5]) for r in rows)
         if start < self.next_start:

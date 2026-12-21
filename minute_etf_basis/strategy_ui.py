@@ -76,7 +76,7 @@ def editor(parent, rows):
 
 
 class SimulationMenu:
-    labels = ("零手续费", "零滑点", "无限流动性", "保证成交", "即时成交")
+    labels = ("零手续费", "零滑点", "无限流动性", "保证成交", "即时成交", "忽略交易机会窗口")
 
     def __init__(self, master=None):
         self.flags = [tk.BooleanVar(master, value=label=="零滑点") for label in self.labels]
@@ -100,7 +100,7 @@ class SimulationMenu:
                 label = next(k for k,v in zip(self.labels,self.flags) if v.get())
                 self.title.set(f"模拟条件 · {label} ▾")
             else:
-                self.title.set(f"模拟条件 {n}/5 ▾" if n else "模拟条件 ▾")
+                self.title.set(f"模拟条件 {n}/{len(self.flags)} ▾" if n else "模拟条件 ▾")
             invalidate()
         for flag in [*self.flags, self.full]:
             flag.trace_add("write", changed)
@@ -111,10 +111,13 @@ class SimulationMenu:
         if enable:
             self.previous = [v.get() for v in self.flags]
         for i,flag in enumerate(self.flags):
-            flag.set(True if enable else getattr(self, "previous", [False]*5)[i])
+            flag.set(True if enable else getattr(self, "previous", [False]*len(self.flags))[i])
+
+    def policy(self, policy):
+        return replace(policy, ignore_opportunity=self.flags[-1].get())
 
     def settings(self, cfg):
-        free, slip, volume, fill, instant = [flag.get() for flag in self.flags]
+        free, slip, volume, fill, instant = [flag.get() for flag in self.flags[:5]]
         if free:
             cfg = replace(cfg, etf_fee=0., open_fee=0., close_fee=0., today_fee=0.)
         if slip:
@@ -566,7 +569,7 @@ class TradePanel(Panel):
         contract, pos = snapshot(frame)
         rows = self.rows.loc[[self.minute.get()]]
         row = rows.iloc[0]
-        root, policy, revision = self.root_path(), self.policy.values(), self.revision
+        root, policy, revision = self.root_path(), self.simulation.policy(self.policy.values()), self.revision
 
         def ready(decision):
             if revision != self.revision:

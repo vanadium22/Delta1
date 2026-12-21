@@ -13,13 +13,13 @@
   "desktop_backtest_defaults": {
     "first": "2023-01-01", "last": "2026-12-01",
     "full_position": true, "algorithm": "TWAP", "fees": true, "slippage": false,
-    "unlimited": false, "guaranteed": false, "instant": false
+    "unlimited": false, "guaranteed": false, "instant": false, "ignore_opportunity": false
   },
   "percentile_trigger": "成交确认",
   "discount_benchmark": "far-03-index-daily-v2",
   "manual_replay": "continuous-with-holdout",
   "model_feedback": "training-only",
-  "simulation_menu": ["零手续费","零滑点","无限流动性","保证成交","即时成交","一键理想化","满仓交易"],
+  "simulation_menu": ["零手续费","零滑点","无限流动性","保证成交","即时成交","忽略交易机会窗口","一键理想化","满仓交易"],
   "front_autonomous": "CodeBuddy API",
   "front_request_diagnostics": true,
   "historical_benchmark_display": true,

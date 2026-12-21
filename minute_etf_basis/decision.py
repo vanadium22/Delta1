@@ -48,6 +48,7 @@ class Policy:
     daily_ratio: float = 0.
     opportunity_minutes: int | None = 10  # None only for replay of frozen pre-window policies
     volume_days: int = 30
+    ignore_opportunity: bool = False
 
     def __post_init__(self):
         if self.opportunity_minutes is not None and (

@@ -242,6 +242,26 @@ class Simulation(TestCase):
         instructions.to_excel(path, index=False)
         pd.testing.assert_frame_equal(read_inputs([path])[1], instructions)
 
+    def test_return_preserves_result_and_inputs(self):
+        result = {"每日":pd.DataFrame({"日期":["2026-12-10"]})}
+        panel = Mock(result=result,kind="初步信号",pages={"输入":Mock()})
+        panel.body.pack_slaves.return_value = [panel.chart]
+        panel.nav.selection.return_value = ("输入",)
+        panel.nav.item.return_value = "信号导入"
+        panel.select.side_effect = lambda: BacktestPanel.select(panel)
+        BacktestPanel.return_to_settings(panel)
+        panel.nav.item.assert_any_call("回测设置",open=True)
+        panel.nav.selection_set.assert_called_once_with("输入")
+        panel.nav.see.assert_called_once_with("输入")
+        panel.pages["输入"].pack.assert_called_once()
+        panel.chart.pack_forget.assert_called_once()
+        panel.choose.assert_not_called()
+        panel.picker.set.assert_not_called()
+        panel.policy.switch.assert_not_called()
+        self.assertIs(panel.result,result)
+        BacktestPanel.invalidate(panel)
+        self.assertFalse(panel.result)
+
     def test_navigation_by_mode(self):
         panel = Mock()
         panel.nav.get_children.return_value = ()

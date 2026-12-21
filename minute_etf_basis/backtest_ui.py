@@ -56,6 +56,9 @@ class BacktestPanel(Panel):
         self.notice.set("选择本地策略自动生成或复用初步信号，也可导入五列初步信号或九列 v1 指令。")
         side = ttk.Frame(self)
         side.pack(side="left", fill="y", padx=(0, 10))
+        home = ttk.Button(side, text="返回回测设置", command=self.return_to_settings)
+        home.pack(fill="x", pady=(0,5))
+        self.buttons.append(home)
         self.nav = ttk.Treeview(side, show="tree", selectmode="browse", height=8)
         self.nav.column("#0", width=154, stretch=False)
         scroll = ttk.Scrollbar(side, command=self.nav.yview)
@@ -248,6 +251,14 @@ class BacktestPanel(Panel):
                     self.nav.insert(group, "end", iid=key, text=label)
         self.nav.selection_set("净值" if self.result else "输入")
 
+    def return_to_settings(self):
+        # Navigation only. Calling choose() here would reset inputs and results.
+        self.nav.item("回测设置", open=True)
+        self.nav.selection_set("输入")
+        self.nav.focus("输入")
+        self.nav.see("输入")
+        self.select()
+
     def toggle_group(self, event):
         group = self.nav.identify_row(event.y)
         if group in GROUPS:
@@ -314,7 +325,7 @@ class BacktestPanel(Panel):
         self.end.set("")
         show(self.preview, data)
         self.notice.set("已载入。请核对回测参数和费用。预览前 2,000 行。"
-                        + ("指令固定数量，满仓交易不改写指令，即时按指令起始分钟。" if kind == "指令" else "持仓按模拟成交动态更新。"))
+                        + ("指令数量固定，满仓和忽略机会窗口不改写指令，即时按指令起始分钟。" if kind == "指令" else "持仓按模拟成交动态更新。"))
         self.navigation()
         self.enable()
         self.master.select(self)
@@ -331,7 +342,7 @@ class BacktestPanel(Panel):
     def run(self):
         joint = self.kind == "初步信号"
         name = self.picker.get()
-        policy = self.policy.values() if joint else None
+        policy = self.simulation.policy(self.policy.values()) if joint else None
         if name:
             v = {k: field.get().strip() for k, field in self.config_vars.items()}
             if metadata(name):
