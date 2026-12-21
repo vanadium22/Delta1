@@ -51,7 +51,7 @@ class Audit(TestCase):
         data.loc[times == "10:02", "etf_volume_shares"] = 300000
         data.loc[times == "15:00", ["future_close", "etf_close"]] = [4000., 4.01]
         save_month(self.root, [data])
-        result = run_intents(self.root, flags((10, "10:00", 1)), Policy(lots=1, open_minutes=2), Settings(sync=False))
+        result = run_intents(self.root, flags((10, "10:00", 1)), Policy(opportunity_minutes=None, lots=1, open_minutes=2), Settings(sync=False))
         self.assertEqual(result["成交"][["分钟", "数量"]].values.tolist(),
                          [["10:01", 150000], ["10:02", 1], ["10:02", 99000]])
         self.assertEqual(result["订单"].撤销.tolist(), [0, 51000])
@@ -102,7 +102,7 @@ class Audit(TestCase):
         def plan():
             save_month(self.root, [history, base])
             return run_strategy(self.root, "2026-12-10", "2026-12-10",
-                                Strategy(window=1), Policy(lots=1))["指令"].head(2)
+                                Strategy(window=1), Policy(opportunity_minutes=None, lots=1))["指令"].head(2)
         before = plan()
         self.assertEqual(before.开始.tolist(), ["09:32"]*2)
         base.loc[base.minute_end.dt.hour.ge(13), ["index_annualized_pct", "etf_volume_shares",
@@ -114,7 +114,7 @@ class Audit(TestCase):
         data = flags((10, "10:00", 1), (10, "10:01", 1), (10, "10:03", 0),
                      (11, "09:31", np.nan), (11, "09:32", 0))
         cfg = Settings(sync=False, etf_limit=.01, share_unit=100, quota=100000000)
-        out = run_intents(self.root, data, Policy(lots=2, initial_shares=300000,
+        out = run_intents(self.root, data, Policy(opportunity_minutes=None, lots=2, initial_shares=300000,
                                                    open_minutes=2, close_minutes=2), cfg)
         self.assertEqual(out["决策"].处理.tolist()[1:4], ["已有在途订单", "窗口结束，期货配平", "ETF 日内反向，两腿作废"])
         self.assertEqual(out["指令"].数量.tolist(), [1, 300000, 1, 20000])
@@ -134,7 +134,7 @@ class Audit(TestCase):
         replay = run_backtest(export_results(out, self.root)/"指令.csv", self.root, cfg)
         for key in ("每日", "成交", "持仓", "订单", "指令"):
             pd.testing.assert_frame_equal(out[key], replay[key])
-        solo = run_intents(self.root, data.iloc[[0, 3, 4]], Policy(lots=1, open_minutes=1, close_minutes=1),
+        solo = run_intents(self.root, data.iloc[[0, 3, 4]], Policy(opportunity_minutes=None, lots=1, open_minutes=1, close_minutes=1),
                            Settings(sync=False, etf_limit=0))
         self.assertEqual(solo["指令"].数量.tolist(), [1, 300000, 1])
         self.assertEqual(solo["组合"].期货手数.tolist(), [0, 0])
@@ -145,7 +145,7 @@ class Audit(TestCase):
             frame["etf_volume_shares"] = 100000000
         save_month(self.root, frames)
         out = run_intents(self.root, flags((10, "10:00", 1), (11, "10:00", 0)),
-                          Policy(lots=50, reduce=.29, open_minutes=1))
+                          Policy(opportunity_minutes=None, lots=50, reduce=.29, open_minutes=1))
         # 50 * 29% = 14.5, nearest with ties up.
         self.assertEqual(out["指令"].数量.tolist(), [50, 15000000, 15, 4500000])
 
@@ -176,7 +176,7 @@ class Audit(TestCase):
     def test_07_forced_exit_reserves_pending_and_calendar_gap(self):
         save_month(self.root, [session(16, 15), session(17, 16)])
         events = flags((16, "10:00", 1), (17, "14:28", 0))
-        out = run_intents(self.root, events, Policy(no_open_days=1, lots=2, reduce=.5, open_minutes=2, close_minutes=3))
+        out = run_intents(self.root, events, Policy(opportunity_minutes=None, no_open_days=1, lots=2, reduce=.5, open_minutes=2, close_minutes=3))
         self.assertEqual(out["指令"].开始.tolist()[-4:], ["14:29"]*2 + ["14:30"]*2)
         self.assertEqual(out["指令"].数量.tolist()[-4:], [1, 300000, 1, 300000])
         self.assertIn("扣除在途", out["决策"].处理.iloc[-1])
@@ -243,10 +243,10 @@ class Audit(TestCase):
             self.assertFalse(hit)
             self.assertEqual(data.信号.dropna().tolist(), expected)
             with patch(__package__+".strategy_runner._generate", side_effect=AssertionError):
-                result = run_saved(*args, Policy(lots=1), Settings())
+                result = run_saved(*args, Policy(opportunity_minutes=None, lots=1), Settings())
                 self.assertTrue(result["参数"].已复用.iloc[0])
                 self.assertEqual(result["指令"].数量.iloc[0], 1)
-                again = run_saved(*args, Policy(lots=2), Settings())
+                again = run_saved(*args, Policy(opportunity_minutes=None, lots=2), Settings())
                 self.assertEqual(again["指令"].数量.iloc[0], 2)
             path = self.root/".minute_etf_basis"/"signals"/name/(key+".csv")
             path.write_text("broken")
@@ -283,15 +283,15 @@ class Audit(TestCase):
         data = flags((14, "10:00", 1), (15, "15:00", np.nan))
         calendar = self.root/".minute_etf_basis"/"next_session.json"
         calendar.write_text("{}", encoding="utf8")
-        unknown = run_intents(self.root, data, Policy(lots=1, no_open_days=1))
+        unknown = run_intents(self.root, data, Policy(opportunity_minutes=None, lots=1, no_open_days=1))
         self.assertIn("无日历", unknown["组合"].下个交易日.iloc[-1])
         self.assertEqual(unknown["组合"].期货手数.iloc[-1], 1)
         calendar.write_text('{"2026-12-15":"2026-12-18","2026-12-21":"2026-12-22","2026-12-22":"2026-12-23"}', encoding="utf8")
-        known = run_intents(self.root, data, Policy(lots=1, no_open_days=1))
+        known = run_intents(self.root, data, Policy(opportunity_minutes=None, lots=1, no_open_days=1))
         self.assertEqual(known["指令"].开始.tolist()[-2:], ["14:30", "14:30"])
         self.assertEqual(known["组合"].期货手数.iloc[-1], 0)
         save_month(self.root, [session(18, 15), session(21, 18)])
-        rolled = run_intents(self.root, flags((14, "10:00", 1), (21, "09:31", -1)), Policy(lots=1, no_open_days=1))
+        rolled = run_intents(self.root, flags((14, "10:00", 1), (21, "09:31", -1)), Policy(opportunity_minutes=None, lots=1, no_open_days=1))
         self.assertEqual(rolled["组合"].期货手数.tolist(), [1, 0, 0, -1])
         self.assertEqual(rolled["组合"].ETF偏离.tolist(), [-300000, 0, 0, 300000])
         codes = rolled["成交"].实际标的
@@ -306,7 +306,7 @@ class Audit(TestCase):
         save_month(self.root,[past,today])
         config = Strategy(window=1)
         day = "2026-12-10"
-        policy = Policy(initial_shares=3000000,lots=3,open_minutes=1)
+        policy = Policy(opportunity_minutes=None, initial_shares=3000000,lots=3,open_minutes=1)
         cfg = Settings(instant=True,etf_limit=1.)
         def run(mode):
             return run_saved(self.root,"01_指数低分位开多",day,day,
@@ -334,7 +334,7 @@ class Audit(TestCase):
         today.loc[today.minute_end.dt.strftime("%H:%M").eq("09:31"),"index_annualized_pct"]=-20.
         save_month(self.root,[past,today])
         day = "2026-12-10"
-        policy = Policy(lots=2,open_minutes=4)
+        policy = Policy(opportunity_minutes=None, lots=2,open_minutes=4)
         out = run_strategy(self.root,day,day,Strategy(window=1),policy,Settings(instant=True))
         self.assertTrue(out["订单"].empty)
         save_month(self.root,[today.assign(index_annualized_pct=-20.)])
@@ -376,7 +376,7 @@ class Audit(TestCase):
         save_month(self.root,[session(10,9).assign(etf_volume_shares=0.,index_annualized_pct=-8.),
                               session(11,10).assign(etf_volume_shares=0.,index_annualized_pct=-2.)])
         for data in (rows,rows.assign(目标仓位=[.25,0.])):
-            out = run_intents(self.root,data,Policy(initial_shares=1200000,fraction=.25,reduce=.25),cfg)
+            out = run_intents(self.root,data,Policy(opportunity_minutes=None, initial_shares=1200000,fraction=.25,reduce=.25),cfg)
             fills = out["成交"]
             self.assertEqual(fills.分钟.tolist(),["10:00"]*2+["10:02"]*2)
             self.assertEqual(fills.数量.tolist(),[4,1200000]*2)
@@ -419,13 +419,13 @@ class Audit(TestCase):
         from .decision import Position
         save_month(self.root, [session(d, d-1) for d in (15,16,17,18)])
         data = flags((15, "10:00", 1), (16, "10:00", 1), (17, "15:00", np.nan), (18, "10:00", -1))
-        out = run_intents(self.root, data, Policy(lots=1, add=True))
+        out = run_intents(self.root, data, Policy(opportunity_minutes=None, lots=1, add=True))
         self.assertEqual(out["组合"].临期阶段.tolist(), ["正常","T-2","T-1","到期日"])
         self.assertEqual(out["组合"].临期禁开.tolist(), [False,True,True,True])
         self.assertEqual(out["组合"].期货手数.tolist(), [1,1,0,0])
         self.assertEqual(out["指令"].开始.tolist(), ["10:01"]*2+["14:30"]*2)
         self.assertFalse(run_intents(self.root, data.iloc[1:])["指令"].shape[0])
-        custom = Policy(lots=1, force_days=2, force_time="13:01")
+        custom = Policy(opportunity_minutes=None, lots=1, force_days=2, force_time="13:01")
         changed = run_intents(self.root, data, custom)
         self.assertEqual(changed["指令"].开始.tolist()[-2:], ["13:01"]*2)
         self.assertEqual(changed["组合"].期货手数.tolist(), [1,0,0,0])
@@ -445,17 +445,17 @@ class Audit(TestCase):
         save_month(self.root, [session(d, d-1) for d in (15,16,17,18)])
         with self.assertRaisesRegex(ValueError, "到期未清.*1 手.*0/1"):
             run_intents(self.root, flags((15,"10:00",1),(18,"10:00",np.nan)),
-                        Policy(lots=1, close_algo="GPercent", close_rate=0))
+                        Policy(opportunity_minutes=None, lots=1, close_algo="GPercent", close_rate=0))
         for mode, signal, side in [("只买基差",-1,"卖开"),("只卖基差",1,"买开")]:
             events = flags((15,"09:31",-signal),(15,"10:00",signal),(16,"10:00",-signal))
-            result = run_intents(self.root, events, Policy(min_ratio=int(signal < 0), max_ratio=1+int(signal < 0), lots=1))
+            result = run_intents(self.root, events, Policy(opportunity_minutes=None, min_ratio=int(signal < 0), max_ratio=1+int(signal < 0), lots=1))
             self.assertEqual(result["指令"].方向.iloc[0], side)
             self.assertEqual(result["组合"].期货手数.tolist(),[signal,0])
             self.assertIn("拦截反向", result["决策"].处理.iloc[0])
 
     def test_15_nonconsecutive_dates(self):
         save_month(self.root, [session(11,10),session(14,11),session(18,14)])
-        result = run_intents(self.root, flags((11,"10:00",1),(18,"10:00",np.nan)))
+        result = run_intents(self.root, flags((11,"10:00",1),(18,"10:00",np.nan)), Policy(opportunity_minutes=None))
         self.assertEqual(result["组合"].临期阶段.tolist(), ["T-2","T-1","到期日"])
         self.assertTrue(result["指令"].empty)
         save_month(self.root, [session(21,18)])
@@ -484,7 +484,7 @@ class Audit(TestCase):
             save_month(self.root, frames)
             conf = BatchStrategy(product, 1, 15, 80,
                                  "10:00", "10:03")
-            policy = Policy(initial_shares=1600022, min_ratio=int(sign < 0), max_ratio=1+int(sign < 0), fraction=.25, reduce=.5, open_minutes=1,
+            policy = Policy(opportunity_minutes=None, initial_shares=1600022, min_ratio=int(sign < 0), max_ratio=1+int(sign < 0), fraction=.25, reduce=.5, open_minutes=1,
                             close_minutes=1, initial_cash=100000000)
             result = run_saved(self.root, name, "2026-12-10", "2026-12-11", conf, policy, Settings())
             orders = result["指令"]
@@ -501,7 +501,7 @@ class Audit(TestCase):
 
     def test_17_no_fast_open_after_cutoff(self):
         save_month(self.root, [session(10,9)])
-        policy = Policy(initial_shares=1200000, batch_by_base=True, fraction=.5, add=True,
+        policy = Policy(opportunity_minutes=None, initial_shares=1200000, batch_by_base=True, fraction=.5, add=True,
                         open_start="10:00", open_end="10:00")
         result = run_intents(self.root, flags((10,"09:58",1),(10,"09:59",1),(10,"10:00",1)),
                              policy, Settings(sync=False, fast=True,etf_limit=.1))
@@ -524,7 +524,7 @@ class Audit(TestCase):
         save_month(self.root, [session(10,9), session(11,10)])
         for change in (0, -1):
             data = flags((10,"10:00",1), (10,"10:01",1), (10,"10:02",change), (11,"09:31",np.nan))
-            out = run_intents(self.root, data, Policy(lots=8, open_minutes=4, initial_cash=12345678),
+            out = run_intents(self.root, data, Policy(opportunity_minutes=None, lots=8, open_minutes=4, initial_cash=12345678),
                               Settings(sync=False, etf_limit=.1, fast=True))
             orders = out["订单"]
             self.assertEqual(orders.成交.tolist(), [4,200000,3])
@@ -544,7 +544,7 @@ class Audit(TestCase):
     def test_20_cancel_and_top_up_missing_futures(self):
         save_month(self.root, [session(10,9)])
         out = run_intents(self.root, flags((10,"10:00",-1), (10,"10:01",0)),
-                          Policy(lots=4, open_algo="GPercent", open_rate=.6, balance_rate=.01),
+                          Policy(opportunity_minutes=None, lots=4, open_algo="GPercent", open_rate=.6, balance_rate=.01),
                           Settings(sync=False))
         self.assertEqual(out["订单"].成交.tolist(), [4,600000,2])
         self.assertEqual(out["组合"].期货手数.tolist(), [-2])
@@ -553,7 +553,7 @@ class Audit(TestCase):
         frame["future_volume"] = 2.
         save_month(self.root, [frame])
         out = run_intents(self.root, flags((10,"10:00",-1),(10,"10:01",0)),
-                          Policy(lots=8, open_algo="GPercent", open_rate=.9, balance_rate=.5), Settings(sync=False))
+                          Policy(opportunity_minutes=None, lots=8, open_algo="GPercent", open_rate=.9, balance_rate=.5), Settings(sync=False))
         self.assertEqual(out["订单"].成交.tolist(), [1,900000,2])
         self.assertEqual(out["组合"].期货手数.tolist(), [-3])
 
@@ -561,7 +561,7 @@ class Audit(TestCase):
         save_month(self.root, [session(10,9)])
         data = flags((10,"10:00",1), (10,"10:03",1), (10,"10:06",1))
         for lower, upper, lots in ((1,1,0),(.5,1.5,2),(0,2,3)):
-            out = run_intents(self.root, data, Policy(initial_shares=1200022, min_ratio=lower,
+            out = run_intents(self.root, data, Policy(opportunity_minutes=None, initial_shares=1200022, min_ratio=lower,
                                                       max_ratio=upper, lots=1, open_minutes=1))
             self.assertEqual(out["组合"].期货手数.iloc[0], lots)
             self.assertEqual(out["组合"].ETF实仓.iloc[0], 1200022-300000*lots)
@@ -572,7 +572,7 @@ class Audit(TestCase):
     def test_22_pending_close_cancelled_on_reentry(self):
         save_month(self.root, [session(10,9), session(11,10)])
         data = flags((10,"10:00",1), (11,"10:00",0), (11,"10:01",1))
-        out = run_intents(self.root, data, Policy(lots=4, open_minutes=4, close_minutes=4))
+        out = run_intents(self.root, data, Policy(opportunity_minutes=None, lots=4, open_minutes=4, close_minutes=4))
         self.assertEqual(out["订单"].成交.tolist(), [4,1200000,1,300000])
         self.assertEqual(out["订单"].撤单分钟.tolist()[-2:], ["10:01","10:01"])
         self.assertEqual(out["组合"].期货手数.tolist(), [4,3])
@@ -587,7 +587,7 @@ class Audit(TestCase):
         frames[2]["index_annualized_pct"] = 241-frames[2]["index_annualized_pct"]
         save_month(self.root, frames)
         config = BatchStrategy("IF", 1, 15, 80, "09:32", "09:32")
-        policy = Policy(initial_shares=1200000, fraction=.25, reduce=1, open_minutes=1, close_minutes=1)
+        policy = Policy(opportunity_minutes=None, initial_shares=1200000, fraction=.25, reduce=1, open_minutes=1, close_minutes=1)
         args = (self.root, next(iter(BATCH)), "2026-12-09", "2026-12-11", config, policy, Settings())
         out = run_saved(*args)
         self.assertEqual(out["组合"].期货手数.tolist(), [1,0,1])
@@ -609,7 +609,7 @@ class Audit(TestCase):
         save_month(self.root, frames)
         cfg = Settings(sync=False, etf_limit=1., share_unit=100)
         out = run_intents(self.root, flags((15,"10:00",1),(18,"09:31",np.nan)),
-                          Policy(lots=1, close_minutes=2), cfg)
+                          Policy(opportunity_minutes=None, lots=1, close_minutes=2), cfg)
         self.assertEqual(out["组合"].ETF偏离.tolist(), [-300000,-300000,-157300,0])
         self.assertEqual(out["组合"].期货手数.tolist(), [1,1,0,0])
         last = out["订单"].tail(2)

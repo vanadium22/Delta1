@@ -46,8 +46,15 @@ class Policy:
     cooldown: int = 0
     daily_count: int = 0
     daily_ratio: float = 0.
+    opportunity_minutes: int | None = 10  # None only for replay of frozen pre-window policies
+    volume_days: int = 30
 
     def __post_init__(self):
+        if self.opportunity_minutes is not None and (
+                type(self.opportunity_minutes) is not int or not 1 <= self.opportunity_minutes <= 240):
+            raise ValueError("交易机会窗口须为 1–240 个交易分钟")
+        if type(self.volume_days) is not int or not 1 <= self.volume_days <= 3000:
+            raise ValueError("同期历史窗口须为 1–3000 个交易日")
         if (self.follow not in ("完全跟随", "有限跟随", "完全不跟随")
                 or self.reversal not in ("按比例", "先全平", "直接反转")
                 or self.roll not in ("同步", "先平后开", "先开后平", "独立")):
@@ -167,7 +174,7 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
             return Decision(reason="不在开仓时段")
         if restricted:
             return Decision(reason="临期禁止开仓或加仓")
-        if direction and not policy.add:
+        if direction and not policy.add and target_lots is None:
             return Decision(reason="已有同向仓位")
         if any(pd.isna(v) or not 0 < v < float("inf") for v in (index_price, etf_price)):
             return Decision(reason="缺指数或 ETF 价格")

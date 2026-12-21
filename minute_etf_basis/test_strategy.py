@@ -113,7 +113,7 @@ class Simulation(TestCase):
 
     def test_signal_to_fills_and_expiry(self):
         result = run_strategy(self.root, "2026-12-14", "2026-12-18", Strategy(window=2),
-                              Policy(no_open_days=1, lots=1, open_minutes=1, close_minutes=1))
+                              Policy(opportunity_minutes=None, no_open_days=1, lots=1, open_minutes=1, close_minutes=1))
         orders = result["指令"]
         self.assertEqual(orders.数量.tolist(), [1,240000,1,240000])
         self.assertEqual(orders.开始.tolist(), ["09:32","09:32","14:30","14:30"])
@@ -135,7 +135,7 @@ class Simulation(TestCase):
 
     def test_remainder_and_no_etf_short_when_liquidity_is_low(self):
         result = run_strategy(self.root, "2026-12-16", "2026-12-17", Strategy(window=2),
-                              Policy(no_open_days=1, initial_shares=240000, lots=10, open_minutes=1,
+                              Policy(opportunity_minutes=None, no_open_days=1, initial_shares=240000, lots=10, open_minutes=1,
                                      close_minutes=1), Settings(sync=False, etf_limit=.01))
         self.assertEqual(result["订单"].数量.tolist(), [1,240000,1,10000])
         self.assertEqual(result["订单"].成交.tolist(), [1,10000,1,10000])
@@ -145,7 +145,7 @@ class Simulation(TestCase):
 
     def test_incomplete_exit_is_disclosed_not_fabricated(self):
         result = run_strategy(self.root, "2026-12-16", "2026-12-17", Strategy(window=2),
-                              Policy(no_open_days=1, lots=1, open_minutes=1, close_minutes=1, close_algo="GPercent",
+                              Policy(opportunity_minutes=None, no_open_days=1, lots=1, open_minutes=1, close_minutes=1, close_algo="GPercent",
                                      close_rate=0), Settings(etf_limit=.33))
         self.assertTrue(result["组合"].临期未清.iloc[-1])
         self.assertEqual(result["组合"].ETF偏离.iloc[-1], -240000)
@@ -155,7 +155,7 @@ class Simulation(TestCase):
 
     def test_gpercent_and_null_prior_no_trade(self):
         result = run_strategy(self.root, "2026-12-16", "2026-12-17", Strategy(window=2),
-                              Policy(no_open_days=1, lots=1, open_algo="GPercent", open_rate=.5, close_minutes=1))
+                              Policy(opportunity_minutes=None, no_open_days=1, lots=1, open_algo="GPercent", open_rate=.5, close_minutes=1))
         self.assertEqual(result["订单"].算法.tolist(), ["GPercent","GPercent","TWAP","TWAP"])
         self.assertEqual(result["订单"].成交.tolist(), [1,240000,1,240000])
         self.assertEqual(result["初步信号"].信号.dropna().tolist(), [1.,0.,1.])
@@ -188,13 +188,13 @@ class Simulation(TestCase):
         with self.assertRaises(ValueError):
             read_inputs([path, EXAMPLE])
         with patch(__package__+".strategy.intentions", side_effect=AssertionError):
-            result = run_intents(self.root, imported, Policy(no_open_days=1, lots=1, open_minutes=1, close_minutes=1))
+            result = run_intents(self.root, imported, Policy(opportunity_minutes=None, no_open_days=1, lots=1, open_minutes=1, close_minutes=1))
         self.assertEqual(result["指令"].数量.tolist(), [1, 240000, 1, 240000])
         self.assertNotIn("分位", result)
 
     def test_sparse_intents_keep_session_feedback(self):
         data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))
-        policy = Policy(no_open_days=1, initial_shares=240000, lots=1, open_minutes=1, close_minutes=1)
+        policy = Policy(opportunity_minutes=None, no_open_days=1, initial_shares=240000, lots=1, open_minutes=1, close_minutes=1)
         result = run_intents(self.root, data.iloc[:1], policy, Settings(sync=False, etf_limit=.01), through="2026-12-17")
         self.assertEqual(result["组合"].ETF实仓.tolist(), [230000, 240000])
         self.assertEqual(result["指令"].数量.tolist(), [1, 240000, 1, 10000])
@@ -205,13 +205,13 @@ class Simulation(TestCase):
         data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))
         row = data.iloc[0]
         frame = pd.DataFrame([["IF2612", 240000, 240000, 0, 0, 0]], columns=SNAPSHOT)
-        decision = decide_at(self.root, row, Policy(no_open_days=1, lots=1), *snapshot(frame))
+        decision = decide_at(self.root, row, Policy(opportunity_minutes=None, no_open_days=1, lots=1), *snapshot(frame))
         self.assertEqual(decision.orders().数量.tolist(), [1, 240000])
         frame["在途"] = 1
-        self.assertTrue(decide_at(self.root, row, Policy(), *snapshot(frame)).orders().empty)
+        self.assertTrue(decide_at(self.root, row, Policy(opportunity_minutes=None), *snapshot(frame)).orders().empty)
         frame["实际合约"] = "IF2701"
         with self.assertRaisesRegex(ValueError, "不符"):
-            decide_at(self.root, row, Policy(), *snapshot(frame))
+            decide_at(self.root, row, Policy(opportunity_minutes=None), *snapshot(frame))
 
     def test_reject_bad_intents(self):
         data, _ = generate(self.root, "2026-12-16", "2026-12-16", Strategy(window=2))

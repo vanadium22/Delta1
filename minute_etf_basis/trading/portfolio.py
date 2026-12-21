@@ -153,7 +153,7 @@ def targets(p, pos, events, unit):
 
 
 def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile, group=1,
-         blocked=(), urgent=(), reserved=(), cfg=Settings(), repair=False, allowed=(), unavailable=()):
+         blocked=(), urgent=(), reserved=(), cfg=Settings(), repair=False, allowed=(), unavailable=(), goal=None):
     etf = PRODUCTS[product][1][:6]
     before = {c: n for c, n in pos.lots.items() if n}
     start = 0 if minute is None else TIMES.index(minute)+int(not cfg.instant)
@@ -207,6 +207,8 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
                 continue
             after[code] = held+sign*qty
             need -= qty
+    elif goal is not None:
+        after = goal.copy()
     else:
         if cfg.full_position:
             events = full_targets(p, pos, events, unit)
@@ -225,7 +227,7 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
         if any(c in blocked or (allowed and c not in allowed) for c, d in additions):
             return Decision(reason="临期禁开或日历不足")
         if not repair and (not p.open_start <= TIMES[start] <= p.open_end or
-                           not p.add and any(before.get(c, 0)*d > 0 for c, d in additions)):
+                           goal is None and not p.add and any(before.get(c, 0)*d > 0 for c, d in additions)):
             return Decision(reason="不在开仓时段或禁止加仓")
         if p.forbid_mixed and min(after.values()) < 0 < max(after.values()):
             return Decision(reason="禁止多空并存")

@@ -7,7 +7,8 @@ import pandas as pd
 from ..utilization import share_usage
 from ..backtest import Book, market_days, results
 from ..basis import PRODUCTS
-from ..execution import MULTIPLIER, Settings, schedule
+from ..execution import MULTIPLIER, Settings
+from ..opportunity import Opportunities
 from ..liquidity import history_start, volume_profile
 from ..research import read_minutes
 from ..signals import COLUMNS, TIMES, normalize_signals
@@ -15,9 +16,9 @@ from ..strategy import restrictions, session_calendar, force_minute
 from .portfolio import Inventory, clean, next_stage, plan
 
 
-def history(root, product, first, last):
-    raw = read_minutes(root, product, history_start(date.fromisoformat(first)), last)
-    front = volume_profile(raw.loc[raw.series.eq(product+"00")].sort_values("minute_end"))
+def history(root, product, first, last, volume_days=30):
+    raw = read_minutes(root, product, history_start(date.fromisoformat(first), volume_days), last)
+    front = volume_profile(raw.loc[raw.series.eq(product+"00")].sort_values("minute_end"), volume_days)
     calendar = session_calendar(root, front, product, date.fromisoformat(last))
     return front, calendar, raw.loc[raw.trade_date.ge(first)]
 
@@ -43,7 +44,7 @@ def permissions(events, mapping):
 
 def point(root, rows, p, pos, cfg=Settings()):
     day, t, product = rows.日期.iloc[0], rows.时间.iloc[0], rows.期货.iloc[0][:2]
-    front, calendar, data = history(root, product, day, day)
+    front, calendar, data = history(root, product, day, day, p.volume_days)
     bars = data.loc[data.minute_end.dt.strftime("%H:%M").eq(t)]
     mapping = dict(zip(bars.series, bars.contract.str.removesuffix(".CFE")))
     if set(pos.lots)-set(mapping.values()):
@@ -53,10 +54,11 @@ def point(root, rows, p, pos, cfg=Settings()):
     if not cfg.full_position and events and events[0].get("档位") and bars.etf_close.iloc[0] > 0:
         unit = bars.index_close.iloc[0]*MULTIPLIER[product]/bars.etf_close.iloc[0]
         events = next_stage(events, pos.progress or {}, set(), pos.base, p.fraction, unit)
-    return plan(p, pos, events, product=product, day=day, minute=t, allowed=permissions(events, mapping),
+    decision = plan(p, pos, events, product=product, day=day, minute=t, allowed=permissions(events, mapping),
                 price=bars.etf_close.iloc[0], index=bars.index_close.iloc[0], cfg=cfg,
                 quotes=dict(zip(bars.contract.str.removesuffix(".CFE"), bars.future_close)),
                 profile=front.loc[front.trade_date.eq(day), "expected"].to_numpy(), **risk(stages, t, p, cfg))
+    return Opportunities(p, front.loc[front.trade_date.eq(day)], []).limit(decision, bars.etf_close.iloc[0])
 
 
 def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None):
@@ -66,10 +68,13 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                   open_cutoff=p.open_end)
     book = Book(cfg)
     if prepared is None:
-        front, calendar, raw = history(root, product, first, last)
+        front, calendar, raw = history(root, product, first, last, p.volume_days)
         sessions = market_days(root, [product], first, last)
     else:
         (front, calendar, raw), sessions = prepared
+    windows = []
+    if p.opportunity_minutes and f"volume_sum_{p.volume_days}" not in front:
+        front = volume_profile(front, p.volume_days)
     if (set(data.日期) | {last})-set(raw.trade_date):
         raise ValueError("信号或估值日缺行情")
     mode = data.attrs.get("触发模式","原始穿越")
@@ -92,10 +97,11 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
         group, traded = 1, 0
         active, ticket, filled_etf, repairing = [], [], 0, False
         last_shares = book.net(etf)
-        confirmed = None
+        confirmed = goal = goal_key = None
+        opportunity = Opportunities(p, bars, windows)
 
         def step(t):
-            nonlocal confirmed
+            nonlocal confirmed, goal, goal_key
             nonlocal base, traded, group, last_shares, active, ticket, filled_etf, repairing, previous
             i = TIMES.index(t) if t else -1
             if t:
@@ -130,6 +136,8 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 records = [dict(r,信号=r["条件"],目标仓位=r.get("条件仓位",r.get("目标仓位"))) if "条件" in r else r for r in records]
             events = clean(records, mapping)
             key = tuple((e["code"],e["信号"],e.get("目标仓位")) for e in events)
+            if not key or key != goal_key or forced:
+                goal = goal_key = None
             if mode == "成交确认":
                 if not events or forced:
                     confirmed = None
@@ -139,7 +147,8 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                     confirmed = None
                 if active and not repairing and not forced and all(o.filled == o.size for o in active):
                     previous_key = tuple((e["code"],e["信号"],e.get("目标仓位")) for e in ticket)
-                    if key and previous_key == key:
+                    reached = goal is None or lots == {k:v for k,v in goal.items() if v}
+                    if key and previous_key == key and reached:
                         confirmed = key
             pending = [o for o in active if not o.cancelled_at and o.filled < o.size and
                        (t < o.end or cfg.fast and t < o.fast_end)]
@@ -182,6 +191,8 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             active = []
             if not forced and not repair and not events:
                 return
+            if not repair and opportunity.busy(t, cfg.instant):
+                return
             prior = {c: sum(q for d, q, _ in book.lots[c, 1 if n > 0 else -1] if d < day) for c, n in lots.items()}
             pos = Inventory(base, base+net, lots, traded, today=tuple(today), prior_lots=prior)
             args = dict(product=product, day=day, minute=t, index=index, price=price, quotes=quotes,
@@ -189,10 +200,18 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             selected = ticket if repair else events
             unavailable = {c for c, (_, v) in stream[t].items() if pd.isna(v) or v <= 0} if t else set()
             result = plan(p, pos, selected, repair=repair, allowed=permissions(selected, mapping),
-                          unavailable=unavailable, **args)
+                          unavailable=unavailable, goal=goal, **args)
             if repair and not result.rows and events:
                 repair = False
-                result = plan(p, pos, events, allowed=permissions(events, mapping), **args)
+                result = plan(p, pos, events, allowed=permissions(events, mapping), goal=goal, **args)
+            original = result
+            result = opportunity.limit(result, price)
+            if mode == "成交确认" and not forced and not repair and original.rows:
+                if p.opportunity_minutes and goal is None:
+                    goal, goal_key = lots.copy(), key
+                    for _, _, code, side, qty, *_ in original.rows:
+                        if code != etf:
+                            goal[code] = goal.get(code, 0)+(qty if side.startswith("买") else -qty)
             target = lots.copy()
             shares = base+net
             for _, _, code, side, qty, *_ in result.rows:
@@ -211,7 +230,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 elif lots:
                     closing.update(lots)
                 frame = result.orders()
-                next_batches = schedule(frame, mapping, cfg)
+                next_batches = opportunity.schedule(frame, mapping, cfg)
                 active = [o for batch in next_batches for o in batch]
                 if not repair:
                     ticket = events
@@ -248,7 +267,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                              临期未清=any(pre and (book.net(c) or c in carry) for c, (pre, _, _) in stages.items())))
     frame = pd.DataFrame(instructions, columns=COLUMNS)
     out = results(book, orders, normalize_signals(frame) if len(frame) else frame)
-    out.update(组合=pd.DataFrame(holdings), 初步信号=data, 决策=pd.DataFrame(audit))
+    out.update(机会窗口=pd.DataFrame(windows), 组合=pd.DataFrame(holdings), 初步信号=data, 决策=pd.DataFrame(audit))
     out["参数"] = out["参数"].assign(**{"交易_"+k: v for k, v in vars(p).items()})
     out["参数"] = out["参数"].assign(**data.attrs)
     if {"条件","当前分位%","开仓线","平仓线"}.issubset(data):

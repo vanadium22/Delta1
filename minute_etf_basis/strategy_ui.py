@@ -126,10 +126,11 @@ class PolicyForm(ttk.Frame):
             (("open", "开仓算法", ["TWAP", "GPercent"]), ("close", "平仓算法", ["TWAP", "GPercent"])),
             (("op", "开仓参与 %", "10"), ("cp", "平仓参与 %", "10")),
             (("on", "开仓备用分钟", "10"), ("cn", "平仓备用分钟", "10")),
-            (("forecast", "TWAP 预计 %", "33"), ("balance", "期货配平参与 %", "30")),
+            (("forecast", "TWAP 参与 %", "33"), ("balance", "期货配平参与 %", "30")),
             (("no_open", "禁开提前交易日", "2"), ("force", "强平提前交易日", "1")),
             (("time", "强平首分钟", "14:30"),),
             (("min", "ETF 最低持仓 %", "0"), ("max", "ETF 最高持仓 %", "200")),
+            (("opportunity", "交易机会窗口 分钟", "10"), ("history_days", "同期历史 交易日", "30")),
         ])
         def duration_labels(*_):
             for key, col, label in (("open", 0, "开仓"), ("close", 2, "平仓")):
@@ -141,10 +142,10 @@ class PolicyForm(ttk.Frame):
         self.add = tk.BooleanVar(value=True)
         for key, value in OPTIONS.items():
             self.fields[key] = tk.StringVar(value=value[0] if isinstance(value, list) else value)
-        ttk.Button(self, text="多合约、频率与方案", command=lambda: advanced(self)).grid(row=11, columnspan=4)
+        ttk.Button(self, text="多合约、频率与方案", command=lambda: advanced(self)).grid(row=12, columnspan=4)
         ttk.Checkbutton(self, text="允许同向加仓", variable=self.add).grid(row=8, column=2, columnspan=2)
         ttk.Label(self, wraplength=510, text="买基差＝买 ETF、卖期货（−1），卖基差＝卖 ETF、买期货（1）。"
-                  "0–100 只卖，100–200 只买，100–100 禁开。\nTWAP 用历史量估时，历史不足或仅期货才用备用分钟。GPercent 用固定执行分钟。").grid(row=10, column=0, columnspan=4, sticky="w")
+                  "0–100 只卖，100–200 只买，100–100 禁开。\n同期均量 × 参与率限制每窗委托，满仓也分批。历史不足暂停下单。").grid(row=11, column=0, columnspan=4, sticky="w")
         self.batch_hidden = [w for w in self.grid_slaves()
                              if int(w.grid_info()["row"]) in (1, 2)]
         self.batch_hint = ttk.Label(self, wraplength=490)
@@ -179,6 +180,7 @@ class PolicyForm(ttk.Frame):
                         initial_shares=int(v["shares"]) if v["shares"] else None,
                         order_cash=float(v["amount"] or 10000)*10000, lots=int(v["lots"]) if v["lots"] else None,
                         fraction=ratio(v["fraction"]+"%"), reduce=ratio(v["reduce"]+"%"), add=self.add.get(),
+                        opportunity_minutes=int(v["opportunity"]), volume_days=int(v["history_days"]),
                         forecast_rate=ratio(v["forecast"]+"%"), open_algo=v["open"], close_algo=v["close"],
                         open_rate=ratio(v["op"]+"%"), close_rate=ratio(v["cp"]+"%"),
                         open_minutes=int(v["on"]), close_minutes=int(v["cn"]),

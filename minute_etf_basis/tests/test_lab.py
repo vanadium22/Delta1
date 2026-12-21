@@ -42,7 +42,7 @@ class LabTests(TestCase):
                           模型="test", 复核模型="review", 方向="综合", 调用上限=4, 分钟=10,
                           最少成交日=1, 回撤上限=.10, **{"训练%":34, "验证%":33})
         cls.rule = dict(rules.DEFAULT, days=1, slots=["01"])
-        cls.policy = Policy(initial_shares=1200000, open_minutes=1, close_minutes=1)
+        cls.policy = Policy(opportunity_minutes=None, initial_shares=1200000, open_minutes=1, close_minutes=1)
 
     def test_library_continuous(self):
         from ..lab.replay import replay

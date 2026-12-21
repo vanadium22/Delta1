@@ -33,7 +33,7 @@ size = 1
 """
 NAME = "WorkBuddy-IM00-v1"
 CFG = Settings(sync=True, twap_at_close=True)
-POLICY = Policy()
+POLICY = Policy(opportunity_minutes=None)  # Frozen IM experiment
 
 
 def workspace(root):
@@ -49,7 +49,7 @@ def initial():
     settings = asdict(CFG)
     for key in ("instant","full_position","unlimited","guaranteed"):
         settings.pop(key)
-    return dict(版本=2, 来源="WorkBuddy", 区间=SPANS, 交易=asdict(POLICY), 撮合=settings,
+    return dict(版本=2, 来源="WorkBuddy", 区间=SPANS, 交易={k:v for k,v in asdict(POLICY).items() if k not in ('opportunity_minutes','volume_days')}, 撮合=settings,
                 分红版本=dividends.VERSION, 配置=dict(品种="IM", 模型="WorkBuddy", 方向=feedback.LONG_ONLY,
                 轮次=0, 调用上限=0, 最少成交日=3, 回撤上限=.05, 保留数=10),
                 试验=[], 轮报=[], 调用=0, tokens=0, 未报用量=0, 日志=[], 状态="待训练", 摘要={})
@@ -78,19 +78,19 @@ def digest(item):
     return sha256(canonical.encode()).hexdigest()
 
 
-def prepare(root, phase, product="IM", spans=None, links=None):
+def prepare(root, phase, product="IM", spans=None, links=None, volume_days=30):
     first, last = (spans or SPANS)[phase]
     for month in pd.period_range(first, last, freq="M"):
         if not research._path(root, product, str(month)).is_file():
             raise ValueError(f"缺少 {product} {month} 分区")
-    raw = research.read_minutes(root, product, history_start(date.fromisoformat(first), 60), last)
+    raw = research.read_minutes(root, product, history_start(date.fromisoformat(first), max(60, volume_days)), last)
     front = raw.loc[raw.slot.eq("00")].sort_values("minute_end")
     if raw.trade_date.max() != last or first not in set(front.trade_date):
         raise ValueError("样本首末日缺失")
     lab.resolve(front, front.trade_date.min(), last, product)
     calendar = dict(zip(front.anchor_date, front.trade_date))
     calendar.update(CALENDAR if links is None else links)
-    history = volume_profile(front), calendar, raw.loc[raw.trade_date.ge(first)]
+    history = volume_profile(front, volume_days), calendar, raw.loc[raw.trade_date.ge(first)]
     prepared = history, tuple(lab.market_days(root, [product], first, last))
     fingerprint = sha256(pd.util.hash_pandas_object(raw, index=False).values.tobytes()).hexdigest()
     return raw, prepared, fingerprint

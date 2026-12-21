@@ -75,7 +75,7 @@ class Pipeline(TestCase):
             self.assertEqual(data.信号.fillna(2).tolist(), cached.信号.fillna(2).tolist())
 
     def test_point_replay(self):
-        p = Policy(initial_shares=2400022, open_minutes=1, close_minutes=1)
+        p = Policy(opportunity_minutes=None, initial_shares=2400022, open_minutes=1, close_minutes=1)
         for slot in ("01", "02", "03", "00", "2612"):
             data = normalize_intents(pd.DataFrame([dict(日期="2026-12-14", 时间="09:31", 期货="IF"+slot,
                                                          ETF="510300", 信号=1, 本次比例=.25)]))
@@ -88,7 +88,7 @@ class Pipeline(TestCase):
             self.assertEqual(out["组合"].ETF实仓.iloc[0], 1800022)
 
     def test_cross_day_progress(self):
-        p = Policy(initial_shares=2400022, open_minutes=1, close_minutes=1)
+        p = Policy(opportunity_minutes=None, initial_shares=2400022, open_minutes=1, close_minutes=1)
         events = pd.DataFrame([dict(日期="2026-12-"+day, 时间=t, 期货="IF01", ETF="510300",
                                    信号=1, 本次比例=.25, 档位="first")
                                for day, t in [("14","09:31"), ("15","09:31"), ("15","10:00")]])
@@ -98,7 +98,7 @@ class Pipeline(TestCase):
         self.assertEqual(out["订单"].loc[out["订单"].标的.eq("510300"), "数量"].tolist(), [600000, 240000])
 
     def test_expiry_separate(self):
-        p = Policy(initial_shares=1200022, open_minutes=1, close_minutes=1)
+        p = Policy(opportunity_minutes=None, initial_shares=1200022, open_minutes=1, close_minutes=1)
         data = pd.DataFrame([dict(日期="2026-12-14", 时间="09:31", 期货=c, ETF="510300",
                                   信号=1, 目标仓位=.25, 范围="合约") for c in ("IF00", "IF01")])
         out = run_intents(self.root, data, p, Settings(etf_limit=1), through="2026-12-18")
@@ -119,13 +119,13 @@ class Pipeline(TestCase):
             save_month(Path(folder), parts)
             data = pd.DataFrame([dict(日期="2026-12-14", 时间="09:31", 期货="IF2612",
                                       ETF="510300", 信号=1, 本次比例=.25)])
-            p = Policy(initial_shares=1200022, open_minutes=1, close_minutes=1)
+            p = Policy(opportunity_minutes=None, initial_shares=1200022, open_minutes=1, close_minutes=1)
             out = run_intents(Path(folder), data, p, Settings(etf_limit=1), through="2026-12-18")
             self.assertEqual(out["组合"].ETF实仓.iloc[-1], 1200022)
             self.assertEqual(out["成交"].分钟.iloc[-1], "09:31")
 
     def test_partial_sync(self):
-        p = Policy(initial_shares=3000022, open_minutes=1)
+        p = Policy(opportunity_minutes=None, initial_shares=3000022, open_minutes=1)
         data = pd.DataFrame([dict(日期="2026-12-14", 时间="09:31", 期货=c, ETF="510300",
                                   信号=1, 目标仓位=.4, 分配比例=.5) for c in ("IF00", "IF01")])
         out = run_intents(self.root, data, p, Settings(etf_limit=.6, sync=True))
@@ -142,7 +142,7 @@ class Pipeline(TestCase):
                              for t, c in [("09:31","IF00"), ("10:00","IF01")]])
         for mode, sides in [("同步", ["卖平","买开"]), ("独立", ["卖平","买开"]),
                             ("先开后平", ["买开","卖平"]), ("先平后开", ["卖平","买开"])]:
-            p = Policy(initial_shares=2400022, follow="完全跟随", roll=mode, open_minutes=1)
+            p = Policy(opportunity_minutes=None, initial_shares=2400022, follow="完全跟随", roll=mode, open_minutes=1)
             cfg = Settings(roll_mode=mode, share_unit=100, etf_limit=1)
             out = run_intents(self.root, data, p, cfg)
             self.assertEqual(out["成交"].方向.tolist(), ["买开","卖出"]+sides)
@@ -169,7 +169,7 @@ class Pipeline(TestCase):
     def test_cancel_and_replay(self):
         data = pd.DataFrame([dict(日期="2026-12-14", 时间=t, 期货=c, ETF="510300", 信号=s, 本次比例=.5)
                              for t, c, s in [("09:31","IF01",1), ("09:32","IF02",0)]])
-        p = Policy(initial_shares=2400022, open_minutes=2)
+        p = Policy(opportunity_minutes=None, initial_shares=2400022, open_minutes=2)
         cfg = Settings(share_unit=100, etf_limit=.30)
         out = run_intents(self.root, data, p, cfg)
         self.assertEqual(out["订单"].撤单分钟.tolist()[:2], ["09:32","09:32"])

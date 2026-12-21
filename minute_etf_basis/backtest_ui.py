@@ -19,7 +19,7 @@ from .signals import EXAMPLE, normalize_signals, write_signals, ratio
 
 PARAMETERS = [
     ("quota", "底仓金额（万元）", .0001), ("share_unit", "ETF 拆单单位（份）", 1),
-    ("etf_limit", "TWAP ETF 上限（%）", 100), ("fast_rate", "快速补单（%）", 100),
+    ("etf_limit", "TWAP 分钟上限（%）", 100), ("fast_rate", "快速补单（%）", 100),
     ("etf_fee", "ETF 费（万分之）", 10000), ("open_fee", "开仓费（万分之）", 10000),
     ("close_fee", "平昨费（万分之）", 10000), ("today_fee", "平今费（万分之）", 10000),
     ("etf_slip", "ETF 滑点（万分之）", 10000), ("future_slip", "期货滑点（万分之）", 10000),
@@ -30,7 +30,7 @@ PARAMETERS = [
 GROUPS = {
     "回测设置": {"输入": "信号导入", "参数": "回测参数", "费用": "成交与费用"},
     "收益分析": {"绩效": "绩效总览", "净值": "净值曲线", "每日": "每日收益", "分红": "分红明细", "周期": "周期统计", "组合": "组合表现"},
-    "交易明细": {"基差图": "合约基差图", "开平基差": "开平仓配对", "指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
+    "交易明细": {"基差图": "开平与收益", "机会窗口": "机会窗口", "开平基差": "开平仓配对", "指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
     "持仓分析": {"持仓": "持仓明细", "资金": "资金占用", "敞口": "净敞口"},
     "决策追溯": {"初步信号": "初步信号", "决策": "决策记录", "分位": "每日分位线", "分位复核": "分钟分位复核"},
 }
@@ -88,7 +88,7 @@ class BacktestPanel(Panel):
             ttk.Label(page, textvariable=self.summary, wraplength=540).pack(anchor="w", pady=6)
         switch = ttk.Frame(plot)
         switch.pack(fill="x")
-        self.button("查看合约基差",lambda:self.nav.selection_set("基差图"),bar=switch)
+        self.button("查看开平与收益",lambda:self.nav.selection_set("基差图"),bar=switch)
         for title,key in (("收益曲线","净值"),("开平仓配对","开平基差")):
             self.button(title,lambda k=key:self.nav.selection_set(k),bar=self.pages["基差图"].bar)
         self.canvas = tk.Canvas(plot, background="white", height=320, highlightthickness=0)
@@ -242,7 +242,7 @@ class BacktestPanel(Panel):
                 continue
             self.nav.insert("", "end", iid=group, text=group, open=group == ("收益分析" if self.result else "回测设置"))
             for key, label in items.items():
-                if key in ("分位","分位复核") and key not in self.result:
+                if key in ("分位","分位复核","机会窗口") and key not in self.result:
                     continue
                 if key != "组合" or joint:
                     self.nav.insert(group, "end", iid=key, text=label)

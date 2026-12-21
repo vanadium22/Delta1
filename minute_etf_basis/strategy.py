@@ -11,7 +11,8 @@ from .app_settings import local_path, output_directory
 from .backtest import Book, market_days, results
 from .basis import PRODUCTS
 from .decision import Policy, Position, balance, decide
-from .execution import Settings, schedule
+from .execution import Settings
+from .opportunity import Opportunities
 from .liquidity import history_start, volume_profile
 from .research import read_minutes
 from .sessions import interval_info, resolve
@@ -246,7 +247,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     if imported is not None and "分位配置" in imported.attrs:
         config = Strategy(**imported.attrs["分位配置"])
     window = strategy.window if imported is None else config.window if config else 30
-    front = read_minutes(root, product, history_start(first, window), last, "00")
+    front = read_minutes(root, product, history_start(first, max(window, policy.volume_days)), last, "00")
     if front.empty:
         raise ValueError("缺少组合行情")
     requested = first, last
@@ -254,7 +255,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         a, b = resolve(front, first, last, product, strategy.window)
         first, last = date.fromisoformat(a), date.fromisoformat(b)
     calendar = session_calendar(root, front, product, last)
-    front = volume_profile(front)
+    windows = []
+    front = volume_profile(front, policy.volume_days)
     if imported is None:
         if progress:
             progress("计算分位线")
@@ -303,6 +305,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
         expiry = bars.expiry.iloc[0]
         pre, restricted, stage = restrictions(calendar, day, expiry, policy)
         trigger = policy.force_time if cfg.instant else force_minute(policy)
+        opportunity = Opportunities(policy, bars, windows)
         profile = bars.expected.to_numpy()
         indices = bars.index_close.to_numpy()
         if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
@@ -325,6 +328,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             nonlocal group_number
             if base is None or not (book.net(contract) or book.net(etf)):
                 return
+            if opportunity.busy(previous, False):
+                return
             if previous is not None and any(
                     o.filled < o.size and (previous < o.end or (cfg.fast and previous < o.fast_end))
                     for batch in batches for o in batch):
@@ -333,9 +338,10 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             group = f"{group_number+1:03d}"
             plan = decide(policy, pos, day=day, minute=previous, contract=contract, signal=0,
                           index_price=None, etf_price=None, profile=profile, group=group, force=True)
+            plan = opportunity.limit(plan, stream[previous][etf][0] if previous else None)
             if plan.rows:
                 group_number += 1
-                batches.extend(schedule(plan.orders(), mapping, cfg))
+                batches.extend(opportunity.schedule(plan.orders(), mapping, cfg))
                 instructions.extend(plan.rows)
                 audit.append({"日期": day, "时间": previous or "盘前", "信号": np.nan, "强平": True,
                               "实际合约": contract, "期货手数": pos.futures, "ETF实仓": pos.shares,
@@ -356,7 +362,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                 if t != TIMES[-1]:
                     continue_expiry(t)
                 return
-            force = pre and t == trigger
+            force = pre and (t == trigger or policy.opportunity_minutes is not None and t > trigger and bool(book.net(contract) or book.net(etf)))
             edge = events.get(t, np.nan)
             intent = edge if mode == "原始穿越" else conditions.get(t, np.nan)
             if pd.isna(intent) or pd.notna(edge):
@@ -412,6 +418,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                     watch = []
             if pd.isna(intent) and not force and not cancelled:
                 return
+            if not cancelled and opportunity.busy(t, cfg.instant):
+                return
             available = pos
             if force and pending:
                 # The previous session of expiry allows only reductions. Reserve
@@ -433,10 +441,11 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                                   index_price=indices[i], etf_price=price, profile=profile, group=group,
                                   restricted=restricted, force=force, instant=cfg.instant,
                                   target_lots=target if mode == "成交确认" else None)
-                reason = decision.reason
                 if mode == "成交确认" and not force and target is None and decision.rows:
                     target = pos.futures + sum(r[4] if r[3].startswith("买") else -r[4]
                                                for r in decision.rows if r[2] == contract)
+                decision = opportunity.limit(decision, price)
+                reason = decision.reason
             if stage == "日历不足" and reason == "临期禁止开仓或加仓":
                 reason = "日历不足，暂停开仓或加仓"
             if mode == "成交确认" and not decision.rows and not force and pd.isna(edge) and audit and (
@@ -450,7 +459,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             if decision.rows:
                 group_number += 1
                 frame = decision.orders()
-                scheduled = schedule(frame, mapping, cfg)
+                scheduled = opportunity.schedule(frame, mapping, cfg)
                 batches.extend(scheduled)
                 if not force and not cancelled:
                     watch = [o for batch in scheduled for o in batch]
@@ -492,6 +501,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                          **{k: book.daily[-1][k] for k in ("期货损益", "ETF损益", "分红损益", "净损益", "收盘敞口")}})
     data = pd.DataFrame(instructions, columns=COLUMNS)
     result = results(book, orders, normalize_signals(data) if len(data) else data)
+    result["机会窗口"] = pd.DataFrame(windows)
     result["组合"] = pd.DataFrame(holdings)
     if resolved is not None:
         signals["信号"] = [resolved[d, t] for d, t in zip(signals.日期, signals.时间)]
@@ -536,8 +546,8 @@ def decide_at(root, row, policy, contract, position, instant=False):
     root = output_directory(root)
     day, t, product = row.日期, row.时间, row.期货[:2]
     target = date.fromisoformat(day)
-    front = read_minutes(root, product, history_start(target), target, "00")
-    bars = volume_profile(front)
+    front = read_minutes(root, product, history_start(target, policy.volume_days), target, "00")
+    bars = volume_profile(front, policy.volume_days)
     bars = bars.loc[bars.trade_date.eq(day)]
     if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
         raise ValueError(f"{day} 缺少完整 00 行情")
@@ -551,6 +561,7 @@ def decide_at(root, row, policy, contract, position, instant=False):
                   index_price=bar.index_close, etf_price=bar.etf_close, profile=bars.expected.to_numpy(),
                   group="001", restricted=restricted, instant=instant,
                   force=stage == "到期日" or (pre and t == (policy.force_time if instant else force_minute(policy))))
+    decision = Opportunities(policy, bars, []).limit(decision, bar.etf_close)
     if stage == "日历不足":
         return replace(decision, reason="日历不足，暂停新增仓位，请补齐后续交易日。" + decision.reason)
     return decision

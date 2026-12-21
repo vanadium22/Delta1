@@ -177,13 +177,13 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
         if state["状态"] not in ("暂停", "运行中", "中断"):
             raise ValueError("该研究已经结束")
         config = state["配置"]
-        policy, cfg = type(policy)(**state["交易"]), type(cfg)(**({"sync": False} | state["撮合"]))
+        policy, cfg = type(policy)(**({"opportunity_minutes": None} | state["交易"])), type(cfg)(**({"sync": False} | state["撮合"]))
     if not (1 <= config["轮次"] <= 100 and 1 <= config["调用上限"] <= 300
             and 1 <= config["分钟"] <= 1440 and 0 < config["回撤上限"] <= 1 and config["最少成交日"] >= 1):
         raise ValueError("请核对轮次、调用上限、时间、回撤和成交日设置")
     product = config["品种"]
     start, end = config["起始"], config["结束"]
-    raw = read_minutes(root, product, history_start(date.fromisoformat(start), 60), end)
+    raw = read_minutes(root, product, history_start(date.fromisoformat(start), max(60, policy.volume_days)), end)
     front = raw.loc[raw.slot.eq("00")]
     start, end = resolve(front, start, end, product)
     days = sorted(front.loc[front.trade_date.ge(start), "trade_date"].unique())
@@ -266,7 +266,7 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
     @lru_cache(maxsize=3)
     def prepared(name):
         a, b = spans[name]
-        return history(root, product, a, b), tuple(market_days(root, [product], a, b))
+        return history(root, product, a, b, policy.volume_days), tuple(market_days(root, [product], a, b))
 
     cache = lru_cache(maxsize=12)(partial(features, raw))
 

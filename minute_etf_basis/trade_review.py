@@ -8,7 +8,7 @@ import pandas as pd
 
 from .execution import MULTIPLIER
 from .research import read_minutes
-from .signals import ETF
+from .signals import ETF, TIMES
 
 
 def prepare(root, result):
@@ -48,6 +48,9 @@ def prepare(root, result):
     for k in ("绝对基差点","年化基差%"):
         fills[k] = futures[k]
     result["开平基差"] = match(futures, paired_cash(fills),result["分红"])
+    quota = result["每日"].额度本金.iloc[0]
+    result["周期"]["底仓贡献率"] = result["周期"].净损益 / quota
+    result["开平基差"]["双腿底仓贡献率"] = result["开平基差"].双腿净损益元 / quota
     return curves, futures
 
 
@@ -118,46 +121,72 @@ def match(futures, cash, dividends):
     return frame.reindex(columns=columns)
 
 
+def envelope(indices, values, scale):
+    """Preserve min/max in chronological order, even on multi-year charts."""
+    if len(indices) < 4 or scale >= .5:
+        return indices
+    pixels = (indices*scale).astype(int)
+    if len(indices) <= 2*(pixels[-1]-pixels[0]+1):
+        return indices
+    series = pd.Series(values[indices], index=indices).groupby(pixels, sort=False)
+    return np.unique(np.r_[indices[0], series.idxmin(), series.idxmax(), indices[-1]])
+
+
 class Review(ttk.Frame):
     def __init__(self,parent):
         super().__init__(parent)
         self.bar = bar = ttk.Frame(self)
         bar.pack(fill="x")
-        self.code = ttk.Combobox(bar,width=12,state="readonly")
+        self.code = ttk.Combobox(bar,width=11,state="readonly")
         self.code.pack(side="left")
         self.code.bind("<<ComboboxSelected>>",self.select_code)
         self.day = ttk.Combobox(bar,width=11,state="readonly")
         self.day.pack(side="left",padx=3)
         self.day.bind("<<ComboboxSelected>>",self.draw)
         self.mode = tk.IntVar(value=1)
-        for i,label in enumerate(("绝对基差（点）","年化基差（%）")):
-            ttk.Radiobutton(bar,text=label,value=i,variable=self.mode,command=self.draw).pack(side="left",padx=5)
-        ttk.Label(self,text="▲ 开仓    ▼ 平仓    ·    下图为同一时段的底仓净值").pack(anchor="w")
+        for i,label in enumerate(("点数","年化 %")):
+            ttk.Radiobutton(bar,text=label,value=i,variable=self.mode,command=self.draw).pack(side="left",padx=3)
+        self.profit = ttk.Combobox(bar,width=12,state="readonly",values=["组合净损益","期货逐笔"])
+        self.profit.current(0)
+        self.profit.pack(side="left",padx=4)
+        self.profit.bind("<<ComboboxSelected>>",self.draw)
         self.info = tk.StringVar()
-        ttk.Label(self,textvariable=self.info,wraplength=740).pack(anchor="w",pady=4)
+        tk.Label(self,textvariable=self.info,wraplength=850,anchor="w",justify="left",height=3).pack(fill="x",pady=4)
         self.canvas = c = tk.Canvas(self,background="white",highlightthickness=0)
         c.pack(fill="both",expand=True)
         c.bind("<Configure>",self.draw)
         c.bind("<Motion>",self.hover)
         c.bind("<Leave>",lambda _: c.delete("cursor"))
         self.curves = {}
+        self.scale = None
 
     def load(self, result, review):
         self.curves, self.fills = review
-        self.daily = result["每日"].set_index("日期").额度净值
+        self.daily = result["每日"].set_index("日期")
+        self.quota = self.daily.额度本金.iloc[0]
+        self.cycles = result["周期"]
+        self.pairs = result["开平基差"]
         self.ranks = result.get("分位复核")
-        if self.ranks is not None:
-            self.ranks = self.ranks.set_index(["日期","时间"])
         self.basis = result["参数"].iloc[0].get("分位口径","index")
-        self.code.configure(values=list(self.curves))
-        self.code.set(next(iter(self.curves),""))
+        if self.ranks is not None:
+            r = self.ranks
+            self.ranks = r.set_index(pd.to_datetime(r.日期+" "+r.时间))
+            self.ranks = self.ranks[~self.ranks.index.duplicated(keep="last")]
+        self.code.configure(values=["全历史",*sorted(self.curves)])
+        self.code.set("全历史")
+        self.profit.current(0)
         self.select_code()
 
     def select_code(self,*_):
-        if self.curves:
-            days = self.curves[self.code.get()].index.strftime("%Y-%m-%d").unique()
-            self.day.configure(values=["全部日期",*days])
-            self.day.set("全部日期")
+        code = self.code.get()
+        self.parts = self.curves if code=="全历史" else {code:self.curves[code]}
+        days = self.daily.index if code=="全历史" else self.parts[code].index.strftime("%Y-%m-%d").unique()
+        self.day.configure(values=["全部日期",*days])
+        self.day.set("全部日期")
+        zone = next(iter(self.curves.values())).index.tz if self.curves else None
+        offsets = pd.to_timedelta([t+":00" for t in TIMES]).to_numpy()
+        grid = pd.to_datetime(days).to_numpy()[:,None]+offsets
+        self.grid_time = pd.DatetimeIndex(grid.ravel()).tz_localize(zone)
         self.draw()
 
     def draw(self,*_):
@@ -165,80 +194,195 @@ class Review(ttk.Frame):
         c.delete("all")
         self.markers = []
         self.scale = None
-        if not self.curves:
-            self.info.set("暂无期货成交")
+        if not hasattr(self,"grid_time"):
             return
-        self.info.set("悬停查看成交时间、方向、数量和当日净值")
-        code = self.code.get()
-        s = self.curves[code].iloc[:,self.mode.get()]
-        if self.day.get()!="全部日期":
-            s = s.loc[self.day.get()]
-        right, h = c.winfo_width()-23, c.winfo_height()-28
-        if right<180 or h<110:
+        width, height = c.winfo_width()-25, c.winfo_height()-25
+        if width<240 or height<180:
             return
-        self.series = s
-        self.scale = (right-80)/max(1,len(s)-1)
-        x = lambda i: 80+i*self.scale
-        def plot(values,top,bottom,color):
+        day = self.day.get()
+        times = self.grid_time if day=="全部日期" else self.grid_time[self.grid_time.slice_indexer(day,day)]
+        if not len(times):
+            return
+        self.times = times
+        self.scale = (width-78)/max(1,len(times)-1)
+        x = lambda i: 78+i*self.scale
+        mode = self.mode.get()
+        self.paths = []
+        for code, frame in self.parts.items():
+            s = frame.iloc[:,mode].loc[times[0]:times[-1]]
+            if len(s):
+                self.paths.append((code,times.get_indexer(s.index),s.to_numpy(dtype=float)))
+        annual = mode and self.ranks is not None
+        rank = self.ranks.reindex(times.tz_localize(None)) if annual else None
+        label = ("年化基差 %" if mode else "绝对基差 点")+"    ▲ 开仓    ▼ 平仓"
+        guides = []
+        if annual:
+            label += "    虚线为开平阈值"
+            guides = [(rank[k].to_numpy(dtype=float),color) for k,color in
+                      (("开仓线","#008374"),("平仓线","#c47a29"))]
+            if self.basis=="etf":
+                label += "    灰线为 ETF 信号"
+                guides.append((rank["年化%"].to_numpy(dtype=float),"#818b99"))
+        self.info.set("悬停查看成交与盈亏    ·    组合损益在双腿全部平仓时计入，分批平仓可选期货逐笔")
+        def panel(title, values, top, bottom):
+            c.create_text(12,top+9,text=title,anchor="w",fill="#233e59")
+            top += 26
             a = np.asarray(values,dtype=float)
-            valid = np.isfinite(a)
-            if not valid.any():
-                c.create_text(90,top+12,text="无有效数据",anchor="w")
-                return lambda v: top
-            low,high = a[valid].min(),a[valid].max()
-            pad = (high-low)*.07 or .001
-            y = lambda v: top+(high+pad-v)/(high-low+2*pad)*(bottom-top)
-            for v in np.unique([low,high]):
-                c.create_text(73,y(v),text=f"{v:.4f}",anchor="e",fill="#536779")
-                c.create_line(80,y(v),right,y(v),fill="#e3ecf1")
-            indices = np.flatnonzero(valid)
-            for run in np.split(indices,np.where(np.diff(indices)>1)[0]+1):
-                if len(run)>1:
-                    c.create_line(*[(x(i),y(a[i])) for i in run],fill=color,width=1.4)
-                else:
-                    i = run[0]
-                    c.create_oval(x(i)-1,y(a[i])-1,x(i)+1,y(a[i])+1,fill=color)
+            valid = a[np.isfinite(a)]
+            lo,hi = (valid.min(),valid.max()) if len(valid) else (-1,1)
+            pad = (hi-lo)*.1 or max(.01,abs(hi)*.03)
+            y = lambda v: top+(hi+pad-v)/(hi-lo+2*pad)*(bottom-top)
+            for v in np.unique([lo,hi]) if y(lo)-y(hi)>14 else [(lo+hi)/2]:
+                c.create_text(71,y(v),text=f"{v:,.2f}" if abs(v)<1000 else f"{v/10000:.2f}万",
+                              anchor="e",fill="#617589")
+                c.create_line(78,y(v),width,y(v),fill="#e7edf3")
             return y
-        y = plot(s,14,h*.69,"#4e719b")
-        self.nav = self.daily.reindex(s.index.strftime("%Y-%m-%d")).to_numpy()
-        plot(self.nav,h*.76,h,"#197968")
-        for stamp,group in self.fills.loc[self.fills.实际标的.eq(code)].groupby("时刻"):
-            if stamp not in s.index:
+
+        def line(ix, a, y, color, dash=()):
+            valid = np.flatnonzero(np.isfinite(a))
+            cuts = np.flatnonzero(np.diff(ix[valid])>1)+1
+            for run in np.split(valid,cuts):
+                if not len(run):
+                    continue
+                take = run[envelope(np.arange(len(run)),a[run],self.scale)] if len(run)>2 else run
+                coords = [(x(ix[i]),y(a[i])) for i in take]
+                if len(coords)>1:
+                    c.create_line(*coords,fill=color,width=1.4,dash=dash)
+                else:
+                    u,v = coords[0]
+                    c.create_oval(u-1,v-1,u+1,v+1,fill=color)
+
+        values = [a for _,_,a in self.paths]+[a for a,_ in guides]
+        y = panel(label,np.concatenate(values) if values else [],0,height*.43)
+        for a,color in guides:
+            line(np.arange(len(a)),a,y,color,(5,4))
+        for j,(code,ix,a) in enumerate(self.paths):
+            if self.ranks is not None and ix[0]>0:
+                c.create_line(x(ix[0]),26,x(ix[0]),height*.43,fill="#becbd7",dash=(2,4))
+            line(ix,a,y,("#365f98","#6887b3","#58759a")[j%3])
+        self.by_close = defaultdict(list)
+        for pair in self.pairs.itertuples():
+            if pair.平仓时间 != "未平" and pair.实际合约 in self.parts:
+                self.by_close[pair.平仓时间,pair.实际合约].append(pair)
+        self.draw_profit(x,panel,height)
+        # Merge fills only within a few screen pixels. Single-day views
+        # keep the original minutes and weighted prices.
+        visible = self.fills.loc[self.fills.实际标的.isin(self.parts) &
+                                 self.fills.时刻.isin(times)].copy()
+        visible["像素组"] = times.get_indexer(visible.时刻)//max(1,int(6/self.scale))
+        for (code,_,side),g in visible.groupby(["实际标的","像素组","方向"]):
+            t = g.时刻.iloc[-1]
+            if code not in self.parts or t not in times:
                 continue
-            i = s.index.get_loc(stamp)
-            if not np.isfinite(s.iloc[i]):
+            i = times.get_loc(t)
+            v = self.parts[code].loc[t].iloc[mode]
+            if not np.isfinite(v):
                 continue
-            a,b = x(i),y(s.iloc[i])
-            for side,g in group.groupby("方向"):
-                d = 1 if side.endswith("开") else -1
-                c.create_polygon(a,b,a-5,b+10*d,a+5,b+10*d,fill="#087960" if d==1 else "#c45a22")
-                self.markers.append((a,b+5*d,i,f"{side} {g.数量.sum()} 手 · 成交均价 {np.average(g.成交价,weights=g.数量):.2f}"))
-        for i,anchor in ((0,"w"),(len(s)-1,"e")):
-            c.create_text(x(i),h+14,text=s.index[i].strftime("%H:%M" if self.day.get()!="全部日期" else "%Y-%m-%d"),anchor=anchor)
+            a,b = x(i),y(v)
+            d = 1 if side.endswith("开") else -1
+            c.create_polygon(a,b,a-4,b+8*d,a+4,b+8*d,fill="#008374" if d==1 else "#cf641e")
+            desc = f"{side} {g.数量.sum()} 手 · 均价 {np.average(g.成交价,weights=g.数量):.2f}"
+            if g.时刻.nunique()>1:
+                desc = f"{str(g.时刻.iloc[0])[:16]} 起合计 " + desc
+            rows = [row for stamp in g.时刻.unique()
+                    for row in self.by_close.get((str(stamp)[:16],code),())]
+            if rows:
+                desc += f" · 期货净损益 {sum(r.期货净损益元 for r in rows):+,.0f} 元"
+                if all(pd.notna(r.双腿净损益元) for r in rows):
+                    desc += f" · 双腿 {sum(r.双腿净损益元 for r in rows):+,.0f} 元"
+            self.markers.append((a,b+4*d,i,code,desc))
+
+        days = times.normalize().tz_localize(None)
+        closes = np.flatnonzero(np.r_[days[:-1]!=days[1:],True])
+        self.nav = self.daily.reindex(days[closes].strftime("%Y-%m-%d"))
+        base = "基准净值" in self.nav
+        cols = ["额度净值"]+(["基准净值"] if base else [])
+        gains = (self.nav[cols]-1)*100
+        y = panel("累计收益 %    策略"+("    ·    金色为 03 贴水基准" if base else ""),
+                  gains.to_numpy(),height*.70,height)
+        for k,color in reversed(list(zip(cols,["#087b78","#cd902d"]))):
+            a = gains[k].to_numpy()
+            for run in np.split(np.arange(len(a)),np.flatnonzero(~np.isfinite(a))+1):
+                run = run[np.isfinite(a[run])]
+                if len(run)>1:
+                    c.create_line(*[(x(closes[j]),y(a[j])) for j in run],fill=color,width=2)
+                elif len(run):
+                    j = run[0]
+                    c.create_oval(x(closes[j])-3,y(a[j])-3,x(closes[j])+3,y(a[j])+3,fill=color)
+        ticks = np.linspace(0,len(times)-1,min(7,max(2,int(width/139))),dtype=int)
+        for i in ticks:
+            c.create_text(x(i),height+13,text=times[i].strftime("%H:%M" if day!="全部日期" or len(closes)==1 else "%Y-%m-%d"),
+                          anchor="w" if i==0 else "e" if i==len(times)-1 else "center",fill="#52677b")
+
+    def draw_profit(self,x,panel,height):
+        c = self.canvas
+        bars = []
+        times = self.times
+        single = self.profit.current()==1
+        if single:
+            for (end,code),pairs in self.by_close.items():
+                pnl = sum(r.期货净损益元 for r in pairs)
+                size = sum(r.手数 for r in pairs)
+                bars.append((end,code,pnl,f"期货 {size} 手 · 首开 {pairs[0].开仓时间}"))
+        else:
+            for r in self.cycles.itertuples():
+                bars.append((r.平仓日+" "+r.结束,"",r.净损益,f"组合 · 开仓 {r.开仓日} {r.开始}"))
+        visible = []
+        for end,code,pnl,label in bars:
+            t = pd.Timestamp(end,tz=times.tz)
+            if t in times:
+                visible.append((times.get_loc(t),code,pnl,label))
+        title = "期货净损益 元 · 按平仓分钟汇总" if single else "组合净损益 元 · 完整开平周期"
+        y = panel(title,[0]+[r[2] for r in visible],height*.44,height*.69)
+        zero = y(0)
+        c.create_line(78,zero,x(len(times)-1),zero,fill="#abbccc")
+        if not visible:
+            c.create_text(95,height*.57+10,text="本段暂无平仓记录" if single else "本段暂无完整周期",
+                          fill="#687e91",anchor="w")
+        last = -100
+        for i,code,pnl,label in sorted(visible):
+            a,b = x(i),y(pnl)
+            color = "#087d72" if pnl>=0 else "#c85439"
+            c.create_rectangle(a-3,zero,a+3,b,fill=color,outline=color)
+            if a-last>82 and height>380 and a<x(len(self.times)-1)-30:
+                c.create_text(a,b,text=f"{pnl:+,.0f}",anchor="s" if pnl>=0 else "n",fill=color)
+                last = a
+            desc = f"{label} · 平仓损益 {pnl:+,.2f} 元 · 底仓贡献 {pnl/self.quota:+.4%}"
+            self.markers.append((a,b,i,code,desc))
+            self.markers.append((a,(zero+b)/2,i,code,desc))
 
     def hover(self,event):
         if not self.scale:
             return
-        s = self.series
-        i = max(0,min(len(s)-1,round((event.x-80)/self.scale)))
-        near = [(abs(x-event.x)+abs(y-event.y),j,label) for x,y,j,label in self.markers
-                if abs(x-event.x)<7 and abs(y-event.y)<11]
-        label = ""
+        i = max(0,min(len(self.times)-1,round((event.x-78)/self.scale)))
+        near = [(abs(a-event.x)+abs(b-event.y),j,code,text) for a,b,j,code,text in self.markers
+                if abs(a-event.x)<7 and abs(b-event.y)<14]
+        code = desc = ""
         if near:
-            _,i,label = min(near)
+            _,i,code,desc = min(near)
         c = self.canvas
         c.delete("cursor")
-        x = 80+i*self.scale
-        c.create_line(x,0,x,c.winfo_height()-23,fill="#8598a9",dash=(3,3),tags="cursor")
-        value = f"{s.iloc[i]:.3f}" if pd.notna(s.iloc[i]) else "缺值"
-        if self.ranks is not None:
-            key = (s.index[i].strftime("%Y-%m-%d"),s.index[i].strftime("%H:%M"))
-            if key in self.ranks.index:
-                row = self.ranks.loc[key]
-                if pd.notna(row.get("处理")):
-                    label += "  "+str(row.处理)
-                label += f"  持仓 {row.成交后手数} 手"
-                if pd.notna(row.开仓线):
-                    basis = "ETF" if self.basis=="etf" else "指数"
-                    label += f"  {basis}年化分位 {row['当前分位%']:.1f}%  低/高线 {row.开仓线:.2f}% / {row.平仓线:.2f}%"
-        self.info.set(f"{s.index[i]:%Y-%m-%d %H:%M}   基差 {value}   当日净值 {self.nav[i]:.5f}   {label}")
+        x = 78+i*self.scale
+        c.create_line(x,0,x,c.winfo_height()-24,fill="#8598a9",dash=(3,3),tags="cursor")
+        t = self.times[i]
+        parts = [str(t)[:16]]
+        for symbol,frame in self.parts.items():
+            if (not code or code==symbol) and t in frame.index:
+                v,w = frame.loc[t]
+                parts.append(f"{symbol} {v:.2f}点 / {w:.2f}%")
+                if len(parts)>=4:
+                    break
+        if desc:
+            parts.append(desc)
+        if self.ranks is not None and t.tz_localize(None) in self.ranks.index:
+            row = self.ranks.loc[t.tz_localize(None)]
+            if pd.notna(row.get("处理")) and not desc:
+                parts.append(str(row.处理))
+            parts.append(f"持仓 {row.成交后手数} 手")
+            if pd.notna(row.开仓线):
+                parts.append(f"{'ETF' if self.basis=='etf' else '指数'} 分位 {row['当前分位%']:.1f}%   开 {row.开仓线:.2f}% / 平 {row.平仓线:.2f}%")
+        nav = self.nav.loc[str(t)[:10]]
+        parts.append(f"日终累计 {nav.额度净值-1:+.3%}")
+        if pd.notna(nav.get("基准净值")):
+            parts.append(f"基准 {nav.基准净值-1:+.3%}")
+        self.info.set("    ".join(parts))

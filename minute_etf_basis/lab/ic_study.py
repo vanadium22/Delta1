@@ -137,14 +137,14 @@ def run(root):
     sessions = tuple(s for s in sessions if s[0]>=start)
     cut = int(len(sessions)*.6)
     sources = [Path(__file__),Path(wb.__file__),*(Path(wb.__file__).parent/k for k in (
-        "execution.py","backtest.py","strategy.py","benchmark.py","trading/simulate.py","trading/portfolio.py"))]
+        "opportunity.py","liquidity.py","execution.py","backtest.py","strategy.py","benchmark.py","trading/simulate.py","trading/portfolio.py"))]
     signature = [digest,wb.dividends.VERSION,start,b,sha256(b"".join(p.read_bytes() for p in sources)).hexdigest(),
                  asdict(wb.CFG),asdict(wb.POLICY)]
     state = lab.load(path) if path.exists() else dict(signature=signature,rows={})
     if signature!=state["signature"]:
         raise ValueError("快照已变化，保留原报告并停止")
     rows = state["rows"]
-    policy = replace(wb.POLICY,follow="完全跟随")
+    policy = replace(wb.POLICY,follow="完全跟随",opportunity_minutes=10)
     def evaluate(spec,kind="常规"):
         key = json.dumps([asdict(spec),kind],ensure_ascii=False,sort_keys=True)
         if key not in rows:

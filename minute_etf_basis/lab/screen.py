@@ -88,7 +88,7 @@ def batch(root, state, policy, cfg, phases, check, save, links=None):
             try:
                 for phase in phases:
                     check()
-                    data[phase] = wb.prepare(root,phase,product,state["区间"],links)
+                    data[phase] = wb.prepare(root,phase,product,state["区间"],links,policy.volume_days)
             except (ValueError,FileNotFoundError,KeyError) as exc:
                 for item in group:
                     item.update(状态="模拟异常",原因=product+" 行情缺失或不完整 "+type(exc).__name__)
@@ -223,7 +223,7 @@ def _api(root,config,policy,cfg,ask,report,stop,resume):
         if s.get("来源")!="多标的API" or s["状态"] not in ("运行中","暂停","中断"):
             raise ValueError("不可续跑")
         config = s["配置"]
-        cfg,policy = type(cfg)(**s["撮合"]),type(policy)(**s["交易"])
+        cfg,policy = type(cfg)(**s["撮合"]),type(policy)(**({"opportunity_minutes":None} | s["交易"]))
         if s["分红版本"]!=wb.dividends.VERSION:
             raise ValueError("分红版本已变化")
     else:
@@ -247,7 +247,7 @@ def _api(root,config,policy,cfg,ask,report,stop,resume):
         for product in PRODUCTS:
             if not any(wb.research._path(root,product,str(m)).is_file() for m in wb.pd.period_range(first,last,freq="M")):
                 continue
-            dates = wb.research.read_minutes(root,product,wb.history_start(wb.date.fromisoformat(first),60),
+            dates = wb.research.read_minutes(root,product,wb.history_start(wb.date.fromisoformat(first),max(60,policy.volume_days)),
                                              last,"00",columns=["trade_date"]).trade_date.unique()
             days = sorted(d for d in dates if d>=first)
             if days:

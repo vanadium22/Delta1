@@ -64,7 +64,7 @@ def replay(root, state, trial, product, cancel=None):
     check()
     valid_end = spans["验证"][1]
     spans["留出"] = [next((d for d in days if d>valid_end),"9999-12-31"),last]
-    policy, cfg = Policy(**state["交易"]), Settings(**({"sync":False} | state["撮合"]))
+    policy, cfg = Policy(**({"opportunity_minutes": None} | state["交易"])), Settings(**({"sync":False} | state["撮合"]))
     calendar = session_calendar(root,front,product,date.fromisoformat(last))
     if "基准" in trial:
         frame = carry.signals(raw,product,first,last,trial["基准"],calendar,policy)

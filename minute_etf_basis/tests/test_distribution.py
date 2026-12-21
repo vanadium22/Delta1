@@ -63,7 +63,7 @@ class Execution(TestCase):
         flags = tv.flags((14, "10:00", 1), (18, "14:59", 0))
         flags["期货"] = "IF01"
         flags["目标仓位"] = [.25, 0.]
-        out = run_intents(self.root, flags, Policy(initial_shares=1200000, open_minutes=1,
+        out = run_intents(self.root, flags, Policy(opportunity_minutes=None, initial_shares=1200000, open_minutes=1,
                           close_minutes=1), bt.Settings(sync=False), through="2026-12-21")
         self.assertGreater(out["组合"].待恢复ETF份数.iloc[-2], 0)
         self.assertEqual(out["组合"].ETF偏离.iloc[-1], 0)

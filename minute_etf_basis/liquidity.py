@@ -8,7 +8,7 @@ import pandas as pd
 from .signals import TIMES
 
 
-def volume_profile(frame):
+def volume_profile(frame, volume_days=30):
     """Add lagged same-minute averages, restarting after breaks in the trading calendar."""
     data = frame.sort_values("minute_end", ignore_index=True).copy()
     if data.empty:
@@ -24,6 +24,10 @@ def volume_profile(frame):
     }).pivot(index="day", columns="time", values="volume").reindex(columns=TIMES)
     keys = pd.MultiIndex.from_arrays([data.trade_date, minute])
     shifted = matrix.groupby(segments).shift()
+    # Sum historical shares before rounding the window cap. A missing slot
+    # in any of the requested sessions invalidates that slot.
+    totals = shifted.groupby(segments).rolling(volume_days).sum().droplevel(0)
+    data[f"volume_sum_{volume_days}"] = totals.stack().reindex(keys).to_numpy()
     history = {}
     for window in (3, 30):
         mean = shifted.groupby(segments).rolling(window).mean().droplevel(0)

@@ -33,7 +33,7 @@ def scenario(root, close, export=False):
     reply = '{"候选":[{"规则":{"factor":"当月持有","slots":["00"],"side":1,"days":1,"entry":85,"exit":50,"session":"全天","size":0.25,"sizing":"固定"}}]}'
     rule = feedback.decode_batch(reply, 1, 1, True, True)[0]["规则"]
     frame = generate_plugin(root,"08_自动研究规则","IF","2026-12-15","2026-12-18",rules.plugin_parameters(rule))
-    policy = Policy(initial_shares=1200000,initial_cash=4800000,open_minutes=1,close_minutes=1)
+    policy = Policy(opportunity_minutes=None, initial_shares=1200000,initial_cash=4800000,open_minutes=1,close_minutes=1)
     result = run_intents(root, frame, policy, Settings())
     metrics = experiment.metrics(result)
     if export:
