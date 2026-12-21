@@ -1,7 +1,7 @@
 {
   "module": "minute_etf_basis",
   "release_date": "2026-12-21",
-  "ufx_portable": {"version": "0.1.2", "target": "Windows 10/11 x64", "live": false},
+  "ufx_portable": {"version": "0.2.0", "target": "Windows 10/11 x64", "live": false},
   "ufx_offline": {"version": "0.1", "launcher": "start_ufx_check.cmd", "live": false},
   "workbuddy_command": "/im00",
   "workbuddy_all_command": "/basis",

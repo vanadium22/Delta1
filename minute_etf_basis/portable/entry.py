@@ -13,12 +13,12 @@ for name in ("TCLLIBPATH", "TCL_LIBRARY", "TK_LIBRARY", "TCL_PACKAGE_PATH"):
 os.environ["TCL_LIBRARY"] = str(local_path(RUNTIME / "tcl/tcl8.6"))
 os.environ["TK_LIBRARY"] = str(local_path(RUNTIME / "tcl/tk8.6"))
 
-from .batch import Batch
+from .batch import Batch, NATIVE
 from . import ufx_check as ui
 from . import ufx_offline as worker
 
-ui.VERSION = "UFX V0.1.2 便携版 · 仅离线"
-ui.REPORT_NOTE = "仅离线，未加载 SDK 或连接交易系统。单项耗时不含批次进程启动。"
+ui.VERSION = "UFX V0.2.0 便携版 · 仅离线"
+ui.REPORT_NOTE = "仅离线，原生检查仅限隔离进程，不调用连接、登录和订阅。单项耗时不含批次进程启动。"
 ui.OUT = ROOT / "报告"
 build = sys.getwindowsversion().build
 ui.HOST = "Windows build %d x64 · 内置 %s" % (build, ui.HOST)
@@ -69,19 +69,29 @@ def self_test():
         for key, (code, _) in results.items()
     ):
         return 24
+    if "final" in results and results["final"][0] != "returned":
+        return 25
     return 0
 
 
 def elapsed_note(job):
     elapsed = time.monotonic() - job.start
-    ui.REPORT_NOTE = f"离线检查耗时 {elapsed:.1f} 秒，单项不含批次启动。未加载 SDK 或连接交易系统。"
+    ui.REPORT_NOTE = f"离线检查耗时 {elapsed:.1f} 秒，单项不含批次启动。原生检查仅限隔离进程，不调用连接、登录和订阅。"
     return elapsed
 
 
 class PortableAccess(ui.Access):
-    instructions = "打开后自动检查。厂商文件请放 SDK，Python37 无需修改。结束后点「导出 TXT + JSON」。"
+    instructions = "自动检测固定包内文件。原生五项联测，不连接服务器。完成后请导出报告。"
+
+    def buttons(self, busy):
+        super().buttons(busy)
+        if not busy and "box" in worker.STEPS:
+            for field in self.paths:
+                field.configure(state="readonly")
 
     def start(self, keys):
+        if len(keys) == 1 and keys[0] in NATIVE:
+            keys = list(NATIVE)
         self.reset()
         self.buttons(True)
         self.status.set("正在离线检查，请稍候…")
@@ -105,7 +115,8 @@ class PortableAccess(ui.Access):
             self.display_result(code, ms)
         self.buttons(False)
         attention = [k for k, (code, _) in results.items()
-                     if worker.MESSAGES[code][0] not in ("通过", "模拟通过")]
+                     if worker.MESSAGES[code][0] not in ("通过", "模拟通过", "已返回")]
+        attention.sort(key=lambda k: k not in NATIVE)
         if attention:
             self.table.selection_set(attention[0])
             self.table.see(attention[0])
@@ -133,13 +144,17 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
     window = Window()
-    window.title("Delta1 交易接入 · V0.1.2 内网离线便携版")
+    window.title("Delta1 交易接入 · V0.2.0 内网离线便携版")
     window.geometry("920x670")
     window.minsize(730, 510)
     panel = PortableAccess(window)
     panel.pack(fill="both", expand=True)
+    if "box" in worker.STEPS:
+        panel.table.see("final")
     for field, folder in zip(panel.paths, directories()):
+        field.configure(state="normal")
         field.insert(0, folder)
+    panel.buttons(False)
     window.after(300, lambda: panel.start(list(worker.STEPS)) if not panel.proc else None)
     window.mainloop()
     return 0

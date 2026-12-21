@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 MODULE = HERE.parent
 OUT = MODULE.parent / "local_artifacts" / "minute_etf_basis" / "portable"
 BASE = Path(sys.base_prefix)
-TITLE = "Delta1_UFX_V0.1.2_Win_x64"
+TITLE = "Delta1_UFX_V0.2.0_Win_x64"
 
 
 def copy(source, target):
@@ -40,7 +40,10 @@ def add_compatibility_runtime(root, app):
             (folder / name).write_bytes(data)
             hashes[name] = hashlib.sha256(data).hexdigest()
     (app / "runtime_manifest.py").write_text("FILES = " + repr(hashes), encoding="ascii")
-    copy(HERE / "batch.py", app / "batch.py")
+    for name in ("batch.py", "native_box.py", "native_child.py", "native_steps.py"):
+        copy(HERE / name, app / name)
+    with (app / "runtime_manifest.py").open("a", encoding="ascii") as manifest:
+        manifest.write("\nSDK_HASHES = {}\n")
     copy(HERE / "复制清单.txt", root / "SDK" / "复制清单.txt")
 
 

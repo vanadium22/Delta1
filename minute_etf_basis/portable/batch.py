@@ -9,10 +9,13 @@ from _sha2 import sha256
 
 from . import ufx_offline as checks
 from .local_paths import local_path
-from .runtime_manifest import FILES
+from .runtime_manifest import FILES, SDK_HASHES
+from .native_steps import STEPS as NATIVE, classify
 
 ROOT = Path(sys.executable).parent.parent
 checks.LOCAL.update(probe="内置 3.7 启动", license="许可文件")
+if SDK_HASHES:
+    checks.LOCAL.update(NATIVE)
 checks.STEPS.clear()
 checks.STEPS.update(checks.LOCAL)
 checks.STEPS.update({k: v[1] for k, v in checks.QUERIES.items()})
@@ -84,7 +87,19 @@ def run_checks(keys, sdk, candidate):
             or len(set(keys)) != len(keys) or not all(isinstance(p, str) and len(p) <= 512 for p in (sdk, candidate))):
         raise ValueError
     rows = []
+    native = None
     for key in keys:
+        if key in NATIVE:
+            if native is None:
+                start = time.monotonic()
+                try:
+                    from .native_box import execute
+                    status, ticks = execute(ROOT)
+                except Exception:
+                    status, ticks = "native_exit", []
+                native = dict(zip(NATIVE, classify(status, ticks, round((time.monotonic()-start)*1000))))
+            rows.append(native[key])
+            continue
         start = time.monotonic()
         try:
             code = inspect(key, sdk, candidate)
@@ -107,9 +122,8 @@ class Batch:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      creationflags=subprocess.CREATE_NO_WINDOW)
         try:
-            self.proc.stdin.write(body)
-            self.proc.stdin.close()
-            self.proc.stdin = None
+            self.proc.stdin.write(body + b"\n")
+            self.proc.stdin.flush()
         except OSError:
             self.proc.kill()
             self.proc.communicate()
@@ -118,10 +132,15 @@ class Batch:
     def poll(self, stop=False):
         cause = "worker"
         if self.proc.poll() is None:
-            if not stop and time.monotonic() - self.start < 35:
+            if not stop and time.monotonic() - self.start < 55:
                 return None
             cause = "stopped" if stop else "timeout"
-            self.proc.kill()
+            self.proc.stdin.close()
+            self.proc.stdin = None
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
         raw = self.proc.communicate()[0]
         try:
             rows = json.loads(raw)
@@ -134,4 +153,4 @@ class Batch:
 
 
 if __name__ == "__main__":
-    print(json.dumps(run_checks(*json.loads(sys.stdin.buffer.read(4096)))))
+    print(json.dumps(run_checks(*json.loads(sys.stdin.buffer.readline(4096)))))
