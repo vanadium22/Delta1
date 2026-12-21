@@ -1,8 +1,25 @@
-# 交易接入 V0.1 离线检查与公司联调方案
+# 交易接入 V0.1.1 离线便携版与公司联调方案
 
 目前可在没有交易账号的情况下检查电脑环境、厂商文件和模拟应答。**V0.1 不加载厂商库，不连接交易系统，没有交易方法。** 登录、心跳及业务查询行均为合成数据，不能据此认定内网接口可用。
 
-## 公司电脑第一次请这样做
+## 全新内网机先用便携包
+
+开发机负责打包，公司办公机可用于中转，内网机无需 Git 或预装 Python。用获准介质复制 Delta1_UFX_V0.1.1_Win_x64.zip，完整解压到本机可写目录，双击「启动离线检查.exe」，点「全部离线检查」，再点「导出 TXT + JSON」。审阅后仅反馈程序旁「报告」中的 TXT。初次目录留空即可，先测再决定是否需要找 IT。见[便携说明](portable/使用说明.txt)。
+
+面向 Windows 10/11 x64，启动器使用 .NET Framework 4.x，内置独立 CPython 3.13.12 x64 和 Tcl/Tk。仅检查系统目录 VC 文件，不能证明 SDK 实际可加载。可选 SDK 和 Python37 目录与 runtime 平级，启动时自动识别。完整包不含厂商文件及账号，不执行候选程序。若界面无法启动且没有安全拦截，可用「离线自检.cmd」检查并生成报告。若终端策略限制运行，停止并反馈提示类型。
+
+### 开发机打包与复核
+
+在公司仓库根目录使用可信的官方 Windows x64 CPython 3.13 完整安装，含 Tcl/Tk、VC 运行库及 Windows 自带的 Framework64 C# 编译器。开发机用该解释器执行以下命令。
+
+```text
+python -I -S -B minute_etf_basis/portable/build.py
+python -B -s minute_etf_basis/portable/verify.py
+```
+
+ZIP 与 SHA-256 在 local_artifacts/minute_etf_basis/portable/，不进 Git。构建只选取明确的项目文件、解释器及标准库，排除 site-packages。验证脚本用于本机刚生成的包，在含空格和中文的临时目录解压，隔离 Python 和 Tcl 搜索路径，分别运行 EXE 自检模式和 CMD，检查结果分布及导出。自检未打开交互窗口，仍需目标机验收。启动器未做公司代码签名。
+
+## 已装研究环境的办公机可选用原入口
 
 1. 等现有 WorkBuddy 任务自然结束或已安全暂停，再按公司流程更新 `codex/company-apps`。无需运行 Demo 或改研究配置。
 2. 双击本目录 [start_ufx_check.cmd](start_ufx_check.cmd)，或在分钟基差应用中打开「交易接入」。独立入口用现有公司 Python 3.10+ x64 和 Tk，不要求安装 Python 3.7，不导入研究界面、行情和 AI 模块。
