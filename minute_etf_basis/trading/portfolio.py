@@ -76,6 +76,27 @@ def next_stage(events, completed, cancelled, base, fraction, unit):
     return []
 
 
+def full_targets(p, pos, events, unit):
+    # Share the available directional budget across simultaneous contract requests.
+    result = [dict(e) for e in events]
+    for e in result:
+        if not e["信号"] or e.get("交易意图") in ("减少", "全部平仓") or e.get("目标仓位") == 0:
+            e.update(目标仓位=0, 交易意图="全部平仓")
+    for side, limit, default in ((1, p.long_limit, 1-p.min_ratio), (-1, p.short_limit, p.max_ratio-1)):
+        group = [e for e in result if e["信号"] == side and e.get("目标仓位") != 0]
+        if not group:
+            continue
+        room = min(1., default if limit is None else limit)
+        individual = group[0].get("范围") == "合约"
+        if individual:
+            other = sum(max(0, side*n) for c,n in pos.lots.items() if c not in {r["code"] for r in result})
+            room = max(0., room-other*unit/pos.base)
+        weights = [e.get("目标仓位", e.get("本次比例", 1.)) for e in group]
+        for e,w in zip(group,weights):
+            e["目标仓位"] = room*w/sum(weights) if individual else room
+    return result
+
+
 def targets(p, pos, events, unit):
     old = {c: n*unit for c, n in pos.lots.items() if n}
     new = old.copy()
@@ -135,7 +156,7 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
          blocked=(), urgent=(), reserved=(), cfg=Settings(), repair=False, allowed=(), unavailable=()):
     etf = PRODUCTS[product][1][:6]
     before = {c: n for c, n in pos.lots.items() if n}
-    start = 0 if minute is None else TIMES.index(minute)+1
+    start = 0 if minute is None else TIMES.index(minute)+int(not cfg.instant)
     if pos.working:
         cancel = []
         for order in pos.working:
@@ -187,6 +208,8 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
             after[code] = held+sign*qty
             need -= qty
     else:
+        if cfg.full_position:
+            events = full_targets(p, pos, events, unit)
         after = targets(p, pos, events, unit)
     changes = []
     for code in sorted(before.keys() | after.keys()):
@@ -246,7 +269,9 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
     end = estimate(profile, start, abs(move), p.forecast_rate, length)[0] if algo == "TWAP" else min(239, start+length-1)
     if opening and not repair:
         end = min(end, TIMES.index(p.open_end))
-    sequential = (p.roll in ("先开后平", "先平后开") and additions and any(not op for _, _, op in changes)
+    if cfg.instant:
+        end = start
+    sequential = (not cfg.instant and p.roll in ("先开后平", "先平后开") and additions and any(not op for _, _, op in changes)
                   and len({d > 0 for _, d, _ in changes}) > 1)
     if sequential:
         if end == start and end < TIMES.index(p.open_end):
@@ -272,6 +297,8 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
         amount += value
         if c == etf or op:
             fee += value*(cfg.etf_fee if c == etf else cfg.open_fee)
+        elif not (cfg.close_fee or cfg.today_fee):
+            pass
         elif pos.prior_lots is None:
             fee = float("nan")
         else:

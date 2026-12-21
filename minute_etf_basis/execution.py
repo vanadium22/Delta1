@@ -31,6 +31,11 @@ class Settings:
     roll_mode: str = "独立"
     twap_at_close: bool = False
 
+    unlimited: bool = False
+    guaranteed: bool = False
+    instant: bool = False
+    full_position: bool = False
+
     def slippage(self, spot, algo, fast=False):
         if self.twap_at_close and algo == "TWAP" and not fast:
             return 0.
@@ -45,7 +50,7 @@ class Settings:
             elif field.name == "open_cutoff":
                 if value not in TIMES:
                     raise ValueError("开仓截止须为交易分钟")
-            elif field.name in ("fast", "sync", "twap_at_close"):
+            elif field.name in ("fast", "sync", "twap_at_close", "unlimited", "guaranteed", "instant", "full_position"):
                 if type(value) is not bool:
                     raise ValueError("开关须为布尔值")
             elif field.name == "quota":
@@ -96,14 +101,18 @@ class Order:
             self.reason = "缺价"
             return 0
         remaining = self.size - self.filled
-        if not fast and self.algo == "TWAP":
+        if cfg.guaranteed:
+            return remaining
+        if not cfg.instant and not fast and self.algo == "TWAP":
             n = TIMES.index(self.end) - TIMES.index(self.start) + 1
             elapsed = TIMES.index(t) - TIMES.index(self.start) + 1
             target = (self.size // self.unit * elapsed // n) * self.unit
             remaining = max(0, target - self.filled)
             rate = cfg.etf_limit if self.code in ETF else 1.
         else:
-            rate = cfg.fast_rate if fast else self.rate
+            rate = cfg.fast_rate if fast else self.rate if self.algo != "TWAP" else cfg.etf_limit if self.code in ETF else 1.
+        if cfg.unlimited:
+            return remaining
         volume = bar[1]
         if pd.isna(volume) or not 0 <= volume < float("inf"):
             self.reason = "缺量"
@@ -133,6 +142,8 @@ def schedule(frame, mapping, cfg):
             raise ValueError(f"{row[0]} 无实际合约 {code}，请核对映射")
         unit = cfg.share_unit if code in ETF else 1
         order = Order(*row, code, unit)
+        if cfg.instant:
+            order.end = order.fast_end = order.start
         if order.size % unit:
             raise ValueError(f"{order.key} 数量须为拆单单位的整数倍")
         if (order.key, code) in seen:
@@ -146,7 +157,7 @@ def schedule(frame, mapping, cfg):
         if any(o.side.endswith("开") for o in futures):
             for order in orders:
                 order.fast_end = min(order.fast_end, cfg.open_cutoff)
-        roll = (cfg.roll_mode != "独立" and len({o.code[:2] for o in futures}) == 1
+        roll = (not cfg.instant and cfg.roll_mode != "独立" and len({o.code[:2] for o in futures}) == 1
                 and {o.side[-1] for o in futures} == {"开", "平"} and len({o.sign for o in futures}) == 2)
         if roll:
             futures.sort(key=lambda o: o.side.endswith("开") == (cfg.roll_mode != "先开后平"))
@@ -160,8 +171,9 @@ def schedule(frame, mapping, cfg):
     return batches
 
 
-def execute(batches, book, t, bars, cfg):
-    used = defaultdict(int)
+def execute(batches, book, t, bars, cfg, used=None):
+    if used is None:
+        used = defaultdict(int)
     for orders in batches:
         amounts = []
         for order in orders:
@@ -172,7 +184,7 @@ def execute(batches, book, t, bars, cfg):
                     order.reason = "可平持仓不足"
                     qty = available
             amounts.append(qty)
-        if (len(orders) >= 2 and orders[1].code not in ETF and cfg.roll_mode in ("先平后开", "先开后平")
+        if (not cfg.guaranteed and len(orders) >= 2 and orders[1].code not in ETF and cfg.roll_mode in ("先平后开", "先开后平")
                 and {o.side[-1] for o in orders if o.code not in ETF} == {"开", "平"}):
             if any(o.filled < o.size and o.side[-1] == orders[0].side[-1] for o in orders):
                 amounts = [qty if o.side[-1] == orders[0].side[-1] else 0 for o, qty in zip(orders, amounts)]

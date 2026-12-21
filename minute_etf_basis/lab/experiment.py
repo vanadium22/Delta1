@@ -24,7 +24,7 @@ from ..trading.simulate import history, simulate
 from . import provider
 from .rules import DEFAULT, HOLD, features, signals, validate
 from .feedback import (DEFAULTS, LONG_ONLY, annual, annual_text, counts, decode_batch, objective, prompt, public_feedback,
-                       diagnose, next_control, rank, reasons, score, sensitivity, statistics)
+                       diagnose, next_control, training_rank, rank, reasons, score, sensitivity, statistics)
 from dashboard.marketdata.bars import _writer_lock
 
 
@@ -403,7 +403,7 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
                 check()
                 current = [t for t in rows if t["轮次"] == n]
                 if not batch["待测"]:
-                    missing = 3-len(rank(current))
+                    missing = 3-len(training_rank(current))
                     need_hold = long_only and not any(t.get("规则") == HOLD for t in rows)
                     if (batch["请求批次"] and missing <= 0 and not need_hold) or budget():
                         break
@@ -439,7 +439,7 @@ def _run(root, config, policy, cfg, ask, report, stop, resume):
                             item["改动检验"] = {p:{k:item[p][k]-ref[p][k] for k in
                                 ("年化收益","回撤","年化双腿成交额倍数","费用率","滑点率")
                                 if item[p].get(k) is not None and ref[p].get(k) is not None}
-                                for p in ("训练","验证")}
+                                for p in ("训练","验证") if p in ref}
                         rows.append(item)
                         batch["待测"].pop(0)
                         if "验证" in item:
@@ -526,7 +526,11 @@ def finish_round(state, n, direction, limit):
     previous = last.get("本轮评分")
     best = score(top[0]) if top else None
     record = score(all_best[0]) if all_best else None
-    stale = 0 if record is not None and (last.get("历史评分") is None or record > last["历史评分"]) else state.get("停滞", 0)+1
+    trained = training_rank(rows)
+    best_train = trained[0]["训练"] if trained else None
+    train_score = best_train["收益"]-best_train["回撤"] if best_train else None
+    previous_train = last.get("训练最高分")
+    stale = 0 if train_score is not None and (previous_train is None or train_score > previous_train) else state.get("停滞", 0)+1
     state["停滞"] = stale
     count = counts(batch)
     alerts = []
@@ -545,7 +549,7 @@ def finish_round(state, n, direction, limit):
     keep = state["配置"]["保留数"]
     state["排行榜"] = [t["编号"] for t in all_best[:keep]]
     history.append(dict(轮次=n, 方向=direction, 统计=count, 提醒="，".join(alerts), 计划=plan,
-                        排名=[t["编号"] for t in top[:keep]], 本轮评分=best, 历史评分=record,
+                        排名=[t["编号"] for t in top[:keep]], 本轮评分=best, 历史评分=record, 训练最高分=train_score,
                         历史年化=max((v for t in all_best if (v := annual(t["验证"])) is not None), default=None),
                         历史收益=max((t["验证"]["收益"] for t in all_best), default=None),
                         变化=best-previous if best is not None and previous is not None else None,

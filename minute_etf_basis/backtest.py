@@ -132,10 +132,16 @@ class Book:
         self.peak = self.last_gross
         for t in TIMES:
             bars = stream[t]
-            execute(batches, self, t, bars, self.cfg)
+            used = defaultdict(int)
+            execute(batches, self, t, bars, self.cfg, used)
+            if after_minute and self.cfg.instant:
+                # Only newly submitted orders can consume the remaining minute volume.
+                prior = len(batches)
+                after_minute(t)
+                execute(batches[prior:], self, t, bars, self.cfg, used)
             gross, exposure, marked = self.mark(day, t, bars)
             self.peak = max(self.peak, gross)
-            if after_minute:
+            if after_minute and not self.cfg.instant:
                 after_minute(t)
         peak = self.peak
         future, etf = [v-old for v, old in zip(marked, self.marked)]
@@ -232,7 +238,7 @@ def run_backtest(source, root, settings=None, *, through=None, progress=None):
                 if order.filled < order.size:
                     order.cancelled_at, order.reason = t, "信号变化撤单"
 
-        book.session(day, stream, batches, cancel if cancellations else None)
+        book.session(day, stream, batches, cancel if cancellations and not cfg.guaranteed else None)
         orders.extend(o.record() for group in batches for o in group)
     if instructions:
         raise ValueError("以下指令日缺行情 " + ", ".join(instructions))

@@ -297,6 +297,49 @@ class Audit(TestCase):
         codes = rolled["成交"].实际标的
         self.assertEqual(codes[codes.str.startswith("IF")].tolist(), ["IF2612", "IF2612", "IF2701"])
 
+    def test_independent_simulation_options(self):
+        from .execution import Order
+        from .strategy_ui import SimulationMenu
+        from unittest.mock import Mock
+        menu = Mock(flags=[Mock() for _ in range(5)])
+        menu.full.get.return_value = False
+        for flag in menu.flags:
+            flag.get.return_value = False
+        SimulationMenu.toggle(menu)
+        for flag in menu.flags:
+            flag.set.assert_called_once_with(True)
+        menu.full.set.assert_not_called()
+        o = Order("2026-12-10","001","IF00","买开",10,"10:00","10:01","TWAP",None,"IF2612",1)
+        def amount(**kw):
+            return o.plan("10:00",(4000.,2),0,Settings(**kw))
+        self.assertEqual([amount(),amount(unlimited=True),amount(guaranteed=True),
+                          amount(instant=True),amount(instant=True,unlimited=True)],[2,5,10,2,10])
+        self.assertEqual(o.plan("10:00",(np.nan,0),0,Settings(guaranteed=True)),0)
+
+    def test_ideal_review(self):
+        from .trade_review import prepare
+        from .strategy_ui import SimulationMenu
+        from unittest.mock import Mock
+        menu = Mock(flags=[Mock() for _ in range(5)])
+        for flag in menu.flags:
+            flag.get.return_value = True
+        menu.full.get.return_value = True
+        cfg = SimulationMenu.settings(menu,Settings())
+        rows = flags((10,"10:00",1),(11,"10:02",0))
+        save_month(self.root,[session(10,9).assign(etf_volume_shares=0.,index_annualized_pct=-8.),
+                              session(11,10).assign(etf_volume_shares=0.,index_annualized_pct=-2.)])
+        for data in (rows,rows.assign(目标仓位=[.25,0.])):
+            out = run_intents(self.root,data,Policy(initial_shares=1200000,fraction=.25,reduce=.25),cfg)
+            fills = out["成交"]
+            self.assertEqual(fills.分钟.tolist(),["10:00"]*2+["10:02"]*2)
+            self.assertEqual(fills.数量.tolist(),[4,1200000]*2)
+            self.assertEqual(fills.手续费.sum()+fills.滑点成本.sum(),0)
+            curves,_ = prepare(self.root,out)
+            self.assertIn("IF2612",curves)
+            self.assertEqual(out["开平基差"].年化变化百分点.tolist(),[6.])
+            self.assertAlmostEqual(out["开平基差"].双腿净损益元.iloc[0],out["周期"].净损益.iloc[0])
+            self.assertEqual(out["组合"].ETF偏离.iloc[-1],0)
+
     def test_12_picker_run_without_tk(self):
         from unittest.mock import Mock, patch
         from .backtest_ui import BacktestPanel, PARAMETERS
@@ -307,17 +350,19 @@ class Audit(TestCase):
             return obj
 
         save_month(self.root, [session(10, 9)])
-        panel = Mock(kind="初步信号", controls=[], picker=field("01_指数低分位开多"),
+        panel = Mock(kind="初步信号", sim_controls=[], controls=[], picker=field("01_指数低分位开多"),
                      end=field(""), sync=field(False), fast=field(False), twap_at_close=field(True))
         panel.config_vars = {k: field(v) for k, v in dict(product="IF", window="1", first="2026-12-10",
                               last="2026-12-10", entry="15", exit="80").items()}
         panel.inputs = {k: field(str(getattr(Settings(), k)*scale)) for k, _, scale in PARAMETERS}
+        panel.simulation.settings.side_effect = lambda cfg: cfg
         panel.policy.values.return_value = Policy()
         panel.root_path.return_value = self.root
         with patch(__package__+".backtest_ui.show"):
             for hit in (False, True):
                 BacktestPanel.run(panel)
-                result = panel.start.call_args.args[0](Mock())
+                result, review = panel.start.call_args.args[0](Mock())
+                self.assertTrue(review[1].empty)
                 self.assertEqual(result["参数"].已复用.iloc[0], hit)
                 self.assertTrue(result["指令"].empty)
                 self.assertEqual(result["每日"].实际净值.iloc[0], 1)

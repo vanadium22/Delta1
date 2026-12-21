@@ -19,12 +19,14 @@ class Benchmark(TestCase):
                                  index_annualized_pct=[-5.,-15.,-20.,10.,-20.]))
         def item():
             return bm.daily(data)["2026-12-14"]
-        self.assertAlmostEqual(item()[0],.1*3/365)
+        self.assertAlmostEqual(item()[0],.2*3/365)
         data.loc[:1,"remaining_days"] = 0
         data.loc[:1,"index_annualized_pct"] = np.nan
-        self.assertIn("到期三档",item()[1])
-        self.assertAlmostEqual(item()[0],.1*3/365)
+        self.assertIn("最远月03",item()[1])
+        self.assertAlmostEqual(item()[0],.2*3/365)
         data.loc[2,"index_annualized_pct"] = np.nan
+        self.assertAlmostEqual(item()[0],.2*3/365)
+        data.loc[4,"index_annualized_pct"] = np.nan
         self.assertIsNone(item()[0])
         self.assertNotIn("基准净值",bm.compare([item()],.1,1))
 

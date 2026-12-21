@@ -28,11 +28,11 @@ def context(data, mapping, calendar, day, p):
     return stages
 
 
-def risk(stages, t, p):
+def risk(stages, t, p, cfg=Settings()):
     return dict(blocked={c for c, (_, block, _) in stages.items() if block},
                 reserved={c for c, (pre, _, name) in stages.items() if pre or name == "到期日"},
                 urgent={c for c, (pre, _, name) in stages.items()
-                        if name == "到期日" or pre and t is not None and t >= force_minute(p)})
+                        if name == "到期日" or pre and t is not None and t >= (p.force_time if cfg.instant else force_minute(p))})
 
 
 def permissions(events, mapping):
@@ -50,13 +50,13 @@ def point(root, rows, p, pos, cfg=Settings()):
         raise ValueError("持仓实际合约缺行情")
     stages = context(bars, mapping, calendar, day, p)
     events = clean(rows.to_dict("records"), mapping)
-    if events and events[0].get("档位") and bars.etf_close.iloc[0] > 0:
+    if not cfg.full_position and events and events[0].get("档位") and bars.etf_close.iloc[0] > 0:
         unit = bars.index_close.iloc[0]*MULTIPLIER[product]/bars.etf_close.iloc[0]
         events = next_stage(events, pos.progress or {}, set(), pos.base, p.fraction, unit)
     return plan(p, pos, events, product=product, day=day, minute=t, allowed=permissions(events, mapping),
                 price=bars.etf_close.iloc[0], index=bars.index_close.iloc[0], cfg=cfg,
                 quotes=dict(zip(bars.contract.str.removesuffix(".CFE"), bars.future_close)),
-                profile=front.loc[front.trade_date.eq(day), "expected"].to_numpy(), **risk(stages, t, p))
+                profile=front.loc[front.trade_date.eq(day), "expected"].to_numpy(), **risk(stages, t, p, cfg))
 
 
 def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None):
@@ -115,7 +115,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                     completed[key] = completed.get(key, 0)+abs(net-last_shares)
                 last_shares = net
             lots = {c: book.net(c) for c in stages if book.net(c)}
-            checks = risk(stages, t, p)
+            checks = risk(stages, t, p, cfg)
             if not net and not lots:
                 closing.clear()
                 carry.clear()
@@ -138,7 +138,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                                       or events[0].get("交易意图") in ("减少", "全部平仓")):
                 cancelled.update(completed)
                 cancelled.update(r["档位"] for r in ticket if "档位" in r)
-            if events and events[0].get("档位") and price > 0:
+            if not cfg.full_position and events and events[0].get("档位") and price > 0:
                 events = next_stage(events, completed, cancelled, base, p.fraction, index*MULTIPLIER[product]/price)
             changed = events and ticket and [(r["code"], r["信号"], r.get("目标仓位")) for r in events] != [
                 (r["code"], r["信号"], r.get("目标仓位")) for r in ticket]

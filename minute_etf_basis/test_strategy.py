@@ -221,7 +221,7 @@ class Simulation(TestCase):
                 normalize_intents(invalid)
 
     def test_switch_replay_input(self):
-        panel = Mock(busy=False, controls=[], result={"每日": pd.DataFrame()})
+        panel = Mock(busy=False, controls=[], sim_controls=[Mock(),Mock()], result={"每日": pd.DataFrame()})
         with patch(__package__+".backtest_ui.show"):
             BacktestPanel.receive(panel, "指令", normalize_signals(EXAMPLE))
             self.assertEqual(panel.result, {})
@@ -254,4 +254,4 @@ class Simulation(TestCase):
             self.assertEqual("收益分析" in items, completed)
             self.assertEqual("决策追溯" in items, kind == "初步信号")
             self.assertEqual("组合" in items, kind == "初步信号")
-            panel.nav.selection_set.assert_called_with("绩效" if completed else "输入")
+            panel.nav.selection_set.assert_called_with("净值" if completed else "输入")

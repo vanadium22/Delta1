@@ -19,15 +19,20 @@ def is_winner(state, trial):
         t.get("轮次") == n for t in state["试验"]) == 1
 
 
+def segments(state,trial):
+    labels = ("训练前",)+PHASES if trial.get("训练前") else PHASES
+    test = state.get("留出") if is_winner(state,trial) else None
+    return labels, [trial.get(k) for k in labels[:-1]]+[test]
+
+
 def overview(state, trial):
-    test = state.get("留出") if is_winner(state, trial) else None
-    parts = [trial.get("训练"), trial.get("验证"), test]
+    labels,parts = segments(state,trial)
     cards, paths, returns = [], [], []
     value = peak = 1.
     dd = 0.
     dates = []
     complete = True
-    for label, m in zip(PHASES, parts):
+    for label, m in zip(labels, parts):
         if not m:
             cards.append({})
             paths.append([])
@@ -58,7 +63,7 @@ def overview(state, trial):
                      年化收益=annualized(value-1,len(returns)), 收益=value-1, 回撤=dd,
                      夏普=mean(returns)*sqrt(252)/vol if vol>1e-12 else None)
     if not complete:
-        paths = [[],[],[]]
+        paths = [[] for _ in labels]
     return [total]+cards, paths
 
 
@@ -77,10 +82,12 @@ def draw(canvas, state, trial):
         canvas.create_text(x,y,text=s,fill=color,anchor=anchor,
                            font=("Microsoft YaHei UI",-size,"bold" if bold else "normal"))
 
-    covered = " + ".join(k for k,c in zip(PHASES,cards[1:]) if c)
+    labels,parts = segments(state,trial)
+    colors = (COLORS[0],*COLORS) if len(parts)==4 else COLORS
+    tints = (TINTS[0],*TINTS) if len(parts)==4 else TINTS
+    covered = " + ".join(k for k,c in zip(labels,cards[1:]) if c)
     text(12,15,"额度净值   /   "+(covered or "暂无已完成阶段"),size=14,bold=True)
-    text(w-12,15,"各段独立起仓 · 不含压力测试",gray,anchor="e")
-    parts = [trial.get("训练"),trial.get("验证"),state.get("留出") if is_winner(state,trial) else None]
+    text(w-12,15,"连续持仓 · 分段归一" if state.get("连续") else "各段独立起仓 · 不含压力测试",gray,anchor="e")
     overlay = {}
     offset = 0.
     for i,(part,block) in enumerate(zip(parts,paths),1):
@@ -94,7 +101,7 @@ def draw(canvas, state, trial):
         offset += nav[-1]-1
     joined = len(overlay)==sum(bool(b) for b in paths)
     if overlay:
-        label = "紫虚线 · 理论贴水" if joined else "紫虚线 · 仅有基准的阶段"
+        label = "紫虚线 · 03 贴水" if state.get("连续") and joined else "紫虚线 · 历史基准" if joined else "紫虚线 · 仅有基准的阶段"
         if any(p and p.get("补算说明","").startswith("按当前") for p in parts):
             label += "（补算）"
         text(w*.49,15,label,"#803aa7",12,"center")
@@ -103,6 +110,8 @@ def draw(canvas, state, trial):
              else "基准缺失 · 详见统计页",gray,12,"center")
     values = [v for phase in paths+list(overlay.values()) for v in phase]
     top, bottom = 52,h-176-min(120,max(65,(h-210)*.36))
+    if h < 410:
+        bottom = h-180
     if values:
         low, high = min(values),max(values)
         pad = max(.001,(high-low)*.08)
@@ -116,17 +125,19 @@ def draw(canvas, state, trial):
         blocks = []
         for i,block in enumerate(paths,1):
             length = available*(len(block)-1)/cards[0]["交易日"] if block else reserve
-            canvas.create_rectangle(x,32,x+length,bottom,fill=TINTS[i] if block else "#eef0f3",outline="white")
-            title = PHASES[i-1]
+            canvas.create_rectangle(x,32,x+length,bottom,fill=tints[i] if block else "#eef0f3",outline="white")
+            title = labels[i-1]
             if length>34 and not (block and i not in overlay and length>98):
-                text(x+length/2,42,title,COLORS[i] if block else gray,12,"center",True)
+                text(x+length/2,42,title,colors[i] if block else gray,12,"center",True)
             if block and i not in overlay and length>98:
                 text(x+length/2,42,title+" · 无基准",gray,12,"center",True)
             if not block:
-                text(x+length/2,(top+bottom)/2,"尚未解锁" if i==3 else "未完成",gray,12,"center")
+                text(x+length/2,(top+bottom)/2,"暂无数据" if title=="留出" else "未完成",gray,12,"center")
             else:
                 blocks.append((i,x,length,block))
             x += length
+        for _,x,_,_ in blocks[1:]:
+            canvas.create_line(x,32,x,bottom,fill="#91a5b6",dash=(3,3))
         for level in (low,(low+high)/2,high):
             text(53,y(level),f"{level:.3f}",gray,11,"e")
             canvas.create_line(59,y(level),w-13,y(level),fill="#cbd6df",dash=(3,4))
@@ -135,17 +146,21 @@ def draw(canvas, state, trial):
             if i in overlay:
                 curve = [(x+j*length/(len(block)-1),y(v)) for j,v in enumerate(overlay[i])]
                 canvas.create_line(*curve,fill="#803aa7",width=2,dash=(5,3))
-            canvas.create_line(*points,fill=COLORS[i],width=2)
+            canvas.create_line(*points,fill=colors[i],width=2)
             a,b = points[-1]
-            canvas.create_oval(a-3,b-3,a+3,b+3,fill=COLORS[i],outline="white")
+            canvas.create_oval(a-3,b-3,a+3,b+3,fill=colors[i],outline="white")
         usage = []
         for i,x,length,block in blocks:
             seq = parts[i-1].get("份额使用序列") or []
             usage.append((x,length,seq if len(seq)==len(block)-1 else []))
-        draw_usage(canvas,usage,59,w-13,bottom+29,h-176)
+        if h >= 410:
+            draw_usage(canvas,usage,59,w-13,bottom+29,h-176)
     else:
         text(w/2,(top+bottom)/2,"缺少完整有效的逐日净值，暂不合并" if covered else "暂无净值",gray,13,"center")
 
+    # Keep four cards. Pre-training contributes to the total only.
+    cards = [cards[0],*cards[-3:]]
+    parts = parts[-3:]
     for i,(label,m) in enumerate(zip(("总体",)+PHASES,cards)):
         x, right, y0 = i*w/4+4,(i+1)*w/4-4,h-162
         color = COLORS[i] if m else gray
@@ -153,7 +168,7 @@ def draw(canvas, state, trial):
         canvas.create_rectangle(x,y0,right,y0+3,fill=color,outline="")
         text(x+10,y0+18,label,color,14,bold=True)
         if not m:
-            msg = ("暂无汇总","未完成","未完成","尚未解锁")[i]
+            msg = ("暂无汇总","未完成","未完成","暂无数据")[i]
             text((x+right)/2,y0+81,msg,gray,14,"center")
             continue
         text(right-10,y0+18,f"{m['交易日']} 交易日",gray,12,"e")
@@ -164,7 +179,8 @@ def draw(canvas, state, trial):
         if overlay:
             base = (annualized(offset,m["交易日"]) if joined else None) if i==0 else parts[i-1].get("基准年化收益率")
             metrics.append(("基准年化",pct(base)))
+            metrics.append(("超额年化",pct(m["年化收益"]-base if base is not None and m["年化收益"] is not None else None)))
         for j,(name,val) in enumerate(metrics):
-            yy = y0+61+j*(21 if overlay else 25)
+            yy = y0+58+j*(18 if overlay else 25)
             text(x+10,yy,name,gray)
             text(right-10,yy,val,color if not j else ink,17 if not j else 13,"e",not j)

@@ -123,7 +123,7 @@ class Decision:
 
 
 def decide(policy, position, *, day, minute, contract, signal, index_price, etf_price,
-           profile, group, restricted=False, force=False):
+           profile, group, restricted=False, force=False, instant=False):
     """Evaluate after minute close. Supply a snapshot of confirmed fills and open orders."""
     p = position
     root = contract[:2]
@@ -138,7 +138,7 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
     if signal not in (-1, 0, 1):
         raise ValueError("未知初步信号")
     # A pre-open risk order can use only carried quantities and historical volume.
-    start = 0 if force and minute is None else TIMES.index(minute)+1
+    start = 0 if force and minute is None else TIMES.index(minute)+int(not instant)
     if start >= len(TIMES):
         return Decision(reason="当日已收盘")
     if p.pending:
@@ -204,6 +204,8 @@ def decide(policy, position, *, day, minute, contract, signal, index_price, etf_
         rate = None
     else:
         end, reason = min(len(TIMES)-1, start+minutes-1), "GPercent"
+    if instant:
+        end, reason = start, "信号分钟成交"
     if not closing and TIMES[end] > policy.open_end:
         end = TIMES.index(policy.open_end)
         reason += "，截至开仓截止"

@@ -204,6 +204,8 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
     if first > last:
         raise ValueError("开始日不能晚于结束日")
     cfg = replace(settings or Settings(), quota=policy.initial_cash, share_unit=100, open_cutoff=policy.open_end)
+    if cfg.full_position:
+        policy = replace(policy, batch_by_base=True, fraction=1., reduce=1., lots=None)
     product = strategy.product if imported is None else imported.期货.iloc[0][:2]
     etf = PRODUCTS[product][1][:6]
     if progress:
@@ -262,7 +264,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
                                  "请复核换月映射和未成交订单")
         expiry = bars.expiry.iloc[0]
         pre, restricted, stage = restrictions(calendar, day, expiry, policy)
-        trigger = force_minute(policy)
+        trigger = policy.force_time if cfg.instant else force_minute(policy)
         profile = bars.expected.to_numpy()
         indices = bars.index_close.to_numpy()
         if tuple(bars.minute_end.dt.strftime("%H:%M")) != TIMES:
@@ -372,7 +374,7 @@ def run_strategy(root, first, last, strategy=Strategy(), policy=Policy(), settin
             else:
                 decision = decide(policy, available, day=day, minute=t, contract=contract, signal=intent,
                                   index_price=indices[i], etf_price=price, profile=profile, group=group,
-                                  restricted=restricted, force=force)
+                                  restricted=restricted, force=force, instant=cfg.instant)
                 reason = decision.reason
             if stage == "日历不足" and reason == "临期禁止开仓或加仓":
                 reason = "日历不足，暂停开仓或加仓"
@@ -459,7 +461,7 @@ def snapshot(frame):
     return str(contract).strip().upper().removesuffix(".CFE"), pos
 
 
-def decide_at(root, row, policy, contract, position):
+def decide_at(root, row, policy, contract, position, instant=False):
     root = output_directory(root)
     day, t, product = row.日期, row.时间, row.期货[:2]
     target = date.fromisoformat(day)
@@ -476,7 +478,8 @@ def decide_at(root, row, policy, contract, position):
     bar = bars.iloc[TIMES.index(t)]
     decision = decide(policy, position, day=day, minute=t, contract=actual, signal=row.信号,
                   index_price=bar.index_close, etf_price=bar.etf_close, profile=bars.expected.to_numpy(),
-                  group="001", restricted=restricted, force=stage == "到期日" or (pre and t == force_minute(policy)))
+                  group="001", restricted=restricted, instant=instant,
+                  force=stage == "到期日" or (pre and t == (policy.force_time if instant else force_minute(policy))))
     if stage == "日历不足":
         return replace(decision, reason="日历不足，暂停新增仓位，请补齐后续交易日。" + decision.reason)
     return decision

@@ -81,6 +81,11 @@ def generate_plugin(root, name, product, first, last, values):
     front = raw.loc[raw.series.eq(product+"00")]
     requested = first, last
     first, last = resolve(front, first, last, product, warmup)
+    if name == "08_自动研究规则" and params["因子"] != "当月持有":
+        days = sorted(front.trade_date.unique())
+        if len(days) <= warmup:
+            raise ValueError(f"策略需要 {warmup} 个预热交易日，当前只有 {len(days)} 日")
+        first = max(first,days[warmup])
     grid = front.loc[front.trade_date.ge(first)]
     config = SimpleNamespace(product=product, etf=PRODUCTS[product][1][:6], calc=calc,
                              allowed=allowed, params=params, first=first, last=last)

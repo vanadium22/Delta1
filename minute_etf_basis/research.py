@@ -66,7 +66,7 @@ def volume_columns(frame):
     return frame
 
 
-def coverage(root, product):
+def local_days(root, product):
     if product not in PRODUCTS:
         raise ValueError("请选择品种")
     base = local_path(output_directory(root)/"parquet"/product)
@@ -76,6 +76,20 @@ def coverage(root, product):
             path = local_path(month/"minutes.parquet")
             if path.is_file():
                 days.update(pd.read_parquet(path, engine="pyarrow", columns=["trade_date"]).trade_date.unique())
+    return sorted(days)
+
+
+def interval(root, product, first, last):
+    if first and last:
+        return first, last
+    days = local_days(root, product)
+    if not days:
+        raise ValueError(f"{product} 当前目录没有本地行情")
+    return first or days[0], last or days[-1]
+
+
+def coverage(root, product):
+    days = local_days(root, product)
     if not days:
         return f"{product} 当前目录没有本地行情"
     log("行情", "本地覆盖", 品种=product, 首日=min(days), 末日=max(days), 交易日数=len(days))

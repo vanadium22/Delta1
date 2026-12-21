@@ -45,7 +45,11 @@ def record(root):
 
 
 def initial():
-    return dict(版本=2, 来源="WorkBuddy", 区间=SPANS, 交易=asdict(POLICY), 撮合=asdict(CFG),
+    # Keep the frozen execution schema for existing WorkBuddy jobs.
+    settings = asdict(CFG)
+    for key in ("instant","full_position","unlimited","guaranteed"):
+        settings.pop(key)
+    return dict(版本=2, 来源="WorkBuddy", 区间=SPANS, 交易=asdict(POLICY), 撮合=settings,
                 分红版本=dividends.VERSION, 配置=dict(品种="IM", 模型="WorkBuddy", 方向=feedback.LONG_ONLY,
                 轮次=0, 调用上限=0, 最少成交日=3, 回撤上限=.05, 保留数=10),
                 试验=[], 轮报=[], 调用=0, tokens=0, 未报用量=0, 日志=[], 状态="待训练", 摘要={})

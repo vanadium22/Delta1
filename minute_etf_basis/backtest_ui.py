@@ -6,12 +6,12 @@ from tkinter import ttk, filedialog
 
 import pandas as pd
 
-from . import dividends
+from . import dividends, trade_review
 from .backtest import Settings, export_results, run_backtest
 from .basis import PRODUCTS
 from .strategy import BatchStrategy, Strategy, run_intents
 from .strategy_runner import BATCH, available, run_saved
-from .strategy_ui import Panel, PolicyForm, display, show, table
+from .strategy_ui import SimulationMenu, interval, Panel, PolicyForm, display, show, table
 from .plugins.forms import PluginForm, toolbar
 from .plugins.runner import generate_plugin, metadata
 from .signals import EXAMPLE, normalize_signals, write_signals, ratio
@@ -30,7 +30,7 @@ PARAMETERS = [
 GROUPS = {
     "回测设置": {"输入": "信号导入", "参数": "回测参数", "费用": "成交与费用"},
     "收益分析": {"绩效": "绩效总览", "净值": "净值曲线", "每日": "每日收益", "分红": "分红明细", "周期": "周期统计", "组合": "组合表现"},
-    "交易明细": {"指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
+    "交易明细": {"基差图": "合约基差图", "开平基差": "开平仓配对", "指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
     "持仓分析": {"持仓": "持仓明细", "资金": "资金占用", "敞口": "净敞口"},
     "决策追溯": {"初步信号": "初步信号", "决策": "决策记录"},
 }
@@ -51,6 +51,8 @@ class BacktestPanel(Panel):
         self.direct = self.button("直接回测", self.run)
         self.joint = self.button("生成交易信号并回测", self.run, "Run.Primary.TButton")
         self.export_button = self.button("导出结果", self.export)
+        self.simulation = SimulationMenu()
+        self.sim_controls = self.simulation.mount(self.bar, self.invalidate)
         self.notice.set("选择本地策略自动生成或复用初步信号，也可导入五列初步信号或九列 v1 指令。")
         side = ttk.Frame(self)
         side.pack(side="left", fill="y", padx=(0, 10))
@@ -67,6 +69,7 @@ class BacktestPanel(Panel):
         self.body = ttk.Frame(self)
         self.body.pack(fill="both", expand=True)
         self.pages = {key: ttk.Frame(self.body) for key in ("输入", "参数", "费用", "净值", "绩效")}
+        self.pages["基差图"] = trade_review.Review(self.body)
         self.context = tk.StringVar(value="支持多选同格式 CSV / XLSX。先核对输入，再设置参数。")
         page = self.pages["输入"]
         self.build_picker(page)
@@ -83,12 +86,19 @@ class BacktestPanel(Panel):
         plot = self.pages["净值"]
         for page in (plot, self.pages["绩效"]):
             ttk.Label(page, textvariable=self.summary, wraplength=540).pack(anchor="w", pady=6)
+        switch = ttk.Frame(plot)
+        switch.pack(fill="x")
+        self.button("查看合约基差",lambda:self.nav.selection_set("基差图"),bar=switch)
+        for title,key in (("收益曲线","净值"),("开平仓配对","开平基差")):
+            self.button(title,lambda k=key:self.nav.selection_set(k),bar=self.pages["基差图"].bar)
         self.canvas = tk.Canvas(plot, background="white", height=320, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.draw)
         self.stats_view = table(self.pages["绩效"])
         self.grid_page = ttk.Frame(self.body)
         self.grid_view = table(self.grid_page)
+        self.picker.set("01_指数低分位开多")
+        self.choose()
         self.navigation()
         self.enable()
 
@@ -172,7 +182,7 @@ class BacktestPanel(Panel):
         self.kind, self.data = "初步信号", pd.DataFrame()
         self.policy.switch(self.config_vars["product"].get())
         self.context.set(self.picker.get() + " · " + self.config_vars["product"].get())
-        self.notice.set("填写起止交易日 YYYY-MM-DD，核对回测参数后点击「生成交易信号并回测」。")
+        self.notice.set("日期留空使用全部本地行情，可填 YYYY-MM-DD，核对回测参数后点击「生成交易信号并回测」。")
         self.result = {}
         show(self.preview, self.data)
         if refresh:
@@ -226,7 +236,7 @@ class BacktestPanel(Panel):
             for key, label in items.items():
                 if key != "组合" or joint:
                     self.nav.insert(group, "end", iid=key, text=label)
-        self.nav.selection_set("绩效" if self.result else "输入")
+        self.nav.selection_set("净值" if self.result else "输入")
 
     def toggle_group(self, event):
         group = self.nav.identify_row(event.y)
@@ -246,26 +256,39 @@ class BacktestPanel(Panel):
         label = self.nav.item(key, "text")
         self.title.set(label + ("   ·   " + self.context.get() if self.kind and key != "输入" else ""))
         page = self.pages.get(key, self.grid_page)
-        if key not in ("输入", "参数", "费用", "净值"):
+        if key in ("开平基差","基差图"):
+            self.nav.item("交易明细",open=True)
+            self.nav.see(key)
+        if key not in ("输入", "参数", "费用", "净值", "基差图"):
             if key in ("资金", "敞口"):
                 cols = ["最大占用", "额度本金"] if key == "资金" else ["收盘敞口"]
                 data = self.result["每日"][["日期", *cols]]
             else:
                 data = self.result[key]
+            if key == "开平基差":
+                self.title.set("开平仓配对 · 先进先出，双腿无法等比例归属时留空，组合收益见周期统计")
             if key == "绩效":
                 data = pd.DataFrame([(k, display(k, v)) for k, v in data.iloc[0].items()], columns=["指标", "数值"])
             if key == "初步信号":
                 data = data.dropna(subset=["信号"])
-            show(self.stats_view if key == "绩效" else self.grid_view, data)
+            view = self.stats_view if key == "绩效" else self.grid_view
+            show(view, data)
+            if key == "开平基差":
+                for col in ("开仓时间","平仓时间"):
+                    view.column(col,width=155)
+                for col in ("方向","手数"):
+                    view.column(col,width=58)
             if data.empty:
                 self.title.set(label + "   ·   暂无记录")
         page.pack(fill="both", expand=True)
 
     def enable(self):
-        for field in self.controls:
+        for field in self.controls + self.sim_controls:
             field.state(["!disabled"])
         self.direct.configure(state="normal" if self.kind == "指令" else "disabled")
         self.joint.configure(state="normal" if self.kind == "初步信号" else "disabled")
+        if self.kind == "指令":
+            self.sim_controls[1].state(["disabled"])
         self.export_button.configure(state="normal" if self.result else "disabled")
 
     def receive(self, kind, data):
@@ -281,7 +304,7 @@ class BacktestPanel(Panel):
         self.end.set("")
         show(self.preview, data)
         self.notice.set("已载入。请核对回测参数和费用。预览前 2,000 行。"
-                        + ("直接回测从空仓开始。" if kind == "指令" else "持仓按模拟成交动态更新。"))
+                        + ("指令固定数量，满仓交易不改写指令，即时按指令起始分钟。" if kind == "指令" else "持仓按模拟成交动态更新。"))
         self.navigation()
         self.enable()
         self.master.select(self)
@@ -316,6 +339,10 @@ class BacktestPanel(Panel):
                    for k, _, scale in PARAMETERS if not joint or k not in ("quota", "share_unit")}
         cfg = Settings(**options, sync=self.sync.get(), fast=self.fast.get(),
                        twap_at_close=self.twap_at_close.get(), roll_mode=policy.roll if joint else self.roll_mode.get())
+        cfg = self.simulation.settings(cfg)
+        if not joint:
+            # v1 already fixes quantity and start time.
+            cfg = replace(cfg, full_position=False)
         root, end, data = self.root_path(), self.end.get().strip(), self.data
         self.output = root
         self.result = {}
@@ -323,10 +350,12 @@ class BacktestPanel(Panel):
             self.data = pd.DataFrame()
             show(self.preview, self.data)
         self.navigation()
-        for field in self.controls:
+        for field in self.controls + self.sim_controls:
             field.state(["disabled"])
 
-        def task(report):
+        def calculate(report):
+            if name:
+                v["first"], v["last"] = interval(root, v["product"], v["first"], v["last"])
             if name and isinstance(config, dict):
                 signals = generate_plugin(root, name, v["product"], v["first"], v["last"], config)
                 return run_intents(root, signals, policy, cfg, through=end, progress=report)
@@ -336,9 +365,16 @@ class BacktestPanel(Panel):
                 return run_intents(root, data, policy, cfg, through=end, progress=report)
             return run_backtest(data, root, cfg, through=end, progress=report)
 
+        def task(report):
+            result = calculate(report)
+            report("核对实际成交合约基差")
+            return result, trade_review.prepare(root,result)
+
         self.start(task, self.ready)
 
-    def ready(self, result):
+    def ready(self, payload):
+        result, review = payload
+        self.pages["基差图"].load(result,review)
         self.result = result
         source = ""
         if "已复用" in result["参数"]:
@@ -405,7 +441,7 @@ class BacktestPanel(Panel):
             c.create_line(92, y, right, y, fill="#d9e3eb")
             c.create_text(86, y, text=f"{low+span*i/4:.6f}", anchor="e")
         for i, (key, color) in enumerate(lines):
-            c.create_text(100+i*130, 14, text=key.replace("额度", "底仓").replace("实际", "峰值占用").replace("基准净值","理论贴水基准"), fill=color, anchor="w")
+            c.create_text(100+i*130, 14, text=key.replace("额度", "底仓").replace("实际", "峰值占用").replace("基准净值","03 贴水基准"), fill=color, anchor="w")
             coords = [(92+(right-92)*j/len(data), bottom-(v-low)/span*(bottom-34))
                       for j, v in enumerate([1., *data[key]])]
             c.create_line(*coords, fill=color, width=2, dash=(6, 3) if i else ())

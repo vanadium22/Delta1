@@ -44,6 +44,27 @@ class LabTests(TestCase):
         cls.rule = dict(rules.DEFAULT, days=1, slots=["01"])
         cls.policy = Policy(initial_shares=1200000, open_minutes=1, close_minutes=1)
 
+    def test_library_continuous(self):
+        from ..lab.replay import replay
+        from copy import deepcopy
+        state = dict(交易=vars(self.policy),撮合=vars(Settings()),
+                     区间={"训练":["2026-12-08","2026-12-10"],"验证":["2026-12-11","2026-12-14"]})
+        original = deepcopy(state)
+        parts,_ = replay(self.root,state,dict(规则=self.rule),"IF")
+        self.assertEqual(state,original)
+        self.assertEqual([m["交易日"] for m in parts.values()],[3,2,4])
+        self.assertEqual(parts["留出"]["日期"][-1],"2026-12-18")
+        self.assertTrue(all(len(m["基准净值"])==m["交易日"] for m in parts.values()))
+        from ..lab import performance
+        from unittest.mock import Mock
+        state["区间"]["训练"][0]="2026-12-09"
+        parts,_ = replay(self.root,state,dict(脚本="enter = basis < 0\nleave = basis > 0",方向值=1),"IF")
+        self.assertEqual(parts["训练前"]["交易日"],2)
+        canvas = Mock()
+        canvas.winfo_width.return_value,canvas.winfo_height.return_value = 860,360
+        performance.draw(canvas,dict(锁定编号=1,留出=parts["留出"],连续=True),dict(parts,编号=1))
+        self.assertEqual(canvas.create_oval.call_count,4)
+
     def test_weekend_boundaries(self):
         self.assertIn("2026-12-07 至 2026-12-18", coverage(self.root, "IF"))
         args = self.root, "2026-12-06", "2026-12-13"
@@ -113,7 +134,7 @@ class LabTests(TestCase):
         path = experiment.run(self.root, self.config, self.policy, Settings(), ask, lambda *_: None, Event())
         result = experiment.load(path)
         self.assertEqual([p[0] for p in prompts], ["test","review"])
-        self.assertIn("验证", prompts[-1][1])
+        self.assertNotIn('"验证"', prompts[-1][1])
         self.assertNotIn("留出", prompts[-1][1])
         self.assertNotIn("2026", prompts[-1][1])
         self.assertEqual(result["tokens"], 146)
@@ -267,6 +288,11 @@ class LabTests(TestCase):
         self.assertIn("超时", s["轮报"][0]["提醒"])
         self.assertEqual(len(s["排行榜"]),3)
         self.assertTrue(any("等待重试" in l for l in s["日志"]))
+        before = experiment.prompt(s)
+        for trial in s["试验"]:
+            if "训练" in trial:
+                trial.update(验证={"收益":99999},状态="未通过",原因="private")
+        self.assertEqual(before,experiment.prompt(s))
         s["留出"] = {"收益":"private"}
         s["试验"][-1]["训练"]["未知"] = "private"
         s["试验"][-1]["依据"] = {"假设":"private"}
@@ -424,5 +450,7 @@ class LabTests(TestCase):
         metrics = experiment.metrics(out)
         self.assertEqual(metrics["年化收益"],stats.额度年化收益率)
         self.assertEqual(metrics["峰值口径年化收益"],stats.实际年化收益率)
-        sent = experiment.public_feedback(dict(状态="候选", 验证=metrics))
-        self.assertAlmostEqual(sent["验证"]["年化收益"],metrics["年化收益"],places=6)
+        sent = experiment.public_feedback(dict(状态="候选", 训练=metrics, 验证=metrics, 留出=metrics))
+        self.assertNotIn("验证",sent)
+        self.assertNotIn("留出",sent)
+        self.assertAlmostEqual(sent["训练"]["年化收益"],metrics["年化收益"],places=6)

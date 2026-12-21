@@ -83,6 +83,21 @@ def reasons(s, cfg):
     return issues
 
 
+def training_rank(rows):
+    return sorted((t for t in rows if "训练" in t),
+                  key=lambda t: t["训练"]["收益"]-t["训练"]["回撤"], reverse=True)
+
+
+def training_view(t, cfg):
+    item = {k:t[k] for k in ("规则","品种","训练","编号","轮次","开始回测") if k in t}
+    if "训练" in item:
+        item["状态"] = "未通过" if reasons(item["训练"], cfg) else "候选"
+    else:
+        item["状态"] = t["状态"]
+        item["原因"] = t.get("原因", "")
+    return item
+
+
 def score(t):
     return t["验证"]["收益"] - t["验证"]["回撤"]
 
@@ -91,13 +106,13 @@ def rank(rows):
     return sorted((t for t in rows if "验证" in t), key=score, reverse=True)
 
 
-def counts(rows):
-    valid = rank(rows)
+def counts(rows, training=False):
+    valid = training_rank(rows) if training else rank(rows)
     return dict(生成=len(rows), 已回测=sum("训练" in t or "开始回测" in t for t in rows),
                 有效=len(valid), 重复=sum(t["状态"] == "重复" for t in rows),
                 失败=sum(t["状态"] in ("格式无效", "模拟异常") for t in rows),
                 淘汰=sum(t["状态"] == "未通过" for t in valid),
-                无成交=sum(not t["验证"]["成交日"] for t in valid))
+                无成交=sum(not t["训练" if training else "验证"]["成交日"] for t in valid))
 
 
 def number(x):
@@ -117,7 +132,7 @@ def public_feedback(trial):
         data["规则"] = validate(trial["规则"])
     safe_reasons = {"临期禁开或日历不足", "不在开仓时段或禁止加仓", "期货方向额度不足", "当日交易频率或额度限制",
                     "ETF 额度或可卖份额不足", "ETF 日内方向或强平预留冲突", "无需调整或不足一手"}
-    for name in ("训练", "验证"):
+    for name in ("训练",):
         if name in trial:
             s = trial[name]
             part = data[name] = {k: number(s[k]) for k in FIELDS if k in s}
@@ -129,8 +144,10 @@ def public_feedback(trial):
     return data
 
 
-def sensitivity(rows):
-    top = rank(rows)
+def sensitivity(rows, training=False):
+    top = training_rank(rows) if training else rank(rows)
+    def measure(t):
+        return t["训练"]["收益"]-t["训练"]["回撤"] if training else score(t)
     pairs = []
     for i, a in enumerate(top[:12]):
         for b in top[i+1:]:
@@ -139,7 +156,7 @@ def sensitivity(rows):
             keys = [k for k in DEFAULT if a["规则"][k] != b["规则"][k]]
             if len(keys) == 1:
                 k = keys[0]
-                pairs.append([k, validate(b["规则"])[k], validate(a["规则"])[k], number(score(a)-score(b))])
+                pairs.append([k, validate(b["规则"])[k], validate(a["规则"])[k], number(measure(a)-measure(b))])
                 if len(pairs) == 4:
                     return pairs
     return pairs
@@ -151,7 +168,7 @@ def objective(state):
     if direction not in DIRECTIONS:
         raise ValueError("研究方向无效")
     stale = state.get("停滞", 0)
-    if stale >= 2:
+    if stale >= 2 and direction != LONG_ONLY:
         alternatives = DIRECTIONS[:-1]
         idx = alternatives.index(direction) if direction in alternatives else 0
         direction = alternatives[(idx+stale-1) % len(alternatives)]
@@ -159,41 +176,36 @@ def objective(state):
 
 
 def diagnose(trial, cfg):
-    """Only categorical observations derived from training and validation may leave the lab."""
-    if "验证" not in trial:
+    if "训练" not in trial:
         return []
-    a, b = trial["训练"], trial["验证"]
     issues = []
-    for m in (a,b):
-        if not m["成交日"]:
-            issues.append("未成交，区分未触发与交易限制")
-            continue
-        cost = m.get("费用率",0)+m.get("滑点率",0)
-        if cost and cost >= abs(m["收益"]):
-            issues.append("成本超过净收益绝对值，扩大开平间距并比较换手")
-        if m.get("红利差额率",0) < 0:
-            issues.append("相对底仓少收红利，核对跨除息持仓影响")
-        if m.get("ETF成交率") is not None and m["ETF成交率"] < .9:
-            issues.append("ETF未足额成交，优先减量或换时段")
-        if m.get("平均份额使用率",1)<.25:
-            issues.append("收盘份额使用不足四分之一，分别检查持仓天数与使用日仓位")
-        if m.get("份额使用日占比",m.get("持仓日占比",1)) < .5:
-            issues.append("多数交易日空仓，检查机会稀疏程度，勿强行增加交易")
-        if m.get("盈利月占比",1) < .5:
-            issues.append("盈利月不足一半，检查收益集中及最差月份")
-        if (m.get("贴水捕获率") is not None and m["贴水捕获率"]<1):
-            issues.append("低于理论贴水，分辨利用率、分红、成本与择时影响")
-        if m["回撤"] > cfg["回撤上限"]:
-            issues.append("回撤超限，先减仓")
-    if (a["收益"]>0) != (b["收益"]>0):
-        issues.append("训练与验证盈亏方向不同，先验证跨期稳定性")
+    m = trial["训练"]
+    if not m["成交日"]:
+        return ["未成交，区分未触发与交易限制"]
+    cost = m.get("费用率",0)+m.get("滑点率",0)
+    if cost and cost >= abs(m["收益"]):
+        issues.append("成本超过净收益绝对值，扩大开平间距并比较换手")
+    if m.get("红利差额率",0) < 0:
+        issues.append("相对底仓少收红利，核对跨除息持仓影响")
+    if m.get("ETF成交率") is not None and m["ETF成交率"] < .9:
+        issues.append("ETF未足额成交，优先减量或换时段")
+    if m.get("平均份额使用率",1)<.25:
+        issues.append("收盘份额使用不足四分之一，分别检查持仓天数与使用日仓位")
+    if m.get("份额使用日占比",m.get("持仓日占比",1)) < .5:
+        issues.append("多数交易日空仓，检查机会稀疏程度，勿强行增加交易")
+    if m.get("盈利月占比",1) < .5:
+        issues.append("盈利月不足一半，检查收益集中及最差月份")
+    if (m.get("贴水捕获率") is not None and m["贴水捕获率"]<1):
+        issues.append("低于理论贴水，分辨利用率、分红、成本与择时影响")
+    if m["回撤"] > cfg["回撤上限"]:
+        issues.append("回撤超限，先减仓")
     return list(dict.fromkeys(issues))
 
 
 def next_control(rows, cfg):
     """Change just one variable of an observed rule, keeping the model budget untouched."""
     seen = [t["规则"] for t in rows if "规则" in t]
-    for t in rank(rows):
+    for t in training_rank(rows):
         spec = t["规则"]
         if cfg["方向"] == LONG_ONLY and spec["side"] != 1:
             continue
@@ -216,10 +228,10 @@ def next_control(rows, cfg):
 
 def prompt(state, review=False, count=None, *, compact=False):
     cfg = DEFAULTS | state["配置"]
-    rows = state["试验"]
+    rows = [training_view(t,cfg) for t in state["试验"]]
     count = count or cfg["候选数"]
     explore = round(count*cfg["探索%"]/100)
-    top = rank(rows)
+    top = training_rank(rows)
     if not top and not cfg.get("起点"):
         explore = count
     history = state.get("轮报", [])
@@ -234,10 +246,7 @@ def prompt(state, review=False, count=None, *, compact=False):
     for t in recent:
         item = public_feedback(t)
         item["不足与待检验改动"] = diagnose(t, cfg)
-        if "改动检验" in t:
-            item["改动效果"] = {p:{k:number(t["改动检验"][p].get(k)) for k in
-                ("年化收益","回撤","年化双腿成交额倍数","费用率","滑点率")} for p in ("训练","验证")}
-        item["未达标"] = {p: reasons(t[p], cfg) for p in ("训练", "验证") if p in t}
+        item["未达标"] = {p: reasons(t[p], cfg) for p in ("训练",) if p in t}
         feedback.append(item)
     passed = [t for t in top if t["状态"] == "候选"]
     shortfalls = {}
@@ -250,8 +259,8 @@ def prompt(state, review=False, count=None, *, compact=False):
                 最少成交日=int(cfg["最少成交日"]), 回撤上限=float(cfg["回撤上限"]),
                 起点=validate(cfg["起点"]) if cfg.get("起点") else None,
                 历史前三=[public_feedback(t) for t in top[:3]], 最近记录=feedback,
-                单参数敏感性=sensitivity(rows), 上轮评分变化=number(history[-1]["变化"]) if history else None,
-                累计=counts(rows), 选项=OPTIONS,
+                单参数敏感性=sensitivity(rows, True),
+                累计=counts(rows, True), 选项=OPTIONS,
                 格式={"候选": [{"规则": dict(DEFAULT, days=min(5,int(state["最大窗口"]))), "假设": "简述", "修改原因": "简述", "预期": "简述", "下一步": "简述"}]})
     if cfg.get("品种")=="全部":
         info["跨标的筛选"]="同一参数在四种标的独立评估。任一标的达标即可保留，按标的分析反馈。"
@@ -283,7 +292,7 @@ def prompt(state, review=False, count=None, *, compact=False):
         info["领先合格规则"] = None
     return ("以低频择机和扣费后跨期稳定为目标，结合历史问题频次及单参数对照提出可证伪的修正。"
             "days 为1至最大窗口的整数。年化收益按252交易日复合，收益字段为区间累计值，份额使用按收盘ETF底仓份数计，多空相加可达200%，平均占用率是双腿名义峰值均值除额度。收益和占用等均为小数，费用与滑点除以额度。分组为笔数和已实现扣费损益/额度，"
-            "时段按成交分钟，合约按匿名顺序，仅供归因。敏感性依次为字段、原值、新值、验证评分差。"
+            "时段按成交分钟，合约按匿名顺序，仅供归因。敏感性依次为字段、原值、新值、训练评分差。"
             +body())
 
 

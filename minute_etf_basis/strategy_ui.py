@@ -11,7 +11,9 @@ from .app_settings import local_path, output_directory
 from .basis import PRODUCTS
 from .decision import Policy
 from .diagnostics import log
-from .research import coverage
+from .research import coverage, interval
+from .execution import Settings
+from dataclasses import replace
 from .plugins.forms import OPTIONS, PluginForm, advanced, policy_args
 from .plugins.runner import generate_plugin, metadata
 from .strategy_runner import available
@@ -68,6 +70,48 @@ def editor(parent, rows):
             parent.columnconfigure(2*i+1, weight=1)
 
     return fields
+
+
+class SimulationMenu:
+    labels = ("零手续费", "零滑点", "无限流动性", "保证成交", "即时成交")
+
+    def __init__(self):
+        self.flags = [tk.BooleanVar() for _ in self.labels]
+        self.full = tk.BooleanVar()
+        self.title = tk.StringVar(value="模拟条件 ▾")
+
+    def mount(self, bar, invalidate):
+        button = ttk.Menubutton(bar, textvariable=self.title)
+        menu = tk.Menu(button, tearoff=False)
+        button.configure(menu=menu)
+        button.pack(side="left", padx=4)
+        menu.add_command(label="一键理想化", command=self.toggle)
+        menu.add_separator()
+        for label, flag in zip(self.labels, self.flags):
+            menu.add_checkbutton(label=label, variable=flag)
+        full = ttk.Checkbutton(bar, text="满仓交易", variable=self.full)
+        full.pack(side="left")
+        def changed(*_):
+            n = sum(v.get() for v in self.flags)
+            self.title.set(f"模拟条件 {n}/5 ▾" if n else "模拟条件 ▾")
+            invalidate()
+        for flag in [*self.flags, self.full]:
+            flag.trace_add("write", changed)
+        return [button, full]
+
+    def toggle(self):
+        value = not all(v.get() for v in self.flags)
+        for flag in self.flags:
+            flag.set(value)
+
+    def settings(self, cfg):
+        free, slip, volume, fill, instant = [flag.get() for flag in self.flags]
+        if free:
+            cfg = replace(cfg, etf_fee=0., open_fee=0., close_fee=0., today_fee=0.)
+        if slip:
+            cfg = replace(cfg, etf_slip=0., future_slip=0.)
+        return replace(cfg, unlimited=volume, guaranteed=fill, instant=instant,
+                       full_position=self.full.get(), fast=cfg.fast and not instant)
 
 
 class PolicyForm(ttk.Frame):
@@ -247,7 +291,7 @@ class InitialPanel(Panel):
         self.button("导出初步信号", lambda: self.save("初步信号", self.data))
         self.button("导出分位", lambda: self.save("分位", self.lines))
         self.enable()
-        self.notice.set("日期格式 YYYY-MM-DD，先准备历史窗口行情。新版脚本可自行指定合约。")
+        self.notice.set("日期留空使用全部本地行情，默认卖ETF买期货。新版脚本可自行指定合约。")
         controls = ttk.Frame(self)
         controls.pack(fill="x")
         self.picker = ttk.Combobox(controls, state="readonly", width=25)
@@ -365,6 +409,7 @@ class InitialPanel(Panel):
 
         name, params = self.plugin.name, self.plugin.values()
         def task(_):
+            v["first"], v["last"] = interval(root, strategy.product, v["first"], v["last"])
             if not name:
                 return generate(root, v["first"], v["last"], strategy)
             frame = generate_plugin(root, name, strategy.product, v["first"], v["last"], params)
@@ -395,10 +440,12 @@ class TradePanel(Panel):
         super().__init__(parent, directory)
         self.data = self.orders = pd.DataFrame()
         self.revision = 0
+        self.simulation = backtest.simulation
         self.button("导入初步信号", self.load)
         self.button("生成交易信号", self.run, "Primary.TButton")
         self.button("发送到回测", lambda: backtest.receive("指令", self.orders))
         self.button("导出指令 v1", lambda: self.save("指令", self.orders))
+        self.simulation.mount(self.bar, self.invalidate)
         self.notice.set("选择一个决策分钟，填写当时已确认的持仓。多日动态决策请直接发送初步信号到回测。")
         tabs = ttk.Notebook(self)
         tabs.pack(fill="both", expand=True)
@@ -505,6 +552,9 @@ class TradePanel(Panel):
             self.notice.set(f"{row.日期} {row.时间} · {decision.reason} · {len(self.orders)} 条指令。"
                             "直接回测从空仓开始，不带入持仓快照。")
 
+        cfg = self.simulation.settings(Settings())
+        if cfg.full_position:
+            policy = replace(policy, fraction=1., reduce=1., batch_by_base=True, lots=None)
         if (self.multi_snapshot is not None or len(rows.columns) > 5 or not rows.期货.str.endswith("00").all()
                 or any(getattr(policy, k) != getattr(Policy(), k) for k in policy_args(self.policy.fields))):
             data = self.multi_snapshot if self.multi_snapshot is not None else frame
@@ -523,6 +573,6 @@ class TradePanel(Panel):
                             int(data.可用份额.iloc[0]) if "可用份额" in data else None,
                             any(v.pending for _, v in positions) and not working,
                             prior_lots=prior, progress=completed, working=tuple(working))
-            self.start(lambda _: point(root, rows, policy, inv), ready)
+            self.start(lambda _: point(root, rows, policy, inv, cfg), ready)
         else:
-            self.start(lambda _: decide_at(root, row, policy, contract, pos), ready)
+            self.start(lambda _: decide_at(root, row, policy, contract, pos, cfg.instant), ready)

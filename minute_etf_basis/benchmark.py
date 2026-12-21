@@ -14,33 +14,25 @@ from . import research
 from .utilization import usage_stats
 
 COLUMNS = ["trade_date","anchor_date","slot","minute_end","remaining_days","index_annualized_pct"]
-FIELDS = ("基准累计收益率","基准年化收益率","超额年化收益率","贴水捕获率","单位仓位捕获率","基准三档日","基准缺失日")
+FIELDS = ("基准累计收益率","基准年化收益率","超额年化收益率","贴水捕获率","单位仓位捕获率","基准缺失日")
 LOCK = RLock()
 
 
 def daily(frame):
-    """Average minutes within each slot first. Only expiry permits dropping 00."""
-    data = frame.copy()
-    data["rate"] = data.index_annualized_pct.replace([np.inf,-np.inf],np.nan)
-    grouped = data.groupby(["trade_date","slot"])
-    means = grouped.rate.mean().unstack().reindex(columns=["00","01","02","03"])
-    counts = grouped.rate.count().unstack().reindex(columns=means.columns).fillna(0)
-    front = data.loc[data.slot.eq("00")]
-    expiry = front.remaining_days.eq(0).groupby(front.trade_date).all().reindex(means.index,fill_value=False)
-    anchors = data.groupby("trade_date").anchor_date
-    prior = anchors.first()
-    gaps = (pd.to_datetime(means.index.to_series())-pd.to_datetime(prior)).dt.days
-    valid = (anchors.nunique()==1) & gaps.gt(0) & means.iloc[:,1:].notna().all(axis=1) & (expiry | means["00"].notna())
-    means.loc[expiry,"00"] = np.nan
-    rates = -means.mean(axis=1)/100
-    partial = counts.iloc[:,1:].ne(240).any(axis=1) | (~expiry & counts["00"].ne(240))
+    """03 is the farthest listed contract on each session, including roll days."""
     result = {}
-    for d in means.index:
-        if not valid[d]:
-            result[d] = [None,"缺档或日期异常"]
-        else:
-            label = "到期三档" if expiry[d] else "四档"
-            result[d] = [float(rates[d]*gaps[d]/365), label+("·分钟不全" if partial[d] else "")]
+    for day, rows in frame.groupby("trade_date"):
+        far = rows.loc[rows.slot.eq("03")]
+        rates = far.index_annualized_pct.replace([np.inf, -np.inf], np.nan).dropna()
+        if rates.empty or far.anchor_date.nunique(dropna=False) != 1:
+            result[day] = [None, "03缺档或日期异常"]
+            continue
+        gap = (pd.Timestamp(day) - pd.Timestamp(far.anchor_date.iloc[0])).days
+        if not gap > 0:
+            result[day] = [None, "日期异常"]
+            continue
+        label = "最远月03" + ("·分钟不全" if len(rates) != 240 else "")
+        result[day] = [float(-rates.mean()/100*gap/365), label]
     return result
 
 
@@ -51,7 +43,7 @@ def stamp(path):
 
 @lru_cache(128)
 def month(root,product,days,version):
-    path = local_path(root/".minute_etf_basis"/"benchmark-v1"/product/(days[0][:7]+".json"))
+    path = local_path(root/".minute_etf_basis"/"benchmark-03-v2"/product/(days[0][:7]+".json"))
     try:
         cache = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
     except (ValueError,UnicodeError):
@@ -97,7 +89,7 @@ def series(root,product,dates):
 def compare(items,annual,usage):
     from .backtest import annualized
     missing = sum(v is None for v,_ in items)
-    result = dict(基准三档日=sum(label.startswith("到期三档") for _,label in items),基准缺失日=missing,
+    result = dict(基准缺失日=missing,
                   基准分钟不足日=sum("分钟不全" in label for _,label in items))
     if missing or not items:
         return result
@@ -148,7 +140,7 @@ def describe(m):
         return "—" if m.get(k) is None else f"{m[k]:.2%}"
     return (f"理论贴水年化 {pct('基准年化收益率')}，超额年化 {pct('超额年化收益率')}，"
             f"捕获率 {pct('贴水捕获率')}，单位仓位捕获率 {pct('单位仓位捕获率')}，"
-            f"到期三档 {int(m.get('基准三档日',0))} 日，分钟不足 {int(m.get('基准分钟不足日',0))} 日")
+            f"分钟不足 {int(m.get('基准分钟不足日',0))} 日")
 
 
 def curves(m):

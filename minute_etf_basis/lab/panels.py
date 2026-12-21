@@ -120,7 +120,7 @@ class Lab(ttk.Frame):
         form.pack(fill="x", pady=6)
         self.fields = editor(form, [
             (("品种","组合",["IF","IH","IC","IM",screen.ALL]), ("起始","起始日",""), ("结束","结束日","")),
-            (("方向","研究方向",list(DIRECTIONS)),
+            (("方向","研究方向",[LONG_ONLY,*DIRECTIONS[:-1]]),
              ("轮次","最多轮次","6"), ("分钟","每次运行分钟","60")),
             (("训练%","训练 %","60"), ("验证%","验证 %","20"), ("调用上限","总调用上限","12")),
             (("最少成交日","每段最少成交日","3"), ("回撤上限","最大回撤 %","5"), ("并行","并行回测","2")),
@@ -136,12 +136,12 @@ class Lab(ttk.Frame):
         self.models(settings.data.get("research_models", {}))
         self.note = tk.StringVar(value="新建研究沿用回测页的两腿同步开关、交易参数和模拟费用。")
         ttk.Label(self, textvariable=self.note, wraplength=770).pack(anchor="w", pady=5)
-        ttk.Label(self, text=lab.dividends.STATUS+"。企业模型仅接收规则和训练、验证的脱敏统计。留出结果不反馈。网络调用可能计费，暂停在当前请求或交易日结束后生效。",
+        ttk.Label(self, text=lab.dividends.STATUS+"。企业模型仅接收规则和训练脱敏统计。验证、留出不反馈。网络调用可能计费，暂停在当前请求或交易日结束后生效。",
                   wraplength=770).pack(anchor="w")
         front = ttk.Frame(self)
         front.pack(fill="x", pady=3)
         ttk.Label(front,text="自主目标（发至企业 API）").pack(side="left")
-        self.goal = tk.StringVar(value="寻找低换手机会，比较满仓持有和择时，检验近期及不同贴水环境下的稳定性")
+        self.goal = tk.StringVar(value="优先卖ETF买期货吃贴水，寻找低换手机会，比较满仓持有和择时，检验近期及不同贴水环境下的稳定性")
         ttk.Entry(front,textvariable=self.goal).pack(side="left",expand=True,fill="x")
         button(front,"一键自主研究",self.autonomous)
         button(front,"续跑自主研究",lambda: self.autonomous(True))
@@ -290,6 +290,7 @@ class Lab(ttk.Frame):
         p = panel.policy.values()
         options = {k: float(panel.inputs[k].get())/scale for k, _, scale in PARAMETERS if k not in ("quota","share_unit")}
         settings = Settings(**options, sync=panel.sync.get(), fast=panel.fast.get(), twap_at_close=panel.twap_at_close.get())
+        settings = panel.simulation.settings(settings)
         from time import monotonic
         deadline = monotonic()+cfg["分钟"]*60
         def ask(name, question):
@@ -366,7 +367,7 @@ class Library(ttk.Frame):
         actions = ttk.Frame(self)
         actions.pack(fill="x")
         self.product_filter = tk.StringVar(value=screen.ALL)
-        self.side_filter = tk.StringVar(value=screen.ALL)
+        self.side_filter = tk.StringVar(value=screen.LONG)
         for title,var,choices in (("标的",self.product_filter,list(screen.PRODUCTS)+["共享资金"]),
                                   ("方向",self.side_filter,[screen.LONG,screen.SHORT])):
             ttk.Label(actions,text=title).pack(side="left")
@@ -390,16 +391,23 @@ class Library(ttk.Frame):
         self.tree.bind("<<TreeviewSelect>>", self.show)
         detail = ttk.Notebook(self)
         detail.pack(fill="both", expand=True)
-        self.chart = tk.Canvas(detail, background="#f5f8fa", height=410, highlightthickness=0)
+        page = ttk.Frame(detail)
+        self.replay_note = tk.StringVar()
+        ttk.Label(page,textvariable=self.replay_note,wraplength=850).pack(anchor="w")
+        self.chart = tk.Canvas(page, background="#f5f8fa", height=410, highlightthickness=0)
         self.chart.bind("<Configure>", self.show)
         self.text = ScrolledText(detail, height=9, wrap="word")
-        detail.add(self.chart, text="分段绩效")
-        detail.add(self.text, text="策略源码、参数与成交统计")
+        self.chart.pack(fill="both",expand=True)
+        detail.add(page, text="全历史绩效")
+        detail.add(self.text, text="原研究记录与源码")
         self.bind("<Map>", lambda _: self.refresh())
 
     def refresh(self, selected=None):
+        if self.loading:
+            self.cancel_replay.set()
         self.items.clear()
         self.overlays.clear()
+        self.replay_note.set("")
         self.tree.delete(*self.tree.get_children())
         self.text.delete("1.0", "end")
         self.chart.delete("all")
@@ -415,6 +423,8 @@ class Library(ttk.Frame):
             for trial in state["试验"] or [dict(轮次=0, 状态="尚无结果")]:
                 actual = trial.get("品种",product)
                 side = screen.label(trial)
+                if side == "—" and state["配置"].get("方向")==LONG_ONLY:
+                    side = screen.LONG
                 if self.product_filter.get() not in (screen.ALL,actual) or self.side_filter.get() not in (screen.ALL,side):
                     continue
                 locked = performance.is_winner(state,trial)
@@ -454,7 +464,7 @@ class Library(ttk.Frame):
         try:
             key,values = self.completed.get_nowait()
             self.loading = None
-            if key in self.items:
+            if key in self.items and values is not None:
                 self.overlays[key] = values
             self.show()
         except Empty:
@@ -465,30 +475,41 @@ class Library(ttk.Frame):
     def show(self, *_):
         if not self.tree.selection():
             return
+        if self.loading and self.loading != self.tree.selection()[0]:
+            self.cancel_replay.set()
         path, state, trial, test, stress = self.chosen()
         key = self.tree.selection()[0]
         product = trial.get("品种",state["配置"]["品种"])
-        if product in screen.PRODUCTS and any(trial.get(k) and not trial[k].get("基准净值")
-                                              for k in ("训练","验证")):
+        if product in screen.PRODUCTS and any(k in trial for k in ("规则","脚本","基准")):
             if key not in self.overlays and self.loading is None:
                 self.loading = key
-                root = path.parent.parent.parent
-                spans = state["区间"]
-                source = {k:trial[k] for k in ("训练","验证") if k in trial}
+                self.cancel_replay = cancel = Event()
                 def load_overlay():
+                    from .replay import replay
                     try:
-                        values = benchmark.historical(root,product,spans,source)
-                    except Exception:
-                        values = {k:dict(补算说明="补算失败，请核对原记录及行情") for k in source}
+                        values = replay(path.parents[2],state,trial,product,cancel)
+                    except InterruptedError:
+                        values = None
+                    except Exception as exc:
+                        diag.log("研究","连续回放失败",error=exc)
+                        values = None, str(exc)
                     self.completed.put((key,values))
                 Thread(target=load_overlay,daemon=True).start()
-            additions = self.overlays.get(key)
-            trial = dict(trial)
-            for phase in ("训练","验证"):
-                if trial.get(phase) and not trial[phase].get("基准净值"):
-                    extra = additions.get(phase,{}) if additions is not None else dict(补算说明="正在补算基准")
-                    trial[phase] = dict(trial[phase],**extra)
-        performance.draw(self.chart,state,trial)
+            parts, note = self.overlays.get(key,(None,"正在连续回放…"))
+            if parts:
+                view = dict(锁定编号=1, 留出=parts.get("留出"), 连续=True)
+                performance.draw(self.chart,view,dict(parts,编号=1))
+                cells = list(self.tree.item(key,"values"))
+                cells[6:9] = [annual_text(parts.get(k)) for k in performance.PHASES]
+                cells[9] = f"{parts['留出']['回撤']:.2%}" if "留出" in parts else "—"
+                self.tree.item(key,values=cells)
+                self.replay_note.set("连续回放 · 仅人工查看，已看留出不再盲测 · "+str(note))
+            else:
+                performance.draw(self.chart,state,trial)
+                self.replay_note.set("原分段记录 · "+note)
+        else:
+            performance.draw(self.chart,state,trial)
+            self.replay_note.set("原分段记录 · 无可回放的单品种规则")
         lines = [f"任务 {state['状态']}   {trial.get('来源','旧记录')}   {trial.get('原因','')}  {trial.get('依据','')}",
                  trial.get("脚本") or f"规则   {json.dumps(trial.get('规则'), ensure_ascii=False)}",
                  f"样本   {state['区间']}    主模型 {state['配置']['模型']}    本轮 {trial.get('模型','—')}",
@@ -563,10 +584,10 @@ class Library(ttk.Frame):
         for key, value in plugin_parameters(trial["规则"]).items():
             panel.plugin.fields[key].set(value)
         panel.config_vars["product"].set(trial.get("品种",state["配置"]["品种"]))
-        start, end = state["区间"]["验证"]
+        start, end = "", ""
         panel.config_vars["first"].set(start)
         panel.config_vars["last"].set(end)
-        panel.notice.set("已载入本轮策略及验证日期。交易参数与费用沿用当前页面，请核对后回测。")
+        panel.notice.set("已载入本轮策略，日期留空回测全部行情。交易参数与费用沿用当前页面，请核对后回测。")
         self.master.select(panel)
 
     def seed(self):
@@ -580,6 +601,9 @@ class Library(ttk.Frame):
         elif ctrl.seed["factor"] in ("当月持有", "初步信号00") or state["配置"]["方向"] == LONG_ONLY:
             ctrl.fields["方向"].set(LONG_ONLY)
         ctrl.seed_end = state["区间"]["留出" if "留出" in state else "验证"][1]
+        parts,_ = self.overlays.get(self.tree.selection()[0],(None,None))
+        if parts:
+            ctrl.seed_end = max(ctrl.seed_end,max(m["日期"][-1] for m in parts.values()))
         ctrl.fields["品种"].set(trial.get("品种",state["配置"]["品种"]))
         ctrl.note.set(f"第一轮复验所选规则，后续轮次继续优化。留出段须晚于 {ctrl.seed_end}。")
         self.master.select(ctrl)
