@@ -23,6 +23,7 @@ from .diagnostics import log
 from .backtest_ui import BacktestPanel
 from .strategy_ui import InitialPanel, TradePanel
 from .sample import REPO
+from .ufx_check import Access
 
 
 BG = "#edf2f7"
@@ -70,6 +71,7 @@ class App:
         self.lab = Lab(tabs, directory, self.settings, backtest)
         tabs.add(self.lab, text="AI 研究")
         tabs.add(self.lab.library, text="策略库")
+        tabs.add(Access(tabs), text="交易接入")
         settings_tabs = ttk.Notebook(tabs)
         tabs.add(settings_tabs, text="设置")
         accounts = ttk.Frame(settings_tabs, padding=12, style="Panel.TFrame")

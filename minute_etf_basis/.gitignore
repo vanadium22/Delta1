@@ -1,3 +1,14 @@
 *.local.json
 __pycache__/
 /localsetting/
+*.dll
+*.pyd
+*.lib
+*.ini
+*.dat
+*.rar
+*.pem
+*.pfx
+*.key
+ufx_offline_*.json
+ufx_offline_*.txt
