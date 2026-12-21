@@ -25,7 +25,7 @@ class Launcher {
         if (!check && code != 0) {
             MessageBox.Show("启动未完成（" + code + "）。请完整解压到本机可写目录，保留 runtime 子目录。\n"
                 + "可双击“离线自检.cmd”记录结果。若公司安全软件拦截，请停止并反馈提示类型，不要关闭防护。",
-                "Delta1 UFX V0.1.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                "Delta1 UFX V0.1.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         return code;
     }

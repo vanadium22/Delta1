@@ -13,10 +13,12 @@ for name in ("TCLLIBPATH", "TCL_LIBRARY", "TK_LIBRARY", "TCL_PACKAGE_PATH"):
 os.environ["TCL_LIBRARY"] = str(local_path(RUNTIME / "tcl/tcl8.6"))
 os.environ["TK_LIBRARY"] = str(local_path(RUNTIME / "tcl/tk8.6"))
 
+from .batch import Batch
 from . import ufx_check as ui
 from . import ufx_offline as worker
 
-ui.VERSION = "UFX V0.1.1 便携版 · 仅离线"
+ui.VERSION = "UFX V0.1.2 便携版 · 仅离线"
+ui.REPORT_NOTE = "仅离线，未加载 SDK 或连接交易系统。单项耗时不含批次进程启动。"
 ui.OUT = ROOT / "报告"
 build = sys.getwindowsversion().build
 ui.HOST = "Windows build %d x64 · 内置 %s" % (build, ui.HOST)
@@ -52,25 +54,73 @@ def self_test():
     if not interp.call("info", "patchlevel").startswith("8.6") or not (RUNTIME / "tcl/tk8.6/tk.tcl").is_file():
         return 22
     sdk, candidate = directories()
-    results = {}
-    for key in worker.STEPS:
-        start = time.monotonic()
-        path = (candidate if key == "runtime" else sdk) if key in worker.LOCAL else ""
-        process = ui.launch(key, path)
-        while process.poll() is None and time.monotonic() - start < 10:
-            time.sleep(0.02)
-        code = ui.finish(process, "timeout" if process.poll() is None else None)
-        results[key] = code, round(1000 * (time.monotonic() - start))
+    job = Batch(list(worker.STEPS), sdk, candidate)
+    results = job.poll()
+    while results is None:
+        time.sleep(0.05)
+        results = job.poll()
+    elapsed_note(job)
     try:
         ui.export(results)
     except (OSError, ValueError):
         return 23
-    if results["host"][0] != "ok" or any(
+    if len(results) != len(worker.STEPS) or results["host"][0] != "ok" or results["probe"][0] != "verified37" or any(
         code in {"worker", "timeout", "mock"} or (key not in worker.LOCAL and code != "sample")
         for key, (code, _) in results.items()
     ):
         return 24
     return 0
+
+
+def elapsed_note(job):
+    elapsed = time.monotonic() - job.start
+    ui.REPORT_NOTE = f"离线检查耗时 {elapsed:.1f} 秒，单项不含批次启动。未加载 SDK 或连接交易系统。"
+    return elapsed
+
+
+class PortableAccess(ui.Access):
+    instructions = "打开后自动检查。厂商文件请放 SDK，Python37 无需修改。结束后点「导出 TXT + JSON」。"
+
+    def start(self, keys):
+        self.reset()
+        self.buttons(True)
+        self.status.set("正在离线检查，请稍候…")
+        self.keys = keys
+        try:
+            self.proc = Batch(keys, *(field.get().strip().strip('"') for field in self.paths))
+        except (OSError, ValueError):
+            self.buttons(False)
+            self.status.set("无法开始，请检查目录长度和系统对子进程的限制。")
+            return
+        self.timer = self.after(60, self.poll)
+
+    def poll(self, stop=False):
+        results = self.proc.poll(stop)
+        if results is None:
+            self.timer = self.after(60, self.poll)
+            return
+        elapsed = elapsed_note(self.proc)
+        self.proc = None
+        for self.key, (code, ms) in results.items():
+            self.display_result(code, ms)
+        self.buttons(False)
+        attention = [k for k, (code, _) in results.items()
+                     if worker.MESSAGES[code][0] not in ("通过", "模拟通过")]
+        if attention:
+            self.table.selection_set(attention[0])
+            self.table.see(attention[0])
+        self.status.set(f"已记录 {len(results)}/{len(self.keys)} 项，耗时 {elapsed:.1f} 秒。请导出并反馈报告。")
+
+    def stop(self):
+        if self.proc:
+            self.after_cancel(self.timer)
+            self.poll(True)
+
+    def destroyed(self, event):
+        if event.widget is self and self.proc:
+            self.after_cancel(self.timer)
+            self.proc.poll(True)
+            self.proc = None
 
 
 class Window(ui.tk.Tk):
@@ -83,13 +133,14 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
     window = Window()
-    window.title("Delta1 交易接入 · V0.1.1 内网离线便携版")
+    window.title("Delta1 交易接入 · V0.1.2 内网离线便携版")
     window.geometry("920x670")
     window.minsize(730, 510)
-    panel = ui.Access(window)
+    panel = PortableAccess(window)
     panel.pack(fill="both", expand=True)
     for field, folder in zip(panel.paths, directories()):
         field.insert(0, folder)
+    window.after(300, lambda: panel.start(list(worker.STEPS)) if not panel.proc else None)
     window.mainloop()
     return 0
 

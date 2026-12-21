@@ -1,0 +1,15 @@
+将获准使用的以下文件直接放在本目录，不要再套一层文件夹。
+来自 UFXAsynDemo_Python3.7.6-64.rar 的顶层目录。
+
+先复制两个二进制文件，检查位数和依赖
+py_t2sdk.cp37-win_amd64.pyd
+t2sdk.dll
+
+有授权且方便时可一起复制以下三项，在本机静态核查
+license.dat
+t2sdk.ini
+subscriber.ini
+
+请保持文件原名和内容不变，不要复制 common.py、其他脚本、缓存、订阅历史或锁文件。
+不需要 t2sdk.lib。不要把任何厂商文件放入 Python37 或 runtime。
+不要把有真实配置、授权文件的目录传回。只反馈已审阅的脱敏 TXT。

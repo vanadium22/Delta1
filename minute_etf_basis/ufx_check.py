@@ -60,9 +60,12 @@ def row(key, result, elapsed):
             "状态": status, "本地耗时ms": elapsed, "诊断码": result, "说明": advice}
 
 
+REPORT_NOTE = "未加载 SDK，未连接、登录或收发真实消息。耗时含进程启动。"
+
+
 def report(results):
     records = [row(k, *results[k]) for k in STEPS if k in results]
-    heading = [VERSION, HOST, "未加载 SDK，未连接、登录或收发真实消息。耗时含进程启动。",
+    heading = [VERSION, HOST, REPORT_NOTE,
                f"已记录 {len(records)}/{len(STEPS)} 项，未记录项未验证。"]
     lines = [" · ".join(map(str, rec.values())) for rec in records]
     return "\n".join(heading + lines), json.dumps(
@@ -80,6 +83,8 @@ def export(results):
 
 
 class Access(ttk.Frame):
+    instructions = "先点「全部离线检查」。目录可留空，请勿输入密码。SDK 目录放置二进制和两份 INI。"
+
     def __init__(self, master):
         super().__init__(master, padding=10)
         self.proc = None
@@ -89,7 +94,7 @@ class Access(ttk.Frame):
         self.rowconfigure(5, weight=1)
         ttk.Label(self, text=f"{VERSION}     {HOST}     连接 / 登录 / 心跳均未启用",
                   foreground="#135882").grid(sticky="w")
-        ttk.Label(self, text="先点「全部离线检查」。目录可留空，请勿输入密码。SDK 目录放置二进制和两份 INI。").grid(sticky="w")
+        ttk.Label(self, text=self.instructions).grid(sticky="w")
         for title in ("SDK 目录", "Python 3.7 目录"):
             bar = ttk.Frame(self)
             bar.grid(sticky="ew", pady=2)
@@ -199,6 +204,10 @@ class Access(ttk.Frame):
     def record(self, result):
         self.proc = None
         ms = round((time.monotonic() - self.started) * 1000)
+        self.display_result(result, ms)
+        self.next_step()
+
+    def display_result(self, result, ms):
         self.results[self.key] = (result, ms)
         rec = row(self.key, result, ms)
         self.table.item(self.key, values=[rec[k] for k in self.table["columns"]], tags=(rec["状态"],))
@@ -207,7 +216,6 @@ class Access(ttk.Frame):
         self.log.see("end")
         self.log.configure(state="disabled")
         self.describe()
-        self.next_step()
 
     def stop(self):
         self.pending.clear()

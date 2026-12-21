@@ -120,7 +120,7 @@ def runtime_present(root):
     return True
 
 
-def static_check(key, folder):
+def static_check(key, folder, *, separate_license=False):
     if key == "host":
         return "ok" if os.name == "nt" and sys.maxsize > 2**32 and sys.version_info >= (3, 10) else "host"
     if not folder:
@@ -130,6 +130,8 @@ def static_check(key, folder):
         if not root.is_dir():
             return "path"
         names = {"sdk": (*BINARY[:2], "license.dat"), "runtime": BINARY[2:]}.get(key)
+        if key == "sdk" and separate_license:
+            names = BINARY[:2]
         for name in names or (INI[key],):
             path = local_path(root / name)
             if not path.is_file() or not path.stat().st_size:

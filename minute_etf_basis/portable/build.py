@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 MODULE = HERE.parent
 OUT = MODULE.parent / "local_artifacts" / "minute_etf_basis" / "portable"
 BASE = Path(sys.base_prefix)
-TITLE = "Delta1_UFX_V0.1.1_Win_x64"
+TITLE = "Delta1_UFX_V0.1.2_Win_x64"
 
 
 def copy(source, target):
@@ -20,6 +20,28 @@ def copy(source, target):
         raise ValueError(source.name)
     target.parent.mkdir(exist_ok=True, parents=True)
     shutil.copyfile(source, target)
+
+
+PY37_SHA256 = "114638061d636285600cbc3d4def64b45c43da9b225cb9eeead30fe7fe7d60d4"
+
+
+def add_compatibility_runtime(root, app):
+    source = Path(sys.argv[1])
+    if hashlib.sha256(source.read_bytes()).hexdigest() != PY37_SHA256:
+        raise ValueError("Expected official python-3.7.6-embed-amd64.zip")
+    folder = root / "Python37"
+    folder.mkdir()
+    hashes = {}
+    with ZipFile(source) as archive:
+        for name in ("python.exe", "python37.dll", "python3.dll", "python37.zip",
+                     "python37._pth", "vcruntime140.dll", "LICENSE.txt", "_ctypes.pyd",
+                     "_queue.pyd", "unicodedata.pyd", "select.pyd"):
+            data = archive.read(name)
+            (folder / name).write_bytes(data)
+            hashes[name] = hashlib.sha256(data).hexdigest()
+    (app / "runtime_manifest.py").write_text("FILES = " + repr(hashes), encoding="ascii")
+    copy(HERE / "batch.py", app / "batch.py")
+    copy(HERE / "复制清单.txt", root / "SDK" / "复制清单.txt")
 
 
 def assemble(root):
@@ -51,6 +73,7 @@ def assemble(root):
     for name in ("__init__.py", "local_paths.py", "ufx_offline.py", "ufx_check.py"):
         copy(MODULE / name, app / name)
     copy(HERE / "entry.py", app / "portable_entry.py")
+    add_compatibility_runtime(root, app)
     compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(compiler), "/nologo", "/codepage:65001", "/target:winexe",
                     "/platform:x64", "/optimize+", "/r:System.Windows.Forms.dll",

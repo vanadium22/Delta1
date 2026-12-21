@@ -37,11 +37,25 @@ def verify():
             text = path.read_text("utf8")
             summary = json.loads(text)
             counts = Counter(item["状态"] for item in summary["检查"])
-            if counts != {"通过": 1, "未验证": 4, "模拟通过": 21}:
+            if counts != {"通过": 3, "未验证": 4, "模拟通过": 21}:
                 raise ValueError(counts)
+            if not any(item["诊断码"] == "verified37" for item in summary["检查"]):
+                raise ValueError("3.7 probe failed")
             if tmp in path.with_suffix(".txt").read_text("utf8") or tmp in str(summary):
                 raise ValueError("unexpected path in report")
             print(summary["摘要"][1], counts)
+        # Reject additions to the bundled interpreter before it can start.
+        (root / "Python37" / "unexpected.txt").write_text("fixture")
+        (root / "SDK" / "t2sdk.ini").write_text("[t2sdk]\nservers=private_test_value\n")
+        (root / "SDK" / "t2sdk.dll").write_bytes(b"invalid")
+        result = subprocess.run([root / "启动离线检查.exe", "--self-test"], cwd=root,
+                                env=env, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+        extra, = set((root / "报告").glob("*.json")) - set(reports)
+        text = extra.read_text("utf8")
+        codes = {item["诊断码"] for item in json.loads(text)["检查"]}
+        if (result.returncode != 24 or "private_test_value" in text or
+                not {"integrity", "missing_license_file", "missing_py_t2sdk.cp37-win_amd64.pyd"} <= codes):
+            raise ValueError("unexpected failure handling")
     print("Verified", digest)
 
 
