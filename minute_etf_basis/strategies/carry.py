@@ -1,7 +1,7 @@
 # 原三品种 S0–S9。family 选择预设，空字符串表示沿用预设。
 META = {
     "id":"carry","name":"三品种贴水 S0–S9","version":"1.0","author":"Codex",
-    "products":["IF","IC","IM"],"warmup":90,
+    "products":["IH","IF","IC","IM"],"warmup":90,
     "description":"S0 持有，1 年化，2 点差，3 双基差，4 时间，5 阶梯，6 分批止盈，7 核心仓，8 择约，9 换月。"
 }
 PARAMS = {

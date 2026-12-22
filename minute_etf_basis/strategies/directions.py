@@ -1,6 +1,6 @@
 # 只输出方向。每组中的 +1 为买，-1 为卖，未指定数量、开平或执行方式。
 META = {"id":"direction_example","name":"方向示例 · ETF / 期货 / 跨月","version":"1.0",
-        "author":"Codex","products":["IF","IC","IM"],"warmup":0,"output":"signals",
+        "author":"Codex","products":["IH","IF","IC","IM"],"warmup":0,"output":"signals",
         "description":"每日 10:00 输出一次方向，演示单腿及同品种跨月组合，不模拟成交。"}
 PARAMS = {
     "kind":{"name":"信号类型","type":"str","default":"跨月","choices":["ETF","期货","跨月"],"optimize":False},

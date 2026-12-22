@@ -4,6 +4,7 @@
 
 ## 当前模块
 
+- 2026-12-22 分钟基差支持[四指数同参双环境回放及持仓开平图](minute_etf_basis/STRATEGY_API.md)。旧策略多选补算，新多轮任务名 basisalpha4。
 - 2026-12-22 分钟基差新增 [`/basisloop` 研究循环及方向接口](minute_etf_basis/RESEARCH_LOOP.md)。重开后选择方向示例可生成 ETF、期货或跨月信号。原单轮任务及旧命令保留。
 
 - 2026-12-22 分钟基差统一 [Python 策略库与回测优化](minute_etf_basis/STRATEGY_API.md)。公司更新后重开应用，新研究使用 WorkBuddy `/strategy`。保留旧研究和专项报告，不上传本地策略结果。

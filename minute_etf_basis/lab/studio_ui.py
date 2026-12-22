@@ -9,6 +9,9 @@ from tkinter.scrolledtext import ScrolledText
 import pandas as pd
 
 from ..backtest_ui import PARAMETERS
+from ..trade_review import Review
+from . import evaluation
+from .evaluation_ui import Overview
 from ..strategy_ui import Panel
 from . import performance, studio as api
 
@@ -67,7 +70,12 @@ class Studio(Panel):
         row.pack(fill="x")
         ttk.Label(row,text="搜索").pack(side="left")
         ttk.Entry(row,textvariable=self.filter,width=18).pack(side="left",padx=4)
-        ttk.Label(row,text="可按名称、作者、品种搜索。按 Ctrl 选两行比较。双击打开源码。").pack(side="left")
+        ttk.Label(row,text="Ctrl 多选，双击看源码。").pack(side="left")
+        self.button("研究轮次",self.history)
+        self.button("四指数回放",self.full,bar=row)
+        self.button("补算所选版本",lambda:self.full(True),bar=row)
+        self.button("选中待补源码",self.pending,bar=row)
+        self.button("本条开平图",lambda:self.details(False),bar=row)
         self.filter.trace_add("write",lambda *_: self.refresh())
         cols = ("策略","版本","作者","品种","执行","记录","年化","回撤")
         grid = ttk.Frame(self)
@@ -83,6 +91,14 @@ class Studio(Panel):
         self.tree.bind("<<TreeviewSelect>>",self.choose)
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both",expand=True)
+        self.overview = Overview(self.tabs,self)
+        self.tabs.add(self.overview,text="四指数收益")
+        self.tabs.add(self.overview.stats,text="分段绩效")
+        self.review_page = ttk.Frame(self.tabs)
+        self.tabs.add(self.review_page,text="持仓开平图")
+        self.review = None
+        self.review_label = ttk.Label(self.review_page)
+        self.review_label.pack(fill="x")
         self.form = ttk.Frame(self.tabs,padding=8)
         self.tabs.add(self.form,text="策略与参数")
         self.chart = tk.Canvas(self.tabs,background="#f5f8fa",highlightthickness=0)
@@ -102,12 +118,14 @@ class Studio(Panel):
             box = ttk.Combobox(row,textvariable=var,values=choices,state="readonly",width=width)
             box.pack(side="left",padx=3)
             return box
-        self.product_box = combo(self.product,api.carry3.UNIVERSE,5)
+        self.product_box = combo(self.product,api.UNIVERSE,5)
         self.mode_box = combo(self.mode,(*api.MODES,"当前设置日内","当前设置单向"),14)
         for title,var,width in (("从",self.first,12),("至",self.last,12),("候选上限",self.limit,5)):
             ttk.Label(row,text=title).pack(side="left",padx=4)
             ttk.Entry(row,textvariable=var,width=width).pack(side="left")
         ttk.Label(self.form,text="日期留空回放全部可用历史。调参仅使用训练前段。当前设置取自回测页。只运行已审阅的可信 Python。").pack(anchor="w")
+        self.auto = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.form,text="人工训练调参完成后自动生成四指数双环境回放（全历史仅供人工查看）",variable=self.auto).pack(anchor="w")
         self.params = ttk.Frame(self.form)
         self.params.pack(fill="both",expand=True,pady=6)
         self.stamp = None
@@ -143,8 +161,11 @@ class Studio(Panel):
     def refresh(self, focus=None):
         if self.busy:
             return
+        self.clear_review()
+        self.overview.load(None,None)
         self.tree.delete(*self.tree.get_children())
         self.items.clear()
+        self.pending_ids = []
         self.spec = self.chart_data = None
         self.fields.clear()
         for child in self.params.winfo_children():
@@ -167,12 +188,18 @@ class Studio(Panel):
                 return
             iid = self.tree.insert("","end",values=values)
             self.items[iid] = path,run
+            if not run and error.startswith("待补"):
+                self.pending_ids.append(iid)
             if path==focus or key is None:
                 key = iid
 
         for path in api.catalog():
             try:
-                add(path,api.Spec(path.read_text(encoding="utf-8-sig")).meta)
+                spec = api.Spec(path.read_text(encoding="utf-8-sig"))
+                count = sum("record" in row.get(m,{}) for row in evaluation.read_report(self.root_path(),spec).values() for m in evaluation.MODES)
+                total = len(set(spec.meta["products"]))*2
+                status = "仅方向" if spec.output=="signals" else ("待补" if count<total else "全历史")+f" {count}/{total}"
+                add(path,spec.meta,error=status)
             except Exception:
                 add(path,{},error="声明错误")
         for path,run in api.records(self.root_path()):
@@ -185,8 +212,14 @@ class Studio(Panel):
 
     def choose(self,*_):
         ids = self.tree.selection()
+        self.clear_review()
+        self.overview.load(None,None)
         if len(ids)!=1:
-            self.spec = None
+            self.spec = self.chart_data = None
+            self.draw()
+            put(self.source,"")
+            put(self.report,"")
+            self.notice.set("请选择已审阅的策略版本补算，或选两行对比。")
             return
         if ids[0] not in self.items:
             return
@@ -211,6 +244,8 @@ class Studio(Panel):
             for btn in (self.optimize_button,self.detail_button):
                 btn.configure(state="disabled" if directions else "normal")
             if directions:
+                for tab in (self.overview,self.overview.stats,self.review_page):
+                    self.tabs.hide(tab)
                 self.tabs.hide(self.chart)
                 self.tabs.hide(self.report)
                 self.tabs.add(self.signals,text="方向信号")
@@ -218,6 +253,8 @@ class Studio(Panel):
             else:
                 if str(self.signals) in self.tabs.tabs():
                     self.tabs.hide(self.signals)
+                for tab in (self.overview,self.overview.stats,self.review_page):
+                    self.tabs.add(tab)
                 self.tabs.add(self.chart)
                 self.tabs.add(self.report)
             meta = spec.meta
@@ -267,6 +304,14 @@ class Studio(Panel):
                          if choices else ttk.Entry(self.params,textvariable=var,width=14))
                 field.grid(row=row,column=col+1,sticky="w",padx=(0,18))
             self.spec = spec
+            if not directions:
+                self.overview.load(self.root_path(),spec)
+                if self.record and "metrics" in self.record:
+                    self.tabs.select(self.chart)
+                else:
+                    self.tabs.select(self.overview)
+            else:
+                self.tabs.select(self.form)
         except Exception as exc:
             self.notice.set(f"无法运行 · {exc}")
             self.tabs.select(self.source)
@@ -325,22 +370,121 @@ class Studio(Panel):
             raise ValueError("候选数量 1–500")
         first,last = ("","") if opt else (self.first.get().strip(),self.last.get().strip())
 
+        auto = opt and self.auto.get()
         def task(progress):
             path,out = api.run(root,spec,product,mode,values,optimize=limit,env=env,first=first,last=last,progress=progress)
-            return path,out is not None
+            del out
+            warning = ""
+            if auto:
+                try:
+                    with api.wb._writer_lock(api.local_path(api.carry3.lab.folder(root)/"workbuddy")):
+                        report = evaluation.replay(root,spec,progress)
+                        if any("record" not in report[p].get(m,{}) for p in spec.meta["products"] for m in evaluation.MODES):
+                            warning = "部分回放失败，请查看分段绩效"
+                except Exception as exc:
+                    warning = "调参已保存，人工回放失败 · "+str(exc)
+            return path,warning
 
         def done(pair):
-            path,_ = pair
+            path,warning = pair
             self.filter.set("")
             self.refresh(path/"strategy.py")
-            self.after_idle(lambda:self.tabs.select(self.signals if spec.output=="signals" else self.report if opt else self.chart))
+            def show():
+                self.tabs.select(self.overview if auto else self.signals if spec.output=="signals" else self.report if opt else self.chart)
+                if warning:
+                    self.notice.set(warning)
+            self.after_idle(show)
         self.start(task,done)
 
-    def details(self):
+    def pending(self):
+        if not self.pending_ids:
+            raise ValueError("当前列表没有待补的仓位源码")
+        self.tree.selection_set(self.pending_ids)
+        self.tree.see(self.pending_ids[0])
+        self.after_idle(lambda:self.notice.set(f"已选 {len(self.pending_ids)} 份待补源码，请仅对已审阅的策略执行补算。"))
+
+    def history(self):
+        put(self.report,evaluation.history(self.root_path()))
+        self.tabs.add(self.report)
+        self.tabs.select(self.report)
+
+    def full(self,batch=False):
+        ids = self.tree.selection()
+        if not ids or (not batch and len(ids)!=1):
+            raise ValueError("请选择一个策略，或按 Ctrl 多选后补算")
+        jobs = {}
+        root = self.root_path()
+        for iid in ids:
+            path,record = self.items[iid]
+            spec = api.Spec(path.read_text(encoding="utf-8-sig"))
+            if record and spec.sha!=record["sha"]:
+                raise ValueError("快照源码不一致")
+            if spec.output!="target":
+                raise ValueError("只选择已审阅的目标仓位策略")
+            if not batch and (not self.spec or self.spec.sha!=spec.sha):
+                raise ValueError("源码已改变，请刷新并重新审阅")
+            selected = (path.parent,record["product"]) if record and not batch else None
+            jobs[spec.sha] = (spec,selected,path)
+
+        def task(progress):
+            errors = []
+            with api.wb._writer_lock(api.local_path(api.carry3.lab.folder(root)/"workbuddy")):
+                for spec,selected,path in jobs.values():
+                    try:
+                        result = evaluation.replay(root,spec,progress,selected)
+                        for product in set(spec.meta["products"]):
+                            row = result[product]
+                            if any("record" not in row.get(m,{}) for m in evaluation.MODES):
+                                errors.append(spec.meta["id"]+" "+product)
+                    except Exception as exc:
+                        errors.append(spec.meta["id"]+" "+str(exc))
+            return errors
+
+        def done(errors):
+            self.filter.set("")
+            self.refresh(next(iter(jobs.values()))[2])
+            def show():
+                self.tabs.select(self.overview)
+                self.notice.set("未完成 · "+" / ".join(errors) if errors else f"已核对 {len(jobs)} 个版本 · 仅人工评价")
+            self.after_idle(show)
+        self.start(task,done)
+
+    def clear_review(self):
+        if self.review is not None:
+            if self.review.pending_draw is not None:
+                self.review.after_cancel(self.review.pending_draw)
+            if self.review.popup is not None and self.review.popup.winfo_exists():
+                self.review.popup.destroy()
+            self.review.destroy()
+            self.review = None
+        self.review_label.configure(text="从四指数收益选择品种及环境，或选择一条快照后点「本条开平图」。")
+
+    def open_archive(self,path,title,details):
+        panel = self.ctrl.backtest
+        if details and panel.busy:
+            raise ValueError("请等待普通回测完成")
+        root = self.root_path()
+        source = self.path
+        def done(pair):
+            if self.path!=source or not self.spec or self.root_path()!=root:
+                self.notice.set("选择已变化，请重新打开")
+                return
+            if details:
+                display_result(panel,root,title,pair)
+                panel.nav.selection_set("基差图")
+                panel.nav.see("基差图")
+            else:
+                self.clear_review()
+                self.review_label.configure(text=title+" · "+path.name)
+                self.review = Review(self.review_page)
+                self.review.pack(fill="both",expand=True)
+                self.review.load(*pair)
+                self.tabs.select(self.review_page)
+            self.notice.set(title+" · 已读取成交快照")
+        self.start(lambda _:api.restore(path),done)
+
+    def details(self,details=True):
         if not self.spec or not self.record or "metrics" not in self.record:
             raise ValueError("请选择已完成的回测记录")
-        panel = self.ctrl.backtest
-        if panel.busy:
-            raise ValueError("请等待普通回测完成")
-        path,root,title = self.path.parent,self.root_path(),self.spec.meta["name"]
-        self.start(lambda _:api.restore(path),lambda pair:display_result(panel,root,title,pair))
+        path,title = self.path.parent,self.spec.meta["name"]
+        self.open_archive(path,title+" · "+self.record["product"]+" "+self.record["mode"],details)

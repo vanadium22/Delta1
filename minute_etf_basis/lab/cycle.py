@@ -8,7 +8,8 @@ import pandas as pd
 
 from ..app_settings import Settings, DEFAULT_OUTPUT, output_directory, local_path
 from . import studio as api
-from .carry3 import UNIVERSE, environment
+from .carry3 import environment
+from .studio import UNIVERSE
 from .experiment import folder, save
 
 MODES = ("窗口日内","理想日内")

@@ -27,6 +27,7 @@ HOME = Path(__file__).resolve().parents[1]
 SOURCES = HOME / "strategies"
 TYPES = {"int": int, "float": float, "str": str, "bool": bool}
 MODES = carry3.MODES
+UNIVERSE = ("IH","IF","IC","IM")
 
 
 def digest(text):
@@ -106,7 +107,7 @@ class Spec:
             raise ValueError("output 须为 target 或 signals")
         if not all(isinstance(m.get(k), str) and m[k] for k in ("id","version","name","author","description")):
             raise ValueError("策略信息不完整")
-        if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,63}", m["id"]) or not m["products"] or not set(m["products"]) <= set(carry3.UNIVERSE):
+        if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,63}", m["id"]) or not m["products"] or not set(m["products"]) <= set(UNIVERSE):
             raise ValueError("策略编号或品种无效")
         if type(m["warmup"]) is not int or not 0 <= m["warmup"] <= 500:
             raise ValueError("预热日无效")
@@ -349,7 +350,7 @@ def engine_id():
     return digest("".join(digest(p.read_text(encoding="utf-8-sig")) for p in modules))
 
 
-def save(root,spec,data,env,mode,params,out,ranking):
+def save(root,spec,data,env,mode,params,out,ranking,*,evaluation=None):
     path = local_path(folder(root)/(datetime.now().strftime("%Y%m%d_%H%M%S_")+uuid4().hex[:10]))
     path.mkdir(parents=True)
     p,cfg,intraday = env
@@ -362,6 +363,8 @@ def save(root,spec,data,env,mode,params,out,ranking):
     manifest = dict(meta=spec.meta,sha=spec.sha,engine=engine_id(),data=data.fingerprint,dividends=dividends.VERSION,
                     product=data.market.product,mode=mode,scope=data.scope,spans=wb.SPANS,
                     first=data.prepared[1][0][0],last=data.prepared[1][-1][0],ranked=len(ranking))
+    if evaluation is not None:
+        manifest["evaluation"] = evaluation
     if spec.output=="signals":
         events = out["方向信号"]
         events.to_csv(path/"directions.csv",index=False,encoding="utf-8-sig")
@@ -370,6 +373,8 @@ def save(root,spec,data,env,mode,params,out,ranking):
     elif out is not None:
         curves,fills = trade_review.prepare(root,out)
         fills.to_parquet(path/"future_fills.parquet",index=False)
+        if evaluation is not None:
+            evaluation["curves"] = bool(curves)
         if curves:
             pd.concat(curves,names=["合约","minute_end"]).to_parquet(path/"curves.parquet")
         metrics = score(out)
@@ -482,7 +487,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="独立策略开发样本优化")
     parser.add_argument("file",choices=[p.name for p in catalog()])
-    parser.add_argument("product",choices=carry3.UNIVERSE)
+    parser.add_argument("product",choices=UNIVERSE)
     parser.add_argument("mode",choices=MODES)
     parser.add_argument("--limit",type=int,default=12,choices=range(1,501),metavar="1–500")
     args = parser.parse_args()

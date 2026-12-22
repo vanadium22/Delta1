@@ -61,6 +61,11 @@ def point(root, rows, p, pos, cfg=Settings()):
     return Opportunities(p, front.loc[front.trade_date.eq(day)], []).limit(decision, bars.etf_close.iloc[0])
 
 
+def intent_key(events):
+    return tuple((r["code"],r["信号"],r.get("目标仓位"),r.get("本次比例"),
+                  r.get("交易意图"),r.get("范围"),r.get("档位")) for r in events)
+
+
 def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None, intraday=False, long_only=False, signal_source=None):
     product, first = data.期货.iloc[0][:2], data.日期.iloc[0]
     etf = PRODUCTS[product][1][:6]
@@ -159,7 +164,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             if mode != "原始穿越":
                 records = [dict(r,信号=r["条件"],目标仓位=r.get("条件仓位",r.get("目标仓位"))) if "条件" in r else r for r in records]
             events = clean(records, mapping)
-            key = tuple((e["code"],e["信号"],e.get("目标仓位")) for e in events)
+            key = intent_key(events)
             if not key or key != goal_key or forced:
                 goal = goal_key = None
             if mode == "成交确认":
@@ -170,7 +175,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 elif confirmed != key:
                     confirmed = None
                 if active and not repairing and not forced and all(o.filled == o.size for o in active):
-                    previous_key = tuple((e["code"],e["信号"],e.get("目标仓位")) for e in ticket)
+                    previous_key = intent_key(ticket)
                     reached = goal is None or lots == {k:v for k,v in goal.items() if v}
                     if key and previous_key == key and reached:
                         confirmed = key
@@ -190,8 +195,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 cancelled.update(r["档位"] for r in ticket if "档位" in r)
             if not cfg.full_position and events and events[0].get("档位") and price > 0:
                 events = next_stage(events, completed, cancelled, base, p.fraction, index*MULTIPLIER[product]/price)
-            changed = events and ticket and [(r["code"], r["信号"], r.get("目标仓位")) for r in events] != [
-                (r["code"], r["信号"], r.get("目标仓位")) for r in ticket]
+            changed = events and ticket and intent_key(events) != intent_key(ticket)
             if mode != "原始穿越" and not events and not repairing and ticket and not forced:
                 changed = True
             if ticket and ticket[0].get("档位") and records and not any(pd.notna(r["信号"]) for r in records):

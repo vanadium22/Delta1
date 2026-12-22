@@ -55,10 +55,10 @@ class Cycle(TestCase):
     def test_plan(self):
         state = dict(best={},rounds=[])
         tasks = c.plan("audit",state)
-        self.assertEqual(len(tasks),18)
-        self.assertEqual(sum(row["limit"]*2 for row in tasks),432)
+        self.assertEqual(len(tasks),24)
+        self.assertEqual(sum(row["limit"]*2 for row in tasks),576)
         results = [dict(row,窗口日内=dict(评分=row["line"])) for row in tasks]
-        for n in (9,6,0):
+        for n in (12,8,0):
             c.update_best(state,results)
             state["rounds"].append(results)
             self.assertEqual(len(c.plan("audit",state)),n)

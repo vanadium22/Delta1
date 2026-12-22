@@ -1,7 +1,7 @@
 # 复制本文件并更换 id、名称和版本。BaseStrategy、Target、Hold 由运行器提供。
 META = {
     "id": "dual_basis", "name": "双基差分位择时", "version": "1.0", "author": "Codex",
-    "products": ["IF","IC","IM"], "warmup": 90,
+    "products": ["IH","IF","IC","IM"], "warmup": 90,
     "description": "当月年化和绝对基差同时处于历史低位时开仓，贴水收敛后退出。"
 }
 
