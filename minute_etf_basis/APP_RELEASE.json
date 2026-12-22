@@ -1,12 +1,17 @@
 {
   "module": "minute_etf_basis",
-  "release_date": "2026-12-21",
+  "release_date": "2026-12-22",
   "ufx_portable": {"version": "0.2.0", "target": "Windows 10/11 x64", "live": false},
   "ufx_offline": {"version": "0.1", "launcher": "start_ufx_check.cmd", "live": false},
   "workbuddy_command": "/im00",
   "workbuddy_all_command": "/basis",
   "workbuddy_goal": true,
   "ic_positive_study": "/icstudy",
+  "three_product_discount_study": {
+    "command": "/carry3", "products": ["IF", "IC", "IM"],
+    "modes": ["窗口日内", "理想日内", "窗口单向", "理想单向"],
+    "long_futures_only": true, "training_only": true
+  },
   "opportunity_minutes": 10,
   "volume_days": 30,
   "trade_chart": "全历史开平与收益，独立窗口、联动缩放和平移",

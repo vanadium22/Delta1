@@ -153,7 +153,7 @@ def targets(p, pos, events, unit):
 
 
 def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile, group=1,
-         blocked=(), urgent=(), reserved=(), cfg=Settings(), repair=False, allowed=(), unavailable=(), goal=None):
+         blocked=(), urgent=(), reserved=(), cfg=Settings(), repair=False, allowed=(), unavailable=(), goal=None, long_only=False):
     etf = PRODUCTS[product][1][:6]
     before = {c: n for c, n in pos.lots.items() if n}
     start = 0 if minute is None else TIMES.index(minute)+int(not cfg.instant)
@@ -213,6 +213,23 @@ def plan(p, pos, events, *, day, minute, product, index, price, quotes, profile,
         if cfg.full_position:
             events = full_targets(p, pos, events, unit)
         after = targets(p, pos, events, unit)
+    if long_only:
+        if any(n < 0 for n in after.values()):
+            return Decision(reason="吃贴水研究禁止期货空头")
+        # Keep a matched roll intact. Only net additions require ETF sales.
+        if valid and not repair:
+            room = min(pos.shares-p.bounds(pos.base)[0],
+                       pos.available if pos.available is not None else pos.shares)
+            capacity = floor(room/unit)
+            capacity += int(round_shares((capacity+1)*unit) <= room)
+            excess = sum(after.values())-sum(before.values())-capacity
+            if excess > 0:
+                for code in sorted(after):
+                    cut = min(excess, max(0,after[code]-before.get(code,0)))
+                    after[code] -= cut
+                    excess -= cut
+                if after == before or not any(after.values()) and not before:
+                    return Decision(reason="可卖底仓不足一手")
     changes = []
     for code in sorted(before.keys() | after.keys()):
         a, b = before.get(code, 0), after.get(code, 0)
