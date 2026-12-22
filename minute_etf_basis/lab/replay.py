@@ -39,7 +39,7 @@ def summarize(out, spans):
     return parts
 
 
-def replay(root, state, trial, product, cancel=None):
+def replay(root, state, trial, product, cancel=None, *, details=False):
     def check(*_):
         if cancel is not None and cancel.is_set():
             raise InterruptedError("已切换策略")
@@ -79,4 +79,6 @@ def replay(root, state, trial, product, cancel=None):
     history = volume_profile(front), calendar, raw.loc[raw.trade_date.ge(first)]
     out = simulate(root,normalize_intents(frame),last,carry.policy(policy,selected),cfg,check,
                    prepared=(history,market_days(root,[product],first,last)))
+    if details:
+        return out
     return summarize(out,spans), out["绩效"].分红覆盖.iloc[0]

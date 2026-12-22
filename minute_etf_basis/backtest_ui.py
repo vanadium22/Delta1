@@ -32,7 +32,7 @@ GROUPS = {
     "收益分析": {"绩效": "绩效总览", "净值": "净值曲线", "每日": "每日收益", "分红": "分红明细", "周期": "周期统计", "组合": "组合表现"},
     "交易明细": {"基差图": "开平与收益", "机会窗口": "机会窗口", "开平基差": "开平仓配对", "指令": "交易指令", "订单": "委托订单", "成交": "实际成交"},
     "持仓分析": {"持仓": "持仓明细", "资金": "资金占用", "敞口": "净敞口"},
-    "决策追溯": {"初步信号": "初步信号", "决策": "决策记录", "分位": "每日分位线", "分位复核": "分钟分位复核"},
+    "决策追溯": {"策略判断": "逐分钟判断", "初步信号": "初步信号", "决策": "决策记录", "分位": "每日分位线", "分位复核": "分钟分位复核"},
 }
 
 
@@ -99,6 +99,14 @@ class BacktestPanel(Panel):
         self.canvas.bind("<Configure>", self.draw)
         self.stats_view = table(self.pages["绩效"])
         self.grid_page = ttk.Frame(self.body)
+        self.trace_bar = ttk.Frame(self.grid_page)
+        ttk.Label(self.trace_bar,text="日期或分钟").pack(side="left")
+        self.trace_filter = tk.StringVar()
+        search = ttk.Entry(self.trace_bar,textvariable=self.trace_filter,width=20)
+        search.pack(side="left",padx=6)
+        search.bind("<Return>",self.select)
+        ttk.Button(self.trace_bar,text="筛选",command=self.select).pack(side="left")
+        ttk.Label(self.trace_bar,text="  例  2026-11-16 11:01").pack(side="left")
         self.grid_view = table(self.grid_page)
         self.picker.set("01_指数低分位开多")
         self.choose()
@@ -238,14 +246,14 @@ class BacktestPanel(Panel):
         self.nav.delete(*self.nav.get_children())
         self.policy.pack_forget()
         self.direct_fields.pack_forget()
-        joint = self.kind == "初步信号"
+        joint = self.kind in ("初步信号","策略库")
         (self.policy if joint else self.direct_fields).pack(fill="x", pady=5)
         for group, items in GROUPS.items():
             if group != "回测设置" and (not self.result or (group == "决策追溯" and not joint)):
                 continue
             self.nav.insert("", "end", iid=group, text=group, open=group == ("收益分析" if self.result else "回测设置"))
             for key, label in items.items():
-                if key in ("分位","分位复核","机会窗口") and key not in self.result:
+                if key in ("分位","分位复核","机会窗口","策略判断") and key not in self.result:
                     continue
                 if key != "组合" or joint:
                     self.nav.insert(group, "end", iid=key, text=label)
@@ -253,6 +261,9 @@ class BacktestPanel(Panel):
 
     def return_to_settings(self):
         # Navigation only. Calling choose() here would reset inputs and results.
+        if self.kind=="策略库" and getattr(self,"library_tab",None):
+            self.master.select(self.library_tab)
+            return
         self.nav.item("回测设置", open=True)
         self.nav.selection_set("输入")
         self.nav.focus("输入")
@@ -277,6 +288,9 @@ class BacktestPanel(Panel):
         label = self.nav.item(key, "text")
         self.title.set(label + ("   ·   " + self.context.get() if self.kind and key != "输入" else ""))
         page = self.pages.get(key, self.grid_page)
+        self.trace_bar.pack_forget()
+        if key=="策略判断":
+            self.trace_bar.pack(fill="x",before=self.grid_page.pack_slaves()[0],pady=4)
         if key in ("开平基差","基差图"):
             self.nav.item("交易明细",open=True)
             self.nav.see(key)
@@ -286,11 +300,13 @@ class BacktestPanel(Panel):
                 data = self.result["每日"][["日期", *cols]]
             else:
                 data = self.result[key]
+            if key=="策略判断" and self.trace_filter.get().strip():
+                data = data.loc[(data.日期+" "+data.时间).str.contains(self.trace_filter.get().strip(),regex=False)]
             if key == "开平基差":
                 self.title.set("开平仓配对 · 先进先出，双腿无法等比例归属时留空，组合收益见周期统计")
             if key == "绩效":
                 data = pd.DataFrame([(k, display(k, v)) for k, v in data.iloc[0].items()], columns=["指标", "数值"])
-            if key == "初步信号":
+            if key == "初步信号" and "信号" in data:
                 data = data.dropna(subset=["信号"])
             view = self.stats_view if key == "绩效" else self.grid_view
             show(view, data)
@@ -395,6 +411,7 @@ class BacktestPanel(Panel):
 
     def ready(self, payload):
         result, review = payload
+        self.trace_filter.set("")
         self.pages["基差图"].load(result,review)
         self.result = result
         source = ""

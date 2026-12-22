@@ -64,6 +64,10 @@ class Market:
         self.annual = column("etf_annualized_pct")
         self.ratio = 10000*self.points/np.where(self.spot>0,self.spot,np.nan)
         self.valid = np.isfinite(self.annual) & np.isfinite(self.ratio) & (column("future_close")>0)
+        self.fields = ("points", "annual", "ratio", "spot", "tenor", "valid", "future_close",
+                       "index_close", "etf_close", "future_volume", "etf_volume_shares")
+        for name in self.fields[6:]:
+            setattr(self, name, column(name) if name in raw else np.full_like(self.points,np.nan))
         self.lines = lru_cache(maxsize=36)(self._lines)
 
     def _lines(self, field, days, q):

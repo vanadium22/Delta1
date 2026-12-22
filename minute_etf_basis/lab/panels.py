@@ -154,12 +154,18 @@ class Lab(ttk.Frame):
         button(bar, "清除起点", self.clear)
         button(bar, "查看行情范围", self.coverage)
         button(bar, "查看策略库", lambda: tabs.select(self.library))
-        button(bar, "三品种研究结果", self.carry3)
+        button(bar, "Python 策略与调参", lambda: (tabs.select(self.library),self.library.select(self.studio)))
         button(bar, "监控与提示词", lambda: Monitor(self))
         ttk.Label(self, textvariable=self.status, wraplength=765).pack(anchor="w", pady=3)
         self.trace = ScrolledText(self, height=6, state="disabled")
         self.trace.pack(fill="both", expand=True)
-        self.library = Library(tabs, self)
+        from .studio_ui import Studio
+        self.library = ttk.Notebook(tabs)
+        backtest.library_tab = self.library
+        self.studio = Studio(self.library,self)
+        self.archive = Library(self.library,self)
+        self.library.add(self.studio,text="Python 策略")
+        self.library.add(self.archive,text="历史研究与公式")
         self.fields["品种"].trace_add("write", self.scope_tip)
         self.after(200, self.poll)
 
@@ -345,7 +351,7 @@ class Lab(ttk.Frame):
                     elif kind == "error":
                         self.status.set("操作中止 · "+data)
                     elif kind == "done":
-                        self.library.refresh(data)
+                        self.archive.refresh(data)
         except Empty:
             pass
         finally:
@@ -365,10 +371,10 @@ class Library(ttk.Frame):
         self.only = tk.BooleanVar()
         ttk.Checkbutton(bar, text="仅通过筛选", variable=self.only, command=self.refresh).pack(side="left")
         button(bar, "刷新", self.refresh)
-        button(bar, "三品种研究结果", ctrl.carry3)
+        button(bar, "旧三品种报告", ctrl.carry3)
         button(bar, "续跑任务", lambda: ctrl.begin(self.chosen()[0]))
         button(bar, "以此规则继续研究", self.seed)
-        button(bar, "载入回测参数", self.apply)
+        button(bar, "按原设置回测", self.apply)
         button(bar, "打开结果目录", self.open)
         actions = ttk.Frame(self)
         actions.pack(fill="x")
@@ -560,6 +566,9 @@ class Library(ttk.Frame):
                 lines.append(f"验证对照 · {label}   年化 {annual_text(s)}   累计 {s['收益']:.3%}   回撤 {s['回撤']:.3%}   峰值占用 {s['峰值占用']:,.0f} 元")
         lines += [f"报告   {path.with_suffix('.md')}", "筛选仅供研究，重复使用同一留出区间会降低独立性。"]
         self.text.delete("1.0", "end")
+        if "规则" in trial:
+            from . import rules
+            lines.extend(["旧规则未保存独立源码，以下为当前解释器源码。",local_path(rules.__file__).read_text(encoding="utf-8-sig")])
         self.text.insert("end", "\n".join(lines))
 
     def copy_rule(self):
@@ -579,22 +588,23 @@ class Library(ttk.Frame):
             lab.save(target, dict(试验结果=trial, 区间=state["区间"], 留出=test, 压力=stress, 任务状态=state["状态"]))
 
     def apply(self):
-        _, state, trial, _, _ = self.chosen()
+        from .studio_ui import display_result
+        from .replay import replay
+        from .. import trade_review
+        _,state,trial,_,_ = self.chosen()
         panel = self.ctrl.backtest
-        if "脚本" in trial:
-            raise ValueError("自定义脚本仅在 WorkBuddy 命令行执行，可复制参数查看源码")
-        if panel.busy or "规则" not in trial:
-            raise ValueError("请等待回测结束并选择有效规则")
-        panel.picker.set("08_自动研究规则")
-        panel.choose()
-        for key, value in plugin_parameters(trial["规则"]).items():
-            panel.plugin.fields[key].set(value)
-        panel.config_vars["product"].set(trial.get("品种",state["配置"]["品种"]))
-        start, end = "", ""
-        panel.config_vars["first"].set(start)
-        panel.config_vars["last"].set(end)
-        panel.notice.set("已载入本轮策略，日期留空回测全部行情。交易参数与费用沿用当前页面，请核对后回测。")
-        self.master.select(panel)
+        product = trial.get("品种",state["配置"]["品种"])
+        if panel.busy or product not in screen.PRODUCTS or not any(k in trial for k in ("规则","脚本","基准")):
+            raise ValueError("请等待回测结束并选择可回放的单品种策略")
+        root = output_directory(self.ctrl.directory())
+
+        def task(report):
+            report("按历史交易与撮合参数回放完整区间")
+            out = replay(root,state,trial,product,details=True)
+            return out,trade_review.prepare(root,out)
+
+        self.ctrl.master.select(panel)
+        panel.start(task,lambda pair:display_result(panel,root,"历史研究 · "+product,pair))
 
     def seed(self):
         _, state, trial, _, _ = self.chosen()
@@ -612,7 +622,7 @@ class Library(ttk.Frame):
             ctrl.seed_end = max(ctrl.seed_end,max(m["日期"][-1] for m in parts.values()))
         ctrl.fields["品种"].set(trial.get("品种",state["配置"]["品种"]))
         ctrl.note.set(f"第一轮复验所选规则，后续轮次继续优化。留出段须晚于 {ctrl.seed_end}。")
-        self.master.select(ctrl)
+        ctrl.master.select(ctrl)
 
     def open(self):
         path, state, _, test, _ = self.chosen()

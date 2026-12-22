@@ -149,7 +149,10 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             forced = bool(checks["urgent"] & lots.keys() or checks["urgent"] and not lots and net)
             records = by_time.get((day, t), [])
             if signal_source is not None and t:
-                records = signal_source(day, i, lots, fills)
+                if hasattr(signal_source, "account"):
+                    signal_source.account(available=max(0,base+opening_net-sold), stock=base+net,
+                                          pending=tuple((o.size-o.filled) for o in active if not o.cancelled_at))
+                records = signal_source(day, i, lots.copy(), [dict(f) for f in fills])
                 generated.extend(dict(日期=day, 时间=t, ETF=etf, **r) for r in records)
             if long_only and any(r.get("信号",0) < 0 for r in records):
                 raise ValueError("吃贴水研究不接受反向开仓")
@@ -269,7 +272,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
         if intraday or signal_source:
             tail = settle()
             if signal_source is not None and tail:
-                signal_source.settle(day, tail)
+                signal_source.settle(day, [dict(f) for f in tail])
         orders.extend(o.record() for b in batches for o in b)
         for code, (_, _, stage) in stages.items():
             if stage == "到期日" and book.net(code):

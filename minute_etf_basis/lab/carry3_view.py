@@ -212,6 +212,8 @@ class Viewer(tk.Toplevel):
         scroll.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.select)
+        if hasattr(self.master,"studio"):
+            ttk.Button(left,text="载入 Python 策略库 · 全历史复测",command=self.transfer).pack(side="bottom",fill="x")
         self.note = tk.StringVar(value="选择组别查看全训练收益曲线与对应指标。")
         ttk.Label(left, textvariable=self.note, wraplength=330, style="Hint.TLabel").pack(anchor="w", pady=(6, 0))
         right = ttk.Frame(body)
@@ -254,6 +256,14 @@ class Viewer(tk.Toplevel):
             self.note.set("正在回测生成收益曲线（策略与 S0 持有，约需 1–2 分钟）…")
             self.redraw()
             self.request(name)
+
+    def transfer(self):
+        rule = self.summary["分组"].get(self.current,{}).get("优胜规则")
+        if rule:
+            self.master.studio.transfer(*self.current.split("/"),rule)
+            self.destroy()
+        else:
+            self.note.set("该组没有优胜规则。")
 
     def request(self, name):
         if self.worker and self.worker.is_alive():
