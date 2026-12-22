@@ -61,7 +61,7 @@ def point(root, rows, p, pos, cfg=Settings()):
     return Opportunities(p, front.loc[front.trade_date.eq(day)], []).limit(decision, bars.etf_close.iloc[0])
 
 
-def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None):
+def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None, intraday=False, long_only=False, signal_source=None):
     product, first = data.期货.iloc[0][:2], data.日期.iloc[0]
     etf = PRODUCTS[product][1][:6]
     cfg = replace(settings or Settings(), share_unit=100, quota=p.initial_cash, roll_mode=p.roll,
@@ -78,8 +78,9 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
     if (set(data.日期) | {last})-set(raw.trade_date):
         raise ValueError("信号或估值日缺行情")
     mode = data.attrs.get("触发模式","原始穿越")
+    generated = []
     by_time = {}
-    for row in data.to_dict("records"):
+    for row in (() if signal_source is not None else data.to_dict("records")):
         by_time.setdefault((row["日期"], row["时间"]), []).append(row)
     base, previous = p.initial_shares, None
     orders, instructions, audit, holdings = [], [], [], []
@@ -96,7 +97,21 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
         batches, today = [], []
         group, traded = 1, 0
         active, ticket, filled_etf, repairing = [], [], 0, False
-        last_shares = book.net(etf)
+        last_shares = opening_net = book.net(etf)
+        sold, cursor = 0, len(book.fills)
+
+        def settle():
+            # Account for confirmed sales only, never add today's repurchases.
+            nonlocal sold, cursor
+            fills = book.fills[cursor:]
+            for f in fills:
+                if f["实际标的"] == etf and f["方向"] == "卖出":
+                    sold += f["数量"]
+            cursor = len(book.fills)
+            if intraday and sold > base+opening_net:
+                raise ValueError(f"{day} ETF 卖出超过期初可用库存")
+            return fills
+
         confirmed = goal = goal_key = None
         opportunity = Opportunities(p, bars, windows)
 
@@ -113,10 +128,11 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 if pd.isna(price) or price <= 0:
                     return
                 base = p.base(price)
+            fills = settle() if intraday or signal_source else ()
             net = book.net(etf)
             if net != last_shares:
                 side = 1 if net > last_shares else -1
-                if traded and traded != side:
+                if not intraday and traded and traded != side:
                     raise ValueError("ETF 当日方向冲突")
                 traded = side
                 if ticket and ticket[0].get("档位") and not repairing:
@@ -132,6 +148,11 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 checks["urgent"] = (checks["urgent"] & closing) | carry
             forced = bool(checks["urgent"] & lots.keys() or checks["urgent"] and not lots and net)
             records = by_time.get((day, t), [])
+            if signal_source is not None and t:
+                records = signal_source(day, i, lots, fills)
+                generated.extend(dict(日期=day, 时间=t, ETF=etf, **r) for r in records)
+            if long_only and any(r.get("信号",0) < 0 for r in records):
+                raise ValueError("吃贴水研究不接受反向开仓")
             if mode != "原始穿越":
                 records = [dict(r,信号=r["条件"],目标仓位=r.get("条件仓位",r.get("目标仓位"))) if "条件" in r else r for r in records]
             events = clean(records, mapping)
@@ -194,9 +215,10 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             if not repair and opportunity.busy(t, cfg.instant):
                 return
             prior = {c: sum(q for d, q, _ in book.lots[c, 1 if n > 0 else -1] if d < day) for c, n in lots.items()}
-            pos = Inventory(base, base+net, lots, traded, today=tuple(today), prior_lots=prior)
+            pos = Inventory(base, base+net, lots, 0 if intraday else traded,
+                            available=base+opening_net-sold if intraday else None, today=tuple(today), prior_lots=prior)
             args = dict(product=product, day=day, minute=t, index=index, price=price, quotes=quotes,
-                        profile=profile, group=group, cfg=cfg, **checks)
+                        profile=profile, group=group, cfg=cfg, long_only=long_only, **checks)
             selected = ticket if repair else events
             unavailable = {c for c, (_, v) in stream[t].items() if pd.isna(v) or v <= 0} if t else set()
             result = plan(p, pos, selected, repair=repair, allowed=permissions(selected, mapping),
@@ -244,6 +266,10 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
         book.session(day, stream, batches, step)
         if base is None:
             raise ValueError("无有效底仓价格")
+        if intraday or signal_source:
+            tail = settle()
+            if signal_source is not None and tail:
+                signal_source.settle(day, tail)
         orders.extend(o.record() for b in batches for o in b)
         for code, (_, _, stage) in stages.items():
             if stage == "到期日" and book.net(code):
@@ -269,6 +295,10 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
     out = results(book, orders, normalize_signals(frame) if len(frame) else frame)
     out.update(机会窗口=pd.DataFrame(windows), 组合=pd.DataFrame(holdings), 初步信号=data, 决策=pd.DataFrame(audit))
     out["参数"] = out["参数"].assign(**{"交易_"+k: v for k, v in vars(p).items()})
+    if signal_source is not None:
+        out["初步信号"] = pd.DataFrame(generated)
+    if intraday or long_only:
+        out["参数"] = out["参数"].assign(允许日内调整=intraday,只做贴水=long_only)
     out["参数"] = out["参数"].assign(**data.attrs)
     if {"条件","当前分位%","开仓线","平仓线"}.issubset(data):
         from ..strategy import thresholds
