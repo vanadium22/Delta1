@@ -119,6 +119,7 @@ def evaluate(root, market, prepared, rule, mode):
     attr = {k:float(daily[k].sum()) for k in ("期货损益","ETF价差损益","分红损益","手续费","滑点成本","净损益")}
     attr["已平自然收敛估算"] = float(source.natural)
     attr["已平额外收敛估算"] = float(source.extra)
+    attr["已平未归因手数"] = int(source.unattributed)
     edges = np.linspace(n,len(returns),4,dtype=int)
     return dict(规则=asdict(rule),开发评分=annual-drawdown,开发年化=annual,开发占用日=active,
                 开发回撤=drawdown,开发手续费=float(daily.手续费.iloc[:n].sum()),

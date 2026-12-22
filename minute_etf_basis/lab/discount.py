@@ -85,6 +85,7 @@ class Signals:
         self.m, self.rule = market,rule
         self.queue = defaultdict(deque)
         self.natural = self.extra = 0.
+        self.unattributed = 0
         self.switch_cost = 10000*(cfg.open_fee+max(cfg.close_fee,cfg.today_fee)+2*cfg.future_slip)
         f = rule.family
         self.method = rule.entry or {2:"points",3:"both",8:"ratio",9:"both"}.get(f,"annual")
@@ -113,8 +114,6 @@ class Signals:
             j = m.codes[i//240].index(code)
             n = fill["数量"]
             point, days = m.points[i,j],m.tenor[i,j]
-            if not isfinite(point):
-                raise ValueError("成交分钟缺 ETF 折算基差")
             q = self.queue[code]
             if fill["方向"]=="买开":
                 if days<=0:
@@ -124,10 +123,15 @@ class Signals:
                 while n:
                     lots,entry,tenor = q[0]
                     matched = min(n,lots)
-                    natural = -entry*(1-days/tenor)
-                    mult = matched*MULTIPLIER[m.product]
-                    self.natural += natural*mult
-                    self.extra += (point-entry-natural)*mult
+                    if all(isfinite(x) for x in (point,entry,tenor)) and tenor>0 and days>0:
+                        natural = -entry*(1-days/tenor)
+                        mult = matched*MULTIPLIER[m.product]
+                        self.natural += natural*mult
+                        self.extra += (point-entry-natural)*mult
+                    else:
+                        # Missing anchor NAV leaves basis blank for a whole session; skip
+                        # attribution instead of aborting an otherwise valid simulation.
+                        self.unattributed += matched
                     n -= matched
                     q[0][0] -= matched
                     if not q[0][0]:

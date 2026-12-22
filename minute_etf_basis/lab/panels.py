@@ -154,6 +154,7 @@ class Lab(ttk.Frame):
         button(bar, "清除起点", self.clear)
         button(bar, "查看行情范围", self.coverage)
         button(bar, "查看策略库", lambda: tabs.select(self.library))
+        button(bar, "三品种研究结果", self.carry3)
         button(bar, "监控与提示词", lambda: Monitor(self))
         ttk.Label(self, textvariable=self.status, wraplength=765).pack(anchor="w", pady=3)
         self.trace = ScrolledText(self, height=6, state="disabled")
@@ -247,6 +248,10 @@ class Lab(ttk.Frame):
         if path.parent!=local_path(root/"workbuddy"/"reports") or path.suffix!=".md" or not path.is_file():
             raise ValueError("当前任务暂无报告")
         os.startfile(path)
+
+    def carry3(self):
+        from .carry3_view import open_viewer
+        open_viewer(self, self.directory())
 
     def autonomous(self, resume=False):
         from . import autonomous
@@ -360,6 +365,7 @@ class Library(ttk.Frame):
         self.only = tk.BooleanVar()
         ttk.Checkbutton(bar, text="仅通过筛选", variable=self.only, command=self.refresh).pack(side="left")
         button(bar, "刷新", self.refresh)
+        button(bar, "三品种研究结果", ctrl.carry3)
         button(bar, "续跑任务", lambda: ctrl.begin(self.chosen()[0]))
         button(bar, "以此规则继续研究", self.seed)
         button(bar, "载入回测参数", self.apply)

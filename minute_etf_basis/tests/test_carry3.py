@@ -1,6 +1,7 @@
 from dataclasses import replace
 from unittest import TestCase, mock
 
+import numpy as np
 import pandas as pd
 
 from .. import test_validation as fixture
@@ -77,6 +78,11 @@ class Carry(TestCase):
         s.settle(day,[dict(f,方向="卖平",分钟="09:32")])
         self.assertAlmostEqual(s.natural,28*2*200)
         self.assertAlmostEqual(s.extra,0)
+        s2 = Signals(a,Rule(4,days=5),cfg)
+        a.points[i+1,0] = np.nan
+        s2.settle(day,[dict(f,方向="买开",分钟="09:31")])
+        s2.settle(day,[dict(f,方向="卖平",分钟="09:32")])
+        self.assertEqual((s2.natural,s2.extra,s2.unattributed),(0,0,2))
 
     def test_matrix_and_resume(self):
         days = list(pd.bdate_range("2024-01-04",periods=150).strftime("%Y-%m-%d"))
