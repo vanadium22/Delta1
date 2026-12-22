@@ -20,6 +20,7 @@ from ..basis import PRODUCTS
 from ..signals import TIMES
 from ..trading.simulate import simulate
 from . import carry3, replay
+from .directions import Signal, collect
 from .discount import Market, Signals, Rule
 
 HOME = Path(__file__).resolve().parents[1]
@@ -100,6 +101,9 @@ class Spec:
         if not isinstance(self.meta,dict) or not isinstance(self.params,dict):
             raise ValueError("声明须为字典")
         m = self.meta
+        self.output = m.get("output","target")
+        if self.output not in ("target","signals"):
+            raise ValueError("output 须为 target 或 signals")
         if not all(isinstance(m.get(k), str) and m[k] for k in ("id","version","name","author","description")):
             raise ValueError("策略信息不完整")
         if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,63}", m["id"]) or not m["products"] or not set(m["products"]) <= set(carry3.UNIVERSE):
@@ -119,7 +123,7 @@ class Spec:
         return {k:parameter(f, supplied.get(k,f["default"])) for k,f in self.params.items()}
 
     def build(self, values):
-        scope = dict(__name__="strategy_v1", BaseStrategy=BaseStrategy, Target=Target, Hold=Hold)
+        scope = dict(__name__="strategy_v1", BaseStrategy=BaseStrategy, Target=Target, Hold=Hold, Signal=Signal)
         exec(compile(self.source, self.meta["id"]+".py","exec"), scope)
         if not issubclass(scope["Strategy"], BaseStrategy):
             raise ValueError("Strategy 需要继承 BaseStrategy")
@@ -187,7 +191,7 @@ class Runtime:
             self.ctx.entries = {c:tuple(map(tuple,q)) for c,q in self.book.queue.items() if q}
             self.strategy.on_fill(self.ctx, dict(f))
 
-    def __call__(self, day, minute, lots, fills):
+    def context(self, day, minute, lots):
         m = self.market
         i = m.offset[day]+minute
         d = i//240
@@ -203,10 +207,15 @@ class Runtime:
                 raise ValueError("回看窗口无效")
             return getattr(m,field)[i-n:i].copy()
 
-        ctx = self.ctx = SimpleNamespace(day=day, time=TIMES[minute], product=m.product,
+        return SimpleNamespace(day=day, time=TIMES[minute], product=m.product,
+            etf=PRODUCTS[m.product][1][:6], signal_only=False,
             codes=codes, lots=dict(lots), allowed=tuple(m.allowed[d]), quantile=quantile,
             trailing=trailing, switch_cost=self.book.switch_cost,
             **{field:tuple(getattr(m,field)[i]) for field in m.fields}, **self.stock)
+
+    def __call__(self, day, minute, lots, fills):
+        ctx = self.ctx = self.context(day,minute,lots)
+        codes = ctx.codes
         ctx.entries = {c:tuple(map(tuple,self.book.queue[c])) for c in lots}
         self.settle(day,fills)
         if fills:
@@ -289,6 +298,8 @@ def execute(root, spec, params, data, env, trace=True, progress=None):
         raise ValueError("预热不足")
     algo.prepare({k:getattr(m,k)[start-warmup*240:start].copy() for k in m.fields})
     source = Runtime(algo,m,cfg,warmup,trace)
+    if spec.output=="signals":
+        return {"方向信号":collect(source,sessions,progress or (lambda *_:None))}
     meta = pd.DataFrame([dict(日期=sessions[0][0],期货=m.product+"00")])
     meta.attrs.update(触发模式="成交确认",策略=spec.meta["name"],源码摘要=spec.sha,
                       策略参数=json.dumps(spec.values(params),ensure_ascii=False))
@@ -351,7 +362,12 @@ def save(root,spec,data,env,mode,params,out,ranking):
     manifest = dict(meta=spec.meta,sha=spec.sha,engine=engine_id(),data=data.fingerprint,dividends=dividends.VERSION,
                     product=data.market.product,mode=mode,scope=data.scope,spans=wb.SPANS,
                     first=data.prepared[1][0][0],last=data.prepared[1][-1][0],ranked=len(ranking))
-    if out is not None:
+    if spec.output=="signals":
+        events = out["方向信号"]
+        events.to_csv(path/"directions.csv",index=False,encoding="utf-8-sig")
+        manifest.update(scope="仅方向信号",mode="不撮合",legs=len(events),
+                        groups=len(events.drop_duplicates(["日期","交易组"])))
+    elif out is not None:
         curves,fills = trade_review.prepare(root,out)
         fills.to_parquet(path/"future_fills.parquet",index=False)
         if curves:
@@ -386,6 +402,8 @@ def save(root,spec,data,env,mode,params,out,ranking):
 def run(root, spec, product, mode, params, *, optimize=0, first="", last="", env=None, progress=lambda *_:None):
     if product not in spec.meta["products"]:
         raise ValueError("策略不支持该品种")
+    if spec.output=="signals" and optimize:
+        raise ValueError("仅方向信号不参与收益优化，请先定义执行与仓位")
     env = env or carry3.environment(mode)
     params = spec.values(params)
     if optimize and (first or last):
@@ -398,12 +416,25 @@ def run(root, spec, product, mode, params, *, optimize=0, first="", last="", env
             if len(date_value)!=10:
                 raise ValueError("日期格式 YYYY-MM-DD")
     data = sample(root,product,env[0],spec.meta["warmup"],bool(optimize),first,last)
+    return evaluate(root,spec,data,env,mode,params,optimize,progress)
+
+
+def evaluate(root,spec,data,env,mode,params,optimize,progress,*,resume=(),checkpoint=None):
     ranking = []
     if optimize:
+        if spec.output!="target" or data.scope!="训练前段":
+            raise ValueError("优化仅接受训练前段目标仓位策略")
         for i,values in enumerate(candidates(spec,params,optimize)):
             progress(f"开发样本 · 候选 {i+1}")
+            if i<len(resume):
+                if resume[i]["params"]!=values:
+                    raise ValueError("候选与断点不一致")
+                ranking.append(resume[i])
+                continue
             result = execute(root,spec,values,data,env,False)
             ranking.append(dict(序号=i+1,params=values,**score(result)))
+            if checkpoint:
+                checkpoint(ranking)
             del result
         ranking.sort(key=lambda r:r["评分"] if r["评分"] is not None else -math.inf,reverse=True)
         if ranking[0]["评分"] is None:
@@ -456,7 +487,10 @@ def main():
     parser.add_argument("--limit",type=int,default=12,choices=range(1,501),metavar="1–500")
     args = parser.parse_args()
     spec = Spec(local_path(SOURCES/args.file).read_text(encoding="utf-8-sig"))
-    path,_ = run(wb.DEFAULT_OUTPUT,spec,args.product,args.mode,{},optimize=args.limit,progress=print)
+    from ..app_settings import Settings
+    root = output_directory(Settings().data.get("output_directory") or str(wb.DEFAULT_OUTPUT))
+    with wb._writer_lock(local_path(carry3.lab.folder(root)/"workbuddy")):
+        path,_ = run(root,spec,args.product,args.mode,{},optimize=args.limit,progress=print)
     print(path/"ranking.json")
 
 

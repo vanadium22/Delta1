@@ -88,6 +88,7 @@ class Studio(TestCase):
 
     def test_optimizer(self):
         data,env = self.setup_data()
+        data.scope = '训练前段'
         item = spec("template")
         # For compact fixtures vary only size, without varying required warm-up.
         item = s.Spec(item.source.replace('"grid":[20,60,90]', '"grid":[]'))

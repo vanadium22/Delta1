@@ -57,9 +57,9 @@ class Studio(Panel):
         self.filter = tk.StringVar()
         self.spec = self.chart_data = None
         self.button("刷新",self.refresh)
-        self.button("运行回测",lambda:self.run(False))
-        self.button("训练调参",lambda:self.run(True))
-        self.button("查看交易",self.details)
+        self.run_button = self.button("运行回测",lambda:self.run(False))
+        self.optimize_button = self.button("训练调参",lambda:self.run(True))
+        self.detail_button = self.button("查看交易",self.details)
         self.button("复制新版本",self.copy)
         self.button("打开目录",lambda:os.startfile(self.path.parent))
         self.button("对比所选",self.compare)
@@ -93,6 +93,7 @@ class Studio(Panel):
         self.tree.bind("<Double-1>",lambda _:self.tabs.select(self.source))
         self.report = ScrolledText(self.tabs,wrap="word")
         self.tabs.add(self.report,text="优化与对比")
+        self.signals = ScrolledText(self.tabs,wrap="none",font=("Consolas",10))
         self.description = tk.StringVar()
         ttk.Label(self.form,textvariable=self.description,wraplength=850).pack(anchor="w")
         row = ttk.Frame(self.form)
@@ -102,7 +103,7 @@ class Studio(Panel):
             box.pack(side="left",padx=3)
             return box
         self.product_box = combo(self.product,api.carry3.UNIVERSE,5)
-        combo(self.mode,(*api.MODES,"当前设置日内","当前设置单向"),14)
+        self.mode_box = combo(self.mode,(*api.MODES,"当前设置日内","当前设置单向"),14)
         for title,var,width in (("从",self.first,12),("至",self.last,12),("候选上限",self.limit,5)):
             ttk.Label(row,text=title).pack(side="left",padx=4)
             ttk.Entry(row,textvariable=var,width=width).pack(side="left")
@@ -204,6 +205,21 @@ class Studio(Panel):
             source = self.path.read_text(encoding="utf-8-sig")
             put(self.source,source)
             spec = api.Spec(source)
+            directions = spec.output=="signals"
+            self.run_button.configure(text="生成方向信号" if directions else "运行回测")
+            self.mode_box.configure(state="disabled" if directions else "readonly")
+            for btn in (self.optimize_button,self.detail_button):
+                btn.configure(state="disabled" if directions else "normal")
+            if directions:
+                self.tabs.hide(self.chart)
+                self.tabs.hide(self.report)
+                self.tabs.add(self.signals,text="方向信号")
+                put(self.signals,"点击生成方向信号。仅输出买卖方向，不模拟成交。")
+            else:
+                if str(self.signals) in self.tabs.tabs():
+                    self.tabs.hide(self.signals)
+                self.tabs.add(self.chart)
+                self.tabs.add(self.report)
             meta = spec.meta
             values = {}
             self.product_box.configure(values=meta["products"])
@@ -227,7 +243,12 @@ class Studio(Panel):
                     lines.insert(0,api.local_path(base/"analysis.md").read_text(encoding="utf8"))
                 put(self.report,"\n".join(lines)+"\n\n"+json.dumps(dict(执行=env,记录=r),ensure_ascii=False,indent=2))
                 self.notice.set(f"{r['scope']} · {r['first']} — {r['last']} · 再运行默认全历史，沿用快照成交设置")
-                if "metrics" in r:
+                if directions:
+                    file = api.local_path(base/"directions.csv")
+                    preview = pd.read_csv(file,dtype=str,nrows=2000)
+                    put(self.signals,preview.to_string(index=False))
+                    self.notice.set(f"仅方向信号 · {r['groups']} 组 {r['legs']} 行，预览前 2,000 行，完整文件见目录 directions.csv")
+                elif "metrics" in r:
                     self.chart_data = parts({k:pd.read_parquet(api.local_path(base/file)) for k,file in
                                              (("每日","equity.parquet"),("组合","holdings.parquet"))},r["spans"])
                     self.draw()
@@ -288,7 +309,10 @@ class Studio(Panel):
             raise ValueError("请选择一个有效策略")
         mode,product = self.mode.get(),self.product.get()
         spec,root = self.spec,self.root_path()
-        if self.record and mode==self.record["mode"]:
+        if spec.output=="signals":
+            mode = api.MODES[0]
+            env = api.carry3.environment(mode)
+        elif self.record and mode==self.record["mode"]:
             env = self.env
         else:
             env = custom(self.ctrl.backtest,mode) if mode.startswith("当前") else api.carry3.environment(mode)
@@ -309,7 +333,7 @@ class Studio(Panel):
             path,_ = pair
             self.filter.set("")
             self.refresh(path/"strategy.py")
-            self.tabs.select(self.report if opt else self.chart)
+            self.after_idle(lambda:self.tabs.select(self.signals if spec.output=="signals" else self.report if opt else self.chart))
         self.start(task,done)
 
     def details(self):

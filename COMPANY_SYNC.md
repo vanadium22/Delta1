@@ -4,6 +4,8 @@
 
 ## 当前模块
 
+- 2026-12-22 分钟基差新增 [`/basisloop` 研究循环及方向接口](minute_etf_basis/RESEARCH_LOOP.md)。重开后选择方向示例可生成 ETF、期货或跨月信号。原单轮任务及旧命令保留。
+
 - 2026-12-22 分钟基差统一 [Python 策略库与回测优化](minute_etf_basis/STRATEGY_API.md)。公司更新后重开应用，新研究使用 WorkBuddy `/strategy`。保留旧研究和专项报告，不上传本地策略结果。
 
 2026-12-10 更新了 D1 日报 PnL1 的境内指数互换台黄色明细，以及指数 Delta1 看板概览和股指期货页的实际基差、年化和 20/60 日分位。公司更新后可在日报首图和两个看板页面核对。[日报交接](script_making/PROJECT_HANDOFF.md) · [看板交接](dashboard/PROJECT_HANDOFF.md)
