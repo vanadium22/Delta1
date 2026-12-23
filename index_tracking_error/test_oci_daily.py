@@ -1,0 +1,37 @@
+from math import sqrt
+from statistics import stdev
+import unittest
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import oci_daily as daily
+
+
+class DailyTest(unittest.TestCase):
+    def test_history_and_actual(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = dict(positions={"600000.SH": 100}, cost=1000, day="2026-12-23")
+            def runner(python, mode, args, **kwargs):
+                self.assertEqual(mode, "ddb")
+                self.assertNotIn("vpn_profile", args)
+                return [dict(day=d, asset=a, symbol=s, close=100 if a == "index" else
+                             10 + int(d[-2:])/100, source="DDB test", reference=None, open=10)
+                        for d in args["days"] for a, s in [("index", daily.INDEX), ("stock", "600000.SH")]]
+            config = daily.app.create_app(root/"test.sqlite3", runner=runner).config
+            for dt in ("2026-12-23 16:00", "2026-12-24 09:10", "2026-12-25 09:10"):
+                now = datetime.fromisoformat(dt)
+                days, quotes = daily.download(book, now, config)
+                result = daily.report(book, days, quotes, now, "user@example.com", root)
+                mail = result["mail"]
+                self.assertEqual(len(mail["attachments"]), 2)
+                prices = [10 + int(d[-2:])/100 for d in days]
+                te = sqrt(252) * stdev(b/a - 1 for a, b in zip(prices, prices[1:]))
+                self.assertIn(f"历史年化跟踪误差 {te:.3%}", mail["body"])
+                self.assertNotIn("样本不足", mail["body"])
+                self.assertIn("+2.300%", mail["body"])
+                self.assertEqual("当日组合" in mail["body"], dt.startswith("2026-12-25"))
+                self.assertTrue((root/"oci-history.png").read_bytes().startswith(b"\x89PNG"))
+                with self.assertRaises(ValueError):
+                    daily.report(book, days, [q for q in quotes if q["day"] != days[-1]], now, "", root)
