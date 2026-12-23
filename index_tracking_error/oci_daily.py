@@ -1,4 +1,4 @@
-"""Work Automation entry point for a buy-and-hold execution basket."""
+"""Work Automation entry point for the OCI account and index tracking report."""
 import argparse
 from collections import Counter
 from datetime import date, timedelta
@@ -12,7 +12,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.append(str(HERE / ".deps"))
-from index_tracking_error import analytics, app, connection_settings, market, store, workbooks
+from index_tracking_error import analytics, app, connection_settings, market, oci_account, store, workbooks
 from dashboard import app_config
 from dashboard.marketdata import ddb_vpn
 from dashboard.marketdata.ddb_connection import app_endpoint
@@ -109,7 +109,7 @@ def vpn_runner(config):
     return run
 
 
-def download(book, now, config):
+def download(book, now, config, *, collect=None):
     config = dict(config, MARKET_RUNNER=vpn_runner(config))
     end = (now.date() - timedelta(days=1)).isoformat()
     start = book["day"]
@@ -127,11 +127,25 @@ def download(book, now, config):
             or (date.fromisoformat(end) - date.fromisoformat(days[-1])).days > 12):
         raise ValueError("请核实建仓日和沪市交易日历")
     # Keep a buffer before the rolling year for delayed sessions.
+    if collect is not None:
+        accounts, warnings = collect(book, days)
+        book = dict(book, accounts=accounts, warnings=warnings)
+        if accounts:
+            book["positions"] = accounts[max(accounts)]["positions"]
+        print(f"目标交易日 {days[-1]}，已核验账户日报 {len(accounts)} 份", flush=True)
+        for warning in warnings:
+            print(warning, flush=True)
     stocks = sorted(book["positions"])
-    app.sync_ddb(config, INDEX, stocks, days, force=False, allow_vpn=False, job=None)
+    try:
+        app.sync_ddb(config, INDEX, stocks, days, force=False, allow_vpn=False, job=None)
+    except (ValueError, OSError) as error:
+        if not book.get("accounts"):
+            raise
+        book["warnings"].append("DDB 补数未完成，使用已核验日报与本地行情，缺项待补。")
+        print(f"DDB 补数未完成：{error}", flush=True)
     quotes = store.market_quotes(config["DDB_CACHE"], INDEX, stocks, days[-1],
                                  start=days[0], ddb=True, prior=True)
-    return days, quotes
+    return (book, days, quotes) if collect is not None else (days, quotes)
 
 
 def metric_card(label, value, context, details, *, tracking=False):
@@ -155,7 +169,7 @@ def metric_card(label, value, context, details, *, tracking=False):
 
 def summary_html(book, end, target, daily, replay, notes, images=""):
     last = daily[-1] if daily else None
-    cumulative = last["equity"] / book["cost"] - 1 if last else None
+    cumulative = last["equity"] / book["cost"] - 1 if last and last["equity"] is not None else None
     comparison = ["建仓收盘起比较", "沪深300及超额待更新"]
     if len(daily) >= 2:
         stats = analytics.window_statistics(daily[1:])
@@ -163,9 +177,10 @@ def summary_html(book, end, target, daily, replay, notes, images=""):
             comparison = [f"建仓收盘起组合 {stats['portfolio_return']:+.3%}",
                           f"沪深300 {stats['index_return']:+.3%}", f"超额 {stats['excess']:+.3%}"]
     # A stale close may value the basket but is never the previous session's return.
-    previous = last if last and last["day"] == target and last["active"] is not None else None
+    previous = last if last and last["day"] == target and last.get("portfolio") is not None else None
     day_details = ([f"沪深300 {previous['benchmark']:+.3%}", f"超额 {previous['active']:+.3%}"]
-                   if previous else ["等待相邻交易日收盘", "沪深300及超额待更新"])
+                   if previous and previous["active"] is not None else
+                   ["成交至收盘" if previous and target == book["day"] else "等待相邻交易日收盘", "沪深300及超额待更新"])
     cards = [
         metric_card("年化跟踪误差", replay.get("te"), "近 365 个自然日 · 历史模拟",
                     ["最新收盘固定权重", f"有效样本 {replay.get('samples', 0)} 日"], tracking=True),
@@ -174,11 +189,13 @@ def summary_html(book, end, target, daily, replay, notes, images=""):
                     target or "交易日待确认", day_details),
     ]
     header = f"OCI 沪深300　｜　{len(book['positions'])} 只　｜　" + (f"数据截至 {end}" if end else "暂无有效收盘")
+    account = book.get("accounts", {}).get(end)
+    account_html = oci_account.cards(account) if account else ""
     note = "<br>".join(map(html.escape, notes))
     return ('<div style="font-family:Microsoft YaHei,Arial,sans-serif;color:#233A55;max-width:780px">'
             f'<h2 style="font-size:19px">{html.escape(header)}</h2>'
             '<table role="presentation" width="100%" cellspacing="5" cellpadding="0" border="0">'
-            '<tr>' + "".join(cards) + '</tr></table>' + images +
+            '<tr>' + "".join(cards) + '</tr></table>' + account_html + images +
             f'<p style="font-size:13px;line-height:22px;color:#50647C">{note}</p></div>')
 
 
@@ -198,9 +215,25 @@ def report(book, days, quotes, now, recipient, folder):
     state = dict(snapshots=[snapshot], trades=[], indexed_quotes=analytics.quote_index(quotes))
     target = days[-1]
     actual_days = [d for d in days if d >= book["day"]]
-    rows = analytics.simulation(state, INDEX, actual_days, None)
+    accounts = book.get("accounts")
+    if accounts is not None:
+        differences = 0
+        latest = max(accounts, default=None)
+        for day, account in accounts.items():
+            for code, close in account["prices"].items():
+                key = ("stock", code, day)
+                prior = state["indexed_quotes"].get(key, {})
+                if day == latest and prior and abs(prior["close"] - close) > .005:
+                    differences += 1
+                state["indexed_quotes"][key] = dict(prior, close=close, source="OCI 账户日报")
+        rows = oci_account.returns(actual_days, accounts, state["indexed_quotes"], INDEX, book["cost"])
+    else:
+        rows = analytics.simulation(state, INDEX, actual_days, None)
     valid = [r for r in rows if r["equity"] is not None and r["index_close"]]
-    if valid:
+    if accounts:
+        end = max(accounts)
+        snapshot["day"] = end
+    elif valid:
         end = valid[-1]["day"]
     else:
         # Value today's quantities on a prior close only for simulated weights.
@@ -216,7 +249,7 @@ def report(book, days, quotes, now, recipient, folder):
                     end = day
             latest.update((code, q["close"]) for code, q in observed[day].items())
         if end is None:
-            return pending(book, now, recipient, f"截至 {target} 暂无可用的组合与指数收盘")
+            return pending(book, now, recipient, f"截至 {target} 暂无可用的组合与指数收盘。" + "；".join(book.get("warnings", [])))
     window = (date.fromisoformat(end) - timedelta(days=364)).isoformat()
     prior = [d for d in days if d < window]
     replay_days = [d for d in days if prior and prior[-1] <= d <= end]
@@ -226,12 +259,16 @@ def report(book, days, quotes, now, recipient, folder):
     notes = [f"建仓日 {book['day']} ｜ 模拟权重按 {end} 收盘计算 ｜ {len(book['positions'])} 只"]
     if end != target:
         notes.append(f"{target} 缺数据，已回退至 {end}。")
+    notes.extend(book.get("warnings", []))
     complete = len(valid) == len(daily)
     metrics = []
     if daily:
         base, last = daily[0], daily[-1]
         stats = analytics.window_statistics(daily[1:])
-        metrics.append(f"自成交以来组合收益 {last['equity']/book['cost']-1:+.3%}（按成交金额，未计费用）")
+        if last["equity"] is None:
+            metrics.append("账户日报不连续，累计投资收益待补。")
+        else:
+            metrics.append(f"自成交以来组合收益 {last['equity']/book['cost']-1:+.3%}（按成交金额，未计费用）")
         if not complete:
             notes.append("实盘区间缺数据，暂不展示连续收益曲线和累计超额。")
         elif len(days) > 1:
@@ -240,7 +277,22 @@ def report(book, days, quotes, now, recipient, folder):
                         f"建仓收盘以来组合 {stats['portfolio_return']:+.3%} ｜ 沪深300 {stats['index_return']:+.3%} ｜ 超额 {stats['excess']:+.3%}"]
         else:
             notes.append("建仓收盘为共同基准，下一交易日开始比较超额收益。")
-        notes.append(f"实盘按建仓股数续持，估算 {stats['estimated_days']} 日，其中沿用前收 {stats['carry_days']} 日。")
+        if accounts:
+            prior = accounts.get(days[-2]) if len(days) > 1 else {"positions": {}}
+            account = accounts[end]
+            if differences:
+                notes.append(f"{differences} 只收盘价与 DDB 相差超过 0.005 元，采用账户日报，请复核。")
+            missing_prices = len(account["positions"]) - len(account["prices"])
+            if missing_prices:
+                notes.append(f"{missing_prices} 只缺少日报收盘价，回放按 DDB 和原缺价规则处理。")
+            details = oci_account.describe(account, prior)
+            metrics.extend(details[:3])
+            notes.extend(details[3:])
+            notes.append("投资收益按持仓盈亏计算，剔除资金成本及出借分成。账户经营按总表单列。")
+            if not last["index_close"]:
+                notes.append("指数收盘待补，暂不展示对应超额收益。")
+        else:
+            notes.append(f"实盘按建仓股数续持，估算 {stats['estimated_days']} 日，其中沿用前收 {stats['carry_days']} 日。")
         if last["issues"]:
             notes.append("；".join(last["issues"]))
     te = "缺数据" if replay["te"] is None else f"{replay['te']:.3%}"
@@ -286,20 +338,42 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--register", type=Path)
     action.add_argument("--wa-output", type=Path)
+    action.add_argument("--verify-account", type=date.fromisoformat, help="只核验指定日期公盘日报，不入队")
+    action.add_argument("--preview", action="store_true", help="按定时口径生成本地 HTML，不入队")
     args = parser.parse_args()
-    root = find_work_automation(HERE)
-    sys.path.insert(0, str(root))
-    from mail_app.store import Store
-    from mail_app.work import WorkTasks
-    service = Store(root)
-    recipient = service.settings()["address"]
-    if args.register:
-        task = register(args.register, WorkTasks(service))
-        print(task["name"], task["schedule"], task["enabled"], task["result_mail"], recipient)
-        return
+    if not args.verify_account and not args.preview:
+        root = find_work_automation(HERE)
+        sys.path.insert(0, str(root))
+        from mail_app.store import Store
+        from mail_app.work import WorkTasks
+        service = Store(root)
+        recipient = service.settings()["address"]
+        if args.register:
+            task = register(args.register, WorkTasks(service))
+            print(task["name"], task["schedule"], task["enabled"], task["result_mail"], recipient)
+            return
     book = json.loads(BOOK.read_text(encoding="utf8"))
+    if args.verify_account:
+        day = args.verify_account.isoformat()
+        account = oci_account.read_day(day, book)
+        print(f"核验通过 {day} ｜ {len(account['positions'])} 只 ｜ 持仓成本 {account['cost']:,.2f} 元")
+        print("\n".join(oci_account.describe(account, None)))
+        if day == book["day"]:
+            print(f"建仓投资收益 {account['pnl'] / book['cost']:+.4%}")
+        return
     now = market.china_now()
-    days, quotes = download(book, now, app.create_app().config)
+    book, days, quotes = download(book, now, app.create_app().config, collect=oci_account.collect)
+    if args.preview:
+        folder = BOOK.parent / "oci-preview"
+        folder.mkdir(exist_ok=True)
+        mail = report(book, days, quotes, now, "preview@example.invalid", folder)["mail"]
+        markup = mail["html_body"]
+        for item in mail["attachments"]:
+            markup = markup.replace("cid:" + item["content_id"], Path(item["path"]).name)
+        path = folder / "report.html"
+        path.write_text('<meta charset="utf-8">' + markup, encoding="utf8")
+        print(mail["body"], path, sep="\n")
+        return
     output = args.wa_output
     result = report(book, days, quotes, now, recipient, output.parent)
     output.write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")
