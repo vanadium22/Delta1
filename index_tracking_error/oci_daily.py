@@ -113,8 +113,8 @@ def download(book, now, config):
     config = dict(config, MARKET_RUNNER=vpn_runner(config))
     end = (now.date() - timedelta(days=1)).isoformat()
     start = book["day"]
-    if end < start:
-        return [], []
+    if start > now.date().isoformat():
+        raise ValueError("建仓日不能晚于运行日")
     lower = min(start, (date.fromisoformat(end) - timedelta(days=400)).isoformat())
     try:
         days = app.calendar_days(lower, end)
@@ -122,7 +122,7 @@ def download(book, now, config):
         args = app.ddb_arguments(config, INDEX, [], [lower, end], False)
         days = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb",
                                       dict(args, calendar_only=True))
-    if (not days or start not in days or days != sorted(set(days)) or days[-1] > end
+    if (not days or (start <= end and start not in days) or days != sorted(set(days)) or days[-1] > end
             or any(date.fromisoformat(d).weekday() >= 5 for d in days)
             or (date.fromisoformat(end) - date.fromisoformat(days[-1])).days > 12):
         raise ValueError("请核实建仓日和沪市交易日历")
@@ -144,40 +144,56 @@ def pending(book, now, recipient, reason):
 
 def report(book, days, quotes, now, recipient, folder):
     if not days:
-        return pending(book, now, recipient, "仅统计前一日及以前的收盘，尚无建仓后日线")
+        return pending(book, now, recipient, "仅统计前一日及以前的收盘，暂无历史日线")
     snapshot = dict(day=book["day"], cash=0, rows=[
         dict(symbol=k, quantity=v) for k, v in book["positions"].items()])
     state = dict(snapshots=[snapshot], trades=[], indexed_quotes=analytics.quote_index(quotes))
     target = days[-1]
-    rows = analytics.simulation(state, INDEX, days[days.index(book["day"]):], None)
+    actual_days = [d for d in days if d >= book["day"]]
+    rows = analytics.simulation(state, INDEX, actual_days, None)
     valid = [r for r in rows if r["equity"] is not None and r["index_close"]]
-    if not valid:
-        return pending(book, now, recipient, f"截至 {target} 暂无可用的组合与指数收盘")
-    end = valid[-1]["day"]
+    if valid:
+        end = valid[-1]["day"]
+    else:
+        # Value today's quantities on a prior close only for simulated weights.
+        indexed = state["indexed_quotes"]
+        observed, latest = analytics.stock_observations(indexed, days[0])
+        end = None
+        for day in days:
+            if day >= book["day"]:
+                break
+            if ("index", INDEX, day) in indexed:
+                _, _, missing, _ = analytics.valuation_marks(observed[day], latest, book["positions"])
+                if not missing:
+                    end = day
+            latest.update((code, q["close"]) for code, q in observed[day].items())
+        if end is None:
+            return pending(book, now, recipient, f"截至 {target} 暂无可用的组合与指数收盘")
     window = (date.fromisoformat(end) - timedelta(days=364)).isoformat()
     prior = [d for d in days if d < window]
     replay_days = [d for d in days if prior and prior[-1] <= d <= end]
     replay = analytics.history_replay(state, INDEX, replay_days, window, end)
     daily = [r for r in rows if r["day"] <= end]
     days = [r["day"] for r in daily]
-    base = daily[0]
-    last = daily[-1]
-    stats = analytics.window_statistics(daily[1:])
-    lines = [f"估值截至 {end} ｜ DDB 收盘 ｜ {len(book['positions'])} 只",
-             f"自成交以来组合收益 {last['equity']/book['cost']-1:+.3%}（按成交金额，未计费用）"]
+    lines = [f"建仓日 {book['day']} ｜ 模拟权重按 {end} 收盘计算 ｜ {len(book['positions'])} 只"]
     if end != target:
         lines.append(f"{target} 缺数据，已回退至 {end}。")
-    intraday = base["equity"] / book["cost"] - 1 if base["equity"] is not None else None
-    if intraday is not None:
-        lines.append(f"建仓日 {days[0]} 成交至收盘 {intraday:+.3%}")
     complete = len(valid) == len(daily)
-    if not complete:
-        lines.append("实盘区间缺数据，暂不展示连续收益曲线和累计超额。")
-    elif len(days) > 1:
-        lines += [f"当日组合 {last['portfolio']:+.3%} ｜ 沪深300 {last['benchmark']:+.3%} ｜ 超额 {last['active']:+.3%}",
-                  f"建仓收盘以来组合 {stats['portfolio_return']:+.3%} ｜ 沪深300 {stats['index_return']:+.3%} ｜ 超额 {stats['excess']:+.3%}"]
-    else:
-        lines.append("建仓收盘为共同基准，下一交易日开始比较超额收益。")
+    if daily:
+        base, last = daily[0], daily[-1]
+        stats = analytics.window_statistics(daily[1:])
+        lines.append(f"自成交以来组合收益 {last['equity']/book['cost']-1:+.3%}（按成交金额，未计费用）")
+        if not complete:
+            lines.append("实盘区间缺数据，暂不展示连续收益曲线和累计超额。")
+        elif len(days) > 1:
+            lines += [f"建仓日成交至收盘 {base['equity']/book['cost']-1:+.3%}",
+                      f"当日组合 {last['portfolio']:+.3%} ｜ 沪深300 {last['benchmark']:+.3%} ｜ 超额 {last['active']:+.3%}",
+                      f"建仓收盘以来组合 {stats['portfolio_return']:+.3%} ｜ 沪深300 {stats['index_return']:+.3%} ｜ 超额 {stats['excess']:+.3%}"]
+        else:
+            lines.append("建仓收盘为共同基准，下一交易日开始比较超额收益。")
+        lines.append(f"实盘按建仓股数续持，估算 {stats['estimated_days']} 日，其中沿用前收 {stats['carry_days']} 日。")
+        if last["issues"]:
+            lines.append("；".join(last["issues"]))
     te = "缺数据" if replay["te"] is None else f"{replay['te']:.3%}"
     lines.insert(1, f"历史年化跟踪误差 {te} ｜ 近365自然日，最新收盘固定权重模拟，"
                     f"有效 {replay['samples']}/{replay['days']} 日")
@@ -186,14 +202,11 @@ def report(book, days, quotes, now, recipient, folder):
         lines.append(f"历史模拟有 {estimated} 日含前收沿用或缺价零贡献估算。")
     if replay.get("issue"):
         lines.append(replay["issue"])
-    lines.append(f"实盘按建仓股数续持，估算 {stats['estimated_days']} 日，其中沿用前收 {stats['carry_days']} 日。")
-    if last["issues"]:
-        lines.append("；".join(last["issues"]))
     attachments = []
 
     def chart(name, dates, values):
         image = folder.resolve() / f"oci-{name}.png"
-        payload = dict(days=dates, series=values, first=intraday, path=str(image), history=name == "history")
+        payload = dict(days=dates, series=values, path=str(image), history=name == "history")
         script = (HERE / "oci_chart.ps1").read_text(encoding="utf8")
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                        input=json.dumps(payload).encode("ascii"), check=True, timeout=45)
@@ -201,7 +214,7 @@ def report(book, days, quotes, now, recipient, folder):
         attachments.append(dict(path=str(image), sha256=hashlib.sha256(data).hexdigest(), size=len(data),
                                 content_id=name+"@oci", content_type="image/png", also_attach=True))
 
-    if complete:
+    if complete and len(daily) >= 2:
         series = [[r["equity"]/base["equity"]-1, r["index_close"]/base["index_close"]-1] for r in daily]
         chart("returns", days, series)
     if replay["te"] is not None and not replay["fund_gaps"]:
@@ -212,10 +225,11 @@ def report(book, days, quotes, now, recipient, folder):
         chart("history", replay_days, values)
     images = "".join(f'<p><img width="780" src="cid:{a["content_id"]}"></p>' for a in attachments)
     body = "\n".join(lines)
-    mail = dict(to=[recipient], subject=f"OCI 沪深300 跟踪误差日报 {end}" + ("（回退）" if end != target else ""), body=body,
+    title = f"OCI 沪深300 跟踪误差日报 {end}" if daily else f"OCI 沪深300 历史模拟 {now.date()}（截至 {end}）"
+    mail = dict(to=[recipient], subject=title + ("（回退）" if end != target else ""), body=body,
                 html_body="<p>" + "<br>".join(map(html.escape, lines)) + "</p>" + images,
                 attachments=attachments)
-    return dict(delivery_key=f"oci-{now.date()}-{days[-1]}", mail=mail)
+    return dict(delivery_key=f"oci-{now.date()}-{end}", mail=mail)
 
 
 def main():

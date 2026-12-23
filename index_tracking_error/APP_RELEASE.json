@@ -1,7 +1,7 @@
 {
   "module": "index_tracking_error",
   "release_date": "2026-12-23",
-  "oci_daily": {"entry": "oci_daily.py", "weekdays": "09:10", "history_days": 365, "vpn": "JC before DDB", "cutoff": "latest available through yesterday"},
+  "oci_daily": {"entry": "oci_daily.py", "weekdays": "09:10", "history_days": 365, "vpn": "JC before DDB", "cutoff": "latest available through yesterday", "actual_chart_min_closes": 2},
   "api_version": "20261214.4",
   "release_stage": "company-acceptance",
   "company_entry": "start.cmd",

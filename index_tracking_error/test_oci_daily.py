@@ -30,27 +30,31 @@ class DailyTest(unittest.TestCase):
                 days, quotes = daily.download(book, now, config)
                 result = daily.report(book, days, quotes, now, "user@example.com", root)
                 mail = result["mail"]
-                if dt.startswith("2026-12-23"):
-                    self.assertIn("缺数据", mail["subject"])
-                    self.assertFalse(mail["attachments"])
-                    vpn.assert_not_called()
-                    continue
                 self.assertTrue(days[-1] < dt[:10])
-                self.assertEqual(len(mail["attachments"]), 2)
+                expected = {"history@oci"}
+                if dt.startswith("2026-12-25"):
+                    expected.add("returns@oci")
+                self.assertEqual({item["content_id"] for item in mail["attachments"]}, expected)
+                self.assertEqual("自成交以来" in mail["body"], dt[:10] > book["day"])
+                if dt[:10] == book["day"]:
+                    self.assertIn("历史模拟", mail["subject"])
+                    self.assertIn("2026-12-22", mail["body"])
+                    self.assertNotIn("实盘", mail["body"])
                 prices = [10 + int(d[-2:])/100 for d in days[-len(daily.app.window_days(days[-1], 365)[1]):]]
                 te = sqrt(252) * stdev(b/a - 1 for a, b in zip(prices, prices[1:]))
                 self.assertIn(f"历史年化跟踪误差 {te:.3%}", mail["body"])
                 self.assertNotIn("样本不足", mail["body"])
-                self.assertIn("+2.300%", mail["body"])
+                if dt[:10] > book["day"]:
+                    self.assertIn("+2.300%", mail["body"])
                 self.assertEqual("当日组合" in mail["body"], dt.startswith("2026-12-25"))
                 self.assertTrue((root/"oci-history.png").read_bytes().startswith(b"\x89PNG"))
                 delayed = daily.report(book, days, [q for q in quotes if q["day"] != days[-1]],
                                        now, "user@example.com", root)["mail"]
-                if days[-1] == book["day"]:
-                    self.assertIn("缺数据", delayed["subject"])
-                else:
-                    self.assertIn("2026-12-23（回退）", delayed["subject"])
-                    self.assertIn("2026-12-24 缺数据", delayed["body"])
+                self.assertIn(days[-2], delayed["subject"])
+                self.assertIn(days[-1] + " 缺数据", delayed["body"])
+                self.assertEqual([a["content_id"] for a in delayed["attachments"]], ["history@oci"])
+                empty = daily.report(book, days, [], now, "user@example.com", root)["mail"]
+                self.assertIn("缺数据", empty["subject"])
 
     def test_default_vpn_before_worker_and_no_direct_retry(self):
         with TemporaryDirectory() as tmp:
