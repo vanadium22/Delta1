@@ -317,7 +317,7 @@ def wind_listings(w, codes):
 
 
 def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None, requests=None,
-             on_batch=None, on_connected=None, calendar_only=False, lookup=None, report_close=False):
+             on_batch=None, on_connected=None, calendar_only=False, lookup=None):
     import numpy as np
     from dashboard.marketdata.ddb_connection import app_endpoint
     from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError
@@ -327,10 +327,7 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
         raise ValueError("行情请求的证券或日期无效")
     if not profile.is_file():
         raise ValueError("DDB 连接配置不可用，请指定已授权的本机连接配置")
-    now = china_now()
-    today = now.date().isoformat()
-    allow_today = report_close and (now.hour, now.minute) >= (15, 15)
-    if any(day > today or (day == today and not allow_today) for day in days):
+    if any(day >= china_now().date().isoformat() for day in days):
         raise ValueError("DDB 同步只处理已核验的历史交易日")
     client = None
     output = []
