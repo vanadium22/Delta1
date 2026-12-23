@@ -12,7 +12,10 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.append(str(HERE / ".deps"))
-from index_tracking_error import analytics, app, market, store, workbooks
+from index_tracking_error import analytics, app, connection_settings, market, store, workbooks
+from dashboard import app_config
+from dashboard.marketdata import ddb_vpn
+from dashboard.marketdata.ddb_connection import app_endpoint
 from index_futures_basis.recent_brief.work_automation import find_work_automation
 
 INDEX = "000300.SH"
@@ -68,7 +71,47 @@ def register(path, tasks, target=BOOK):
                            schedule=dict(type="weekdays", time="09:10")))
 
 
+def vpn_files(config):
+    shared = market.ROOT.parent.parent / "project/dolphindb_data/localsetting"
+    profile = market.local_path(shared / "sslvpn.json")
+    trust = market.local_path(shared / "sslvpn.trust.local.json")
+    if profile.is_file() and trust.is_file():
+        return profile, trust
+    saved = connection_settings.profile_path(config, "vpn")
+    if saved.is_file():
+        return saved, saved
+    local = market.local_path(market.ROOT / "dashboard/localsetting/app")
+    settings = connection_settings.read_profile(local / "native.json")
+    fallback = app_config.vpn_profile(settings, local)
+    return market.local_path(fallback["config"]), market.local_path(fallback["trust"])
+
+
+def vpn_runner(config):
+    runner = config["MARKET_RUNNER"]
+
+    def run(python, mode, args, **kwargs):
+        if mode != "ddb":
+            raise ValueError("跟踪日报仅允许 DDB 行情")
+        saved = connection_settings.read_profile(market.local_path(args["profile"]))
+        endpoint = saved if args["profile_endpoint"] else app_endpoint({})
+        if not endpoint.get("host") or not endpoint.get("port"):
+            raise ValueError("请在跟踪误差连接设置核对 DDB 地址")
+        target = dict(host=endpoint["host"], port=int(endpoint["port"]),
+                      enable_ssl=saved.get("enable_ssl", True))
+        try:
+            ddb_vpn.ensure_connected(target, *vpn_files(config))
+        except ddb_vpn.VPNError as error:
+            if error.code == "configuration":
+                raise ValueError("默认 JC VPN 配置或证书未就绪，请核对公司配置或先手动登录 JC VPN") from None
+            raise ValueError("JC VPN：" + ddb_vpn.message(error)) from None
+        return runner(python, mode, args, **kwargs)
+
+    return run
+
+
 def download(book, now, config):
+    # Preflight every actual worker launch, including cache hits followed by today's query.
+    config = dict(config, MARKET_RUNNER=vpn_runner(config))
     today = now.date().isoformat()
     end = today if (now.hour, now.minute) >= (15, 15) else (now.date() - timedelta(days=1)).isoformat()
     start = book["day"]

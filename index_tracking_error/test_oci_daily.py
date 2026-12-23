@@ -1,6 +1,7 @@
 from math import sqrt
 from statistics import stdev
 import unittest
+from unittest.mock import patch
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,12 +10,16 @@ from . import oci_daily as daily
 
 
 class DailyTest(unittest.TestCase):
-    def test_history_and_actual(self):
+    @patch.object(daily.ddb_vpn, "ensure_connected")
+    def test_history_and_actual(self, vpn):
+        launches = []
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             book = dict(positions={"600000.SH": 100}, cost=1000, day="2026-12-23")
             def runner(python, mode, args, **kwargs):
                 self.assertEqual(mode, "ddb")
+                launches.append(args["days"])
+                self.assertEqual(vpn.call_count, len(launches))
                 self.assertNotIn("vpn_profile", args)
                 return [dict(day=d, asset=a, symbol=s, close=100 if a == "index" else
                              10 + int(d[-2:])/100, source="DDB test", reference=None, open=10)
@@ -35,3 +40,28 @@ class DailyTest(unittest.TestCase):
                 self.assertTrue((root/"oci-history.png").read_bytes().startswith(b"\x89PNG"))
                 with self.assertRaises(ValueError):
                     daily.report(book, days, [q for q in quotes if q["day"] != days[-1]], now, "", root)
+
+    def test_default_vpn_before_worker_and_no_direct_retry(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            shared = root/"project/dolphindb_data/localsetting"
+            shared.mkdir(parents=True)
+            files = (shared/"sslvpn.json", shared/"sslvpn.trust.local.json")
+            for path in files:
+                path.touch()
+            profile = root/"ddb.json"
+            profile.write_text('{"host":"test.example","port":8904}')
+            args = dict(profile=str(profile), profile_endpoint=True, calendar_only=True)
+            calls = []
+            config = dict(MARKET_RUNNER=lambda *a: calls.append("ddb"))
+            with patch.object(daily.market, "ROOT", root/"project/dashboard"), \
+                 patch.object(daily.ddb_vpn, "ensure_connected") as vpn:
+                run = daily.vpn_runner(config)
+                vpn.side_effect = daily.ddb_vpn.VPNError("interactive")
+                with self.assertRaisesRegex(ValueError, "JC VPN"):
+                    run("python", "ddb", args)
+                self.assertEqual(calls, [])
+                vpn.assert_called_once_with(dict(host="test.example", port=8904, enable_ssl=True), *files)
+                vpn.side_effect = lambda *a: calls.append("vpn")
+                run("python", "ddb", args)
+                self.assertEqual(calls, ["vpn", "ddb"])
