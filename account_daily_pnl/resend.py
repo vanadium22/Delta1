@@ -34,9 +34,11 @@ def latest_report(outputs, *, current=False):
     if sha256(path) != info["manifest_sha256"]:
         raise ValueError("归档清单已变化，请重新生成。")
     manifest = json.loads(path.read_text(encoding="utf-8"))
+    from .daily_mail import PARTIAL
     mail = manifest["mail"]
+    prefix = PARTIAL if current and info.get("partial") else ""
     if (manifest["delivery_key"] != "account-pnl-" + key or
-            mail["subject"] != "业务收益分拆 汇总-" + info["day"] or
+            mail["subject"] != prefix + "业务收益分拆 汇总-" + info["day"] or
             any(Path(a["path"]).resolve().parent != archive.resolve() for a in mail["attachments"])):
         raise ValueError("汇总日期或附件与归档不符。")
     for item in mail["attachments"]:

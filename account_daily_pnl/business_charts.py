@@ -333,16 +333,19 @@ def draw_exposure_review(canvas, review):
 
 
 def write_swap_business_chart(path, rows, *, title, start, scope, review=None, incomplete=()):
-    latest = latest_row(rows, "daily")
+    latest = rows[-1] if rows else None
     day = latest["day"] if latest else None
+    if latest and latest["daily"] is None:
+        title += "（当日待核）"
     height = 683 + 38 * max(1, len(review[2])) if review else 551
     with image_canvas(path, height) as canvas:
         chart_header(canvas, title, start, day, scope=scope,
                      actual=latest.get("actual_day") if latest else None)
-        profit_plot(canvas, rows, day, start)
+        valid = latest_row(rows, "daily")
+        profit_plot(canvas, rows, valid["day"] if valid else None, start)
         profit_metrics(canvas, latest, start)
         caption = "场外四项收益变动 ＋ 2602 归属净收益 ＋ 业务间对冲补回 ＋ 剩余敞口损益划转"
-        canvas.text(49, 524, caption + (" ＋ 借贷利息" if title == "融券收益" else ""), size=17, color=MUTED)
+        canvas.text(49, 524, caption + (" ＋ 借贷利息" if title.startswith("融券收益") else ""), size=17, color=MUTED)
         if incomplete:
             canvas.text(1490, 524, f"{len(incomplete)} 日有缺价未调整标的，详见日汇总", size=17, color=RED, align="right")
         if review:

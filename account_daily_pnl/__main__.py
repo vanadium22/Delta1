@@ -583,9 +583,12 @@ def _generate(args, root, outputs, now, stack):
         print(f"已按现有归档刷新可用报表，指定回查仍待核：{'、'.join(sorted(manual_pending))}。", flush=True)
         return 2
     if unified:
-        from .daily_mail import publish_complete
-        publish_complete(outputs, destination, root, target)
-        print(f"收益图和汇总已统一至 {target}，输出目录 {destination}", flush=True)
+        from .daily_mail import publish_report
+        from .reporting import review_items
+        for item in review_items(index_report).values():
+            print(f"部分数据待核 {item}", flush=True)
+        publish_report(outputs, destination, root, target)
+        print(f"已生成 {target} 汇总，输出目录 {destination}", flush=True)
     if account_day:
         status = f"更新完成：计划检查至 {target}，账户收益截至 {account_day}"
         if strategy_day:

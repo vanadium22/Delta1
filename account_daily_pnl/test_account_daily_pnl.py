@@ -352,6 +352,34 @@ class DailyReportTests(unittest.TestCase):
             self.assertEqual(first_checksum, sha256(self.outputs / "补充业务收益.xlsx"))
             self.assertEqual(first_mail, app.read_json(result))
             self.assertEqual(latest_report(self.outputs)[0], pointer)
+            # A local OTC gap must not replace the last complete archive or suppress healthy results.
+            original_swap = swaps[earlier].read_bytes()
+            damaged = load_workbook(swaps[earlier])
+            sheet = damaged["存续合约估值"]
+            from account_daily_pnl.swap_report import EARNINGS_COLUMNS
+            column = [cell.value for cell in sheet[2]].index(EARNINGS_COLUMNS[0]) + 1
+            sheet.cell(3, column).value = None
+            damaged.save(swaps[earlier])
+            damaged.close()
+            self.assertEqual(app.main(args), 0)
+            partial = app.read_json(result)
+            self.assertIn("部分数据待核", partial["mail"]["subject"])
+            self.assertIn("A / 510300.SH", partial["mail"]["html_body"])
+            self.assertEqual(len(partial["mail"]["attachments"]), 9)
+            audit = load_workbook(self.outputs / "补充业务收益.xlsx", read_only=True, data_only=True)
+            try:
+                latest = {r[1]: r for r in audit["业务归属日汇总"].values
+                          if hasattr(r[0], "date") and r[0].date().isoformat() == day}
+                self.assertIsNone(latest["融券收益"][4])
+                self.assertIn("A / 510300.SH", latest["融券收益"][7])
+                self.assertIsNotNone(latest["多头业务收益"][4])
+            finally:
+                audit.close()
+            self.assertEqual(latest_report(self.outputs)[0], pointer)
+            self.assertEqual(latest_report(self.outputs, current=True)[1], partial["mail"])
+            swaps[earlier].write_bytes(original_swap)
+            self.assertEqual(app.main(args), 0)
+            self.assertEqual(app.read_json(result), first_mail)
             # A manual rebuild of the same date must supersede the frozen workbench report.
             manual = [*args[:-2], "--date", day]
             desk_path = pnl_archive / day / f"盈亏统计_{day}_linear_real.xlsx"

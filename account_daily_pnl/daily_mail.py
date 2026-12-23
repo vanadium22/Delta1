@@ -17,7 +17,7 @@ from shared_data.io import atomic_json, file_lock, sha256
 from .desk_pnl import DESKS
 from .index_enhancement import CHART_NAME as INDEX_CHART
 from .index_enhancement import REPORT_NAME as INDEX_REPORT
-from .reporting import REPORTING_START, incomplete_reports
+from .reporting import REPORTING_START, incomplete_reports, review_items
 from .strategy_reconciliation import BOOK_NAME, CHART_NAME
 from .supplemental import BOOK_NAME as SUPPLEMENTAL_BOOK
 from .swap_business import CHARTS as SWAP_BUSINESS_CHARTS
@@ -30,8 +30,11 @@ def mark_pending(outputs, day, issues):
     atomic_json(outputs / "mail" / "current.json", {"day": day, "issues": issues})
 
 
-def publish_complete(stage, outputs, root, target):
-    """Publish a complete set together, keeping the previous set on failure."""
+PARTIAL = "【部分数据待核】"
+
+
+def publish_report(stage, outputs, root, target):
+    """Publish a validated set together, keeping the previous set on failure."""
     # Validate all attachments before touching the visible reports.
     key, day, local = create_manifest(stage, validate_only=True)
     if day != target:
@@ -56,7 +59,8 @@ def publish_complete(stage, outputs, root, target):
             raise ValueError("发布期间附件发生变化，请重新生成。")
         descriptor = outputs / "mail" / key / "manifest.json"
         atomic_json(outputs / "mail" / "current.json",
-                    {"day": target, "key": key, "manifest_sha256": sha256(descriptor), "local": local,
+                    {"day": target, "key": key, "partial": frozen["mail"]["subject"].startswith(PARTIAL),
+                     "manifest_sha256": sha256(descriptor), "local": local,
                      "generated": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")})
     except BaseException:
         for path, old in reversed(replaced):
@@ -152,6 +156,15 @@ def create_manifest(outputs, *, validate_only=False):
         descriptions = {}
         sections.append(f"<p>{escape(body)}</p>")
         parts.sort(key=lambda part: part[2] != "income-gap@daily")
+    reviews = review_items(index_report) if actual else {}
+    if reviews:
+        subject = PARTIAL + subject
+        warning = ("受影响业务当日收益、相关合计及累计待核，未按零计算。"
+                   "详见《补充业务收益》业务归属日汇总的状态列。")
+        details = list(reviews.values())
+        body = "\n".join([PARTIAL + warning, *details, body])
+        sections.insert(0, f"<h2>{PARTIAL}</h2><p>{warning}</p>" +
+                        "".join(f"<p>{escape(item)}</p>" for item in details))
     for _, name, cid in parts:
         if cid:
             title = escape(Path(name).stem.replace("_", " · "))
@@ -171,7 +184,7 @@ def create_manifest(outputs, *, validate_only=False):
     archive = outputs / "mail" / key
     descriptor = archive / "manifest.json"
     def remember(manifest):
-        if reporting and target and target >= REPORTING_START:
+        if not reviews and reporting and target and target >= REPORTING_START:
             pointer = archive.parent / "latest_complete.json"
             last = json.loads(pointer.read_text(encoding="utf-8")) if pointer.exists() else {}
             if target >= last.get("day", "") and key != last.get("key"):

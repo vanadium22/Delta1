@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from shared_data.io import atomic_json
-from .daily_mail import RECIPIENT, create_manifest
+from .daily_mail import PARTIAL, RECIPIENT, create_manifest
 from .desk_pnl import DESKS
 from .index_enhancement import REPORT_NAME
 from .reporting import REPORTING_START, report_target
@@ -147,9 +147,13 @@ def prepare_delivery(args, root, outputs, now, calendar, run, queue):
             return result
         else:
             manifest = create_manifest(outputs)
-            if live and manifest["mail"]["subject"] != f"业务收益分拆 汇总-{day}":
+            subject = f"业务收益分拆 汇总-{day}"
+            if live and manifest["mail"]["subject"] not in (subject, PARTIAL + subject):
                 raise ValueError(f"{day} 汇总日期与预期不符。")
-            if earlier or record:
+            if manifest["mail"]["subject"] == PARTIAL + subject:
+                record.pop("formal_key", None)
+                record["partial_key"] = manifest["delivery_key"]
+            elif earlier or record:
                 record["formal_key"] = manifest["delivery_key"]
             else:
                 del debt[day]

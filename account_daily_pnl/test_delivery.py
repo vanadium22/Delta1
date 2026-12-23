@@ -49,6 +49,18 @@ class TestRecovery(unittest.TestCase):
         if self.queue.enabled:
             self.submit(json.loads(self.args.wa_output.read_text(encoding="utf-8")))
 
+    def test_partial_does_not_clear_debt_and_complete_is_submitted_once(self):
+        self.missing.clear()
+        partial = {"delivery_key": "pending", "mail": {"subject": "【部分数据待核】业务收益分拆 汇总-" + FIRST}}
+        with patch("account_daily_pnl.delivery.create_manifest", return_value=partial):
+            for _ in range(2):
+                prepare_delivery(self.args, self.root, self.root, datetime.now(), DAYS[:2], self.build, self.queue)
+                self.submit(json.loads(self.args.wa_output.read_text(encoding="utf-8")))
+        self.cycle(3)
+        self.cycle(3)
+        self.assertEqual(self.runs, [FIRST, FIRST, FIRST, SECOND, SECOND])
+        self.assertEqual(list(self.outbox), ["pending", FIRST, SECOND])
+
     def test_two_desks_one_notice_then_backfill_before_current(self):
         self.cycle(2)
         self.missing[FIRST] = [DESKS[1]]

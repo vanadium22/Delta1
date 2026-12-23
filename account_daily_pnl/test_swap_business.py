@@ -97,6 +97,28 @@ class SwapBusinessTests(unittest.TestCase):
         _, trace = daily_changes(days, day, sources, self.cache, accounts=accounts)
         self.assertEqual(trace[day]["fof_pending"], ["600002.SH"])
 
+    def test_continuing_fof_preserves_small_residual_and_actual_balance_change(self):
+        prior, day, next_day = days = ["2026-12-17", "2026-12-18", "2026-12-21"]
+        code = "600002.SH"
+        def snapshot(stamp, qty, income, block=1000):
+            return self.detailed(stamp, [
+                {**row("L", code, quantity=qty), "起始日": prior},
+                {**row("F", code, "多头", "收取", quantity=block, desk=FOF,
+                       values=(income, 0, 0, 0)), "起始日": "2026-11-01"}])
+        sources = {prior: snapshot(prior, 1000, 100), day: snapshot(day, 999, 103),
+                   next_day: snapshot(next_day, 1002, 101)}
+        accounts = {day: {}, next_day: {}}
+        amounts, trace = daily_changes(days, day, sources, self.cache, accounts=accounts)
+        self.assertEqual(amounts["lending"], {day: 3, next_day: -2})
+        for stamp, residual in [(day, "1"), (next_day, "-2")]:
+            self.assertEqual(trace[stamp]["exposure"][code]["units"]["lending"], residual)
+            self.assertIn("财通延续", trace[stamp]["fof_carried"]["lending"][0])
+        for qty, block in [(400, 1000), (2000, 1000), (999, 1001)]:
+            sources[day] = snapshot(day, qty, 103, block)
+            amounts, trace = daily_changes(days[:2], day, sources, self.cache, accounts=accounts)
+            self.assertIsNone(amounts["lending"][day])
+            self.assertIn("F / " + code, trace[day]["notes"]["lending"])
+
     def test_fof_does_not_guess_between_two_equal_opposite_candidates(self):
         day = "2026-12-10"
         rows = [{**r, "起始日": day} for r in [row("L", "600001.SH"),

@@ -129,7 +129,7 @@ def read_business_snapshot(path, expected_sha):
                 else:
                     earnings = tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
                     if settlement_currency(row) != "CNY" or any(value is None for value in earnings):
-                        mark((group,), f"第 {number} 行四项收益或结算货币待核。")
+                        mark((group,), f"第 {number} 行 {contract} / {code} 四项收益或结算货币待核。")
                     settled = all(decimal_value(row[field]) == ZERO for field in POSITION_COLUMNS) and not any(
                         value != ZERO for value in earnings[2:])
             if not code or not contract:
@@ -234,7 +234,7 @@ def historical_cover(otc, active, legacy):
     return size if legacy > ZERO else -size
 
 
-def restore_fof(records, legs, exposure, counts, cash, side, prior):
+def restore_fof(records, legs, exposure, counts, cash, side, prior, prior_legs=()):
     """Match whole contracts without changing the archived exposure or the 2602 ledger."""
     matched, pending = {}, []
     by_code = defaultdict(list)
@@ -249,6 +249,10 @@ def restore_fof(records, legs, exposure, counts, cash, side, prior):
             units = exposure[key[1]]["units"]
             units[group] = str(decimal_value(units[group]) + qty)
 
+    prior_blocks = defaultdict(set)
+    for contract, code, opened, qty, fof in prior_legs:
+        if fof and decimal_value(qty):
+            prior_blocks[code].add((contract, opened, decimal_value(qty)))
     for contract, code, opened, qty, fof in legs:
         key = contract, code
         units = decimal_value(qty)
@@ -295,13 +299,24 @@ def restore_fof(records, legs, exposure, counts, cash, side, prior):
             hedge += historical_cover(net_otc, hedge, account.get("legacy_" + side, ZERO))
         qty = sum(n for _, n in remaining)
         owners = [g for g, n in positions.items() if decimal_value(n) * qty < 0]
+        reason = None
         if (cash is not None and not account.get("issue") and hedge is not None and len(owners) == 1
-                and all(n * qty > 0 for _, n in remaining)
-                and net_otc + hedge + qty == ZERO):
-            for key, units in remaining:
-                include(key, owners[0], units, "财通跨日整笔补足含2602净缺口")
-        else:
+                and all(n * qty > 0 for _, n in remaining)):
+            gap = net_otc + hedge
+            residual = gap + qty
+            if not residual:
+                reason = "财通跨日整笔补足含2602净缺口"
+            # Carry only an unchanged, previously assigned block that still reduces the gap.
+            # Never resize the actual position or manufacture a balancing trade.
+            elif (len(remaining) == len(contracts) and abs(residual) < min(abs(gap), abs(qty))
+                  and {(k[0], opened, n) for k, opened, n in contracts} == prior_blocks[code]
+                  and all(prior.get(k, (None,))[0] == owners[0] for k, _ in remaining)):
+                reason = f"财通延续上日配对，含2602剩余净数量 {residual:+f}"
+        if not reason:
             pending.append(code)
+            continue
+        for key, units in remaining:
+            include(key, owners[0], units, reason)
     return matched, sorted(pending)
 
 
@@ -313,6 +328,7 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None, 
         return amounts, trace
     anchor = max((day for day in calendar if day < days[0]), default=None)
     previous = None
+    prior_legs = ()
     needed = ([anchor] if anchor else []) + days
     for prev_session, day in zip([None, *needed], needed):
         source = sources.get(day)
@@ -328,7 +344,16 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None, 
             continue
         cash_day, side = (days[0], "open") if day == anchor else (day, "close")
         cash = accounts.get(cash_day) if accounts is not None else None
-        matched, pending = restore_fof(current, legs, exposure, counts, cash, side, previous[1] if previous else {})
+        adjacent = previous and previous[0] == prev_session
+        matched, pending = restore_fof(current, legs, exposure, counts, cash, side,
+                                       previous[1] if adjacent else {}, prior_legs if adjacent else ())
+        prior_legs = legs
+        for (contract, code), reason in matched.items():
+            if reason.startswith("财通延续"):
+                group = current[contract, code][0]
+                note = f"{contract} / {code} {reason}"
+                detail.setdefault("fof_carried", {}).setdefault(group, []).append(note)
+                print(f"{day} {METRICS[group]} {note}", flush=True)
         if pending:
             detail["fof_pending"] = pending
         if contract_audit is not None and contract_audit.day == day:
@@ -478,6 +503,11 @@ def publish_swap_business(outputs, calendar, start, sources, cache_root, *, acco
     amounts, audit = attribute(calendar, start, trace, otc, accounts, cache_root / "attribution",
                                detail_days=detail_days, controls=controls, facts=facts)
     tables.extend(audit)
+    for row in audit[0][2]:
+        stamp, title, _, _, actual, _, _, status = row[:8]
+        if title in METRICS.values() and actual is None:
+            group = next(g for g, name in METRICS.items() if name == title)
+            trace[stamp.isoformat()].setdefault("missing", {})[group] = status or "收益组成项不完整"
     if contract_audit is not None:
         contract_audit.add_cash_hedges(audit)
     review_day = contract_audit.day if contract_audit else max((d for d in trace if d in sources and d >= start), default=None)

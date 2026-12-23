@@ -424,7 +424,8 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
             daily.append((day, NAMES[g], otc_value, cash_value, actual,
                           result["exposure_pnl"][g] if result else None,
                           result["control"] if result and g == PENDING else None,
-                          " ".join(filter(None, (issue, status.strip(), trace[day]["notes"].get(g)))),
+                          " ".join(filter(None, (issue, status.strip(), trace[day]["notes"].get(g),
+                                                *trace[day].get("fof_carried", {}).get(g, [])))),
                           asset, interest, total([asset, cash_value, *adj[:2]]), *shown_adj,
                           top_moves(contributions[g]), top_moves(drivers),
                           result["historical"][g] if result else None, loan))

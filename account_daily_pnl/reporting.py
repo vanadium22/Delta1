@@ -42,13 +42,34 @@ def account_chart_rows(rows, start):
     return result
 
 
+def review_items(report):
+    """Only explicit gaps in computed rows qualify. A stale or absent report never does."""
+    business = report.get("swap_business", {})
+    result = {}
+    for group, title in (("lending", "融券"), ("client_position", "多头业务")):
+        history = business.get("groups", {}).get(group, {}).get("history", {})
+        for row in history.get("rows", []):
+            day = row["day"]
+            actual = report.get("actual_dates", {}).get(day, {}).get("swap")
+            if actual and actual == row.get("actual_day") and row.get("daily", False) is None:
+                reason = business.get("trace", {}).get(actual, {}).get("missing", {}).get(group)
+                if reason:
+                    result[day, title] = f"{day} {title}（实际日 {actual}）{reason}"
+    return result
+
+
 def incomplete_reports(target, strategy_day, report):
     reporting = report["reporting"]
     latest = {"策略台": strategy_day, "指增收益": reporting["profit"]["annual"]["latest"],
               "指数敞口": reporting["exposure"]["latest"], **report["desk_days"]}
     latest.update(reporting.get("sources_through", {}))
     for group, title in (("lending", "融券"), ("client_position", "多头业务")):
-        latest[title] = report["swap_business"]["groups"][group]["annual"]["latest"]
+        annual = report["swap_business"]["groups"][group]["annual"]
+        rows = annual.get("rows", [])
+        if (rows and rows[-1]["day"] == target and rows[-1]["daily"] is None
+                and (target, title) in review_items(report)):
+            continue
+        latest[title] = annual["latest"]
     return [f"{title}（{day or '无数据'}）" for title, day in latest.items() if day != target] + report.get("date_issues", [])
 
 
