@@ -134,11 +134,59 @@ def download(book, now, config):
     return days, quotes
 
 
+def metric_card(label, value, context, details, *, tracking=False):
+    color = "#163F73"
+    if value is None:
+        text, color = "待更新", "#63758A"
+    elif tracking:
+        text = f"{value:.3%}"
+    else:
+        text = f"{value:+.3%}" if value else "0.000%"
+        if value:
+            color = "#BB3038" if value > 0 else "#08734F"
+    note = "<br>".join(html.escape(line) for line in details)
+    return (f'<td width="33%" valign="top" bgcolor="#F2F6FB" '
+            f'style="padding:15px 12px;border-top:4px solid {color};color:#243C57">'
+            f'<strong style="font-size:16px">{html.escape(label)}</strong>'
+            f'<div style="font-size:30px;line-height:46px;font-weight:bold;color:{color}">{text}</div>'
+            f'<div style="font-size:13px;color:#50647C">{html.escape(context)}</div>'
+            f'<div style="font-size:13px;line-height:21px;padding-top:8px">{note}</div></td>')
+
+
+def summary_html(book, end, target, daily, replay, notes, images=""):
+    last = daily[-1] if daily else None
+    cumulative = last["equity"] / book["cost"] - 1 if last else None
+    comparison = ["建仓收盘起比较", "沪深300及超额待更新"]
+    if len(daily) >= 2:
+        stats = analytics.window_statistics(daily[1:])
+        if stats["excess"] is not None:
+            comparison = [f"建仓收盘起组合 {stats['portfolio_return']:+.3%}",
+                          f"沪深300 {stats['index_return']:+.3%}", f"超额 {stats['excess']:+.3%}"]
+    # A stale close may value the basket but is never the previous session's return.
+    previous = last if last and last["day"] == target and last["active"] is not None else None
+    day_details = ([f"沪深300 {previous['benchmark']:+.3%}", f"超额 {previous['active']:+.3%}"]
+                   if previous else ["等待相邻交易日收盘", "沪深300及超额待更新"])
+    cards = [
+        metric_card("年化跟踪误差", replay.get("te"), "近 365 个自然日 · 历史模拟",
+                    ["最新收盘固定权重", f"有效样本 {replay.get('samples', 0)} 日"], tracking=True),
+        metric_card("实盘累计收益", cumulative, "自成交起 · 未计费用", comparison),
+        metric_card("上一交易日收益", previous["portfolio"] if previous else None,
+                    target or "交易日待确认", day_details),
+    ]
+    header = f"OCI 沪深300　｜　{len(book['positions'])} 只　｜　" + (f"数据截至 {end}" if end else "暂无有效收盘")
+    note = "<br>".join(map(html.escape, notes))
+    return ('<div style="font-family:Microsoft YaHei,Arial,sans-serif;color:#233A55;max-width:780px">'
+            f'<h2 style="font-size:19px">{html.escape(header)}</h2>'
+            '<table role="presentation" width="100%" cellspacing="5" cellpadding="0" border="0">'
+            '<tr>' + "".join(cards) + '</tr></table>' + images +
+            f'<p style="font-size:13px;line-height:22px;color:#50647C">{note}</p></div>')
+
+
 def pending(book, now, recipient, reason):
     body = (f"建仓日 {book['day']} ｜ {len(book['positions'])} 只股票。{reason}。"
             "实盘收益和历史年化跟踪误差暂缺，后续运行自动补数。")
     mail = dict(to=[recipient], subject=f"OCI 沪深300 跟踪误差日报 {now.date()}（缺数据）",
-                body=body, attachments=[])
+                body=body, html_body=summary_html(book, None, None, [], {}, [body]), attachments=[])
     return dict(delivery_key=f"oci-{now.date()}-pending", mail=mail)
 
 
@@ -175,33 +223,34 @@ def report(book, days, quotes, now, recipient, folder):
     replay = analytics.history_replay(state, INDEX, replay_days, window, end)
     daily = [r for r in rows if r["day"] <= end]
     days = [r["day"] for r in daily]
-    lines = [f"建仓日 {book['day']} ｜ 模拟权重按 {end} 收盘计算 ｜ {len(book['positions'])} 只"]
+    notes = [f"建仓日 {book['day']} ｜ 模拟权重按 {end} 收盘计算 ｜ {len(book['positions'])} 只"]
     if end != target:
-        lines.append(f"{target} 缺数据，已回退至 {end}。")
+        notes.append(f"{target} 缺数据，已回退至 {end}。")
     complete = len(valid) == len(daily)
+    metrics = []
     if daily:
         base, last = daily[0], daily[-1]
         stats = analytics.window_statistics(daily[1:])
-        lines.append(f"自成交以来组合收益 {last['equity']/book['cost']-1:+.3%}（按成交金额，未计费用）")
+        metrics.append(f"自成交以来组合收益 {last['equity']/book['cost']-1:+.3%}（按成交金额，未计费用）")
         if not complete:
-            lines.append("实盘区间缺数据，暂不展示连续收益曲线和累计超额。")
+            notes.append("实盘区间缺数据，暂不展示连续收益曲线和累计超额。")
         elif len(days) > 1:
-            lines += [f"建仓日成交至收盘 {base['equity']/book['cost']-1:+.3%}",
-                      f"当日组合 {last['portfolio']:+.3%} ｜ 沪深300 {last['benchmark']:+.3%} ｜ 超额 {last['active']:+.3%}",
-                      f"建仓收盘以来组合 {stats['portfolio_return']:+.3%} ｜ 沪深300 {stats['index_return']:+.3%} ｜ 超额 {stats['excess']:+.3%}"]
+            notes.append(f"建仓日成交至收盘 {base['equity']/book['cost']-1:+.3%}")
+            metrics += [f"{end} 当日组合 {last['portfolio']:+.3%} ｜ 沪深300 {last['benchmark']:+.3%} ｜ 超额 {last['active']:+.3%}",
+                        f"建仓收盘以来组合 {stats['portfolio_return']:+.3%} ｜ 沪深300 {stats['index_return']:+.3%} ｜ 超额 {stats['excess']:+.3%}"]
         else:
-            lines.append("建仓收盘为共同基准，下一交易日开始比较超额收益。")
-        lines.append(f"实盘按建仓股数续持，估算 {stats['estimated_days']} 日，其中沿用前收 {stats['carry_days']} 日。")
+            notes.append("建仓收盘为共同基准，下一交易日开始比较超额收益。")
+        notes.append(f"实盘按建仓股数续持，估算 {stats['estimated_days']} 日，其中沿用前收 {stats['carry_days']} 日。")
         if last["issues"]:
-            lines.append("；".join(last["issues"]))
+            notes.append("；".join(last["issues"]))
     te = "缺数据" if replay["te"] is None else f"{replay['te']:.3%}"
-    lines.insert(1, f"历史年化跟踪误差 {te} ｜ 近365自然日，最新收盘固定权重模拟，"
+    metrics.insert(0, f"历史年化跟踪误差 {te} ｜ 近365自然日，最新收盘固定权重模拟，"
                     f"有效 {replay['samples']}/{replay['days']} 日")
     estimated = sum(bool(r["carried"] or r["zero_return"]) for r in replay["daily"])
     if estimated:
-        lines.append(f"历史模拟有 {estimated} 日含前收沿用或缺价零贡献估算。")
+        notes.append(f"历史模拟有 {estimated} 日含前收沿用或缺价零贡献估算。")
     if replay.get("issue"):
-        lines.append(replay["issue"])
+        notes.append(replay["issue"])
     attachments = []
 
     def chart(name, dates, values):
@@ -223,11 +272,11 @@ def report(book, days, quotes, now, recipient, folder):
             values.append([(1 + prev) * (1 + row[key]) - 1
                            for prev, key in zip(values[-1], ("portfolio", "benchmark"))])
         chart("history", replay_days, values)
-    images = "".join(f'<p><img width="780" src="cid:{a["content_id"]}"></p>' for a in attachments)
-    body = "\n".join(lines)
+    images = "".join(f'<p><img width="780" style="width:100%;max-width:780px;height:auto" src="cid:{a["content_id"]}"></p>' for a in attachments)
+    body = "\n".join(metrics + notes)
     title = f"OCI 沪深300 跟踪误差日报 {end}" if daily else f"OCI 沪深300 历史模拟 {now.date()}（截至 {end}）"
     mail = dict(to=[recipient], subject=title + ("（回退）" if end != target else ""), body=body,
-                html_body="<p>" + "<br>".join(map(html.escape, lines)) + "</p>" + images,
+                html_body=summary_html(book, end, target, daily, replay, notes, images),
                 attachments=attachments)
     return dict(delivery_key=f"oci-{now.date()}-{end}", mail=mail)
 

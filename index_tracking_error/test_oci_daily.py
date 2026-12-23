@@ -30,6 +30,18 @@ class DailyTest(unittest.TestCase):
                 days, quotes = daily.download(book, now, config)
                 result = daily.report(book, days, quotes, now, "user@example.com", root)
                 mail = result["mail"]
+                markup = mail["html_body"]
+                self.assertEqual(markup.count("<td "), 3)
+                for title in ("年化跟踪误差", "实盘累计收益", "上一交易日收益"):
+                    self.assertLess(markup.index(title), markup.index("<img"))
+                cards = markup.split("</table>")[0].split("<td ")[1:]
+                self.assertEqual("待更新" in cards[1].split("</div>")[0], dt[:10] == book["day"])
+                self.assertEqual("待更新" in cards[2].split("</div>")[0], dt[:10] < "2026-12-25")
+                if dt.startswith("2026-12-25"):
+                    self.assertIn("+2.400%", cards[1])
+                    self.assertIn("+0.098%", cards[2])
+                    self.assertIn("超额 +0.098%", cards[1])
+                    self.assertIn("2026-12-24", cards[2])
                 self.assertTrue(days[-1] < dt[:10])
                 expected = {"history@oci"}
                 if dt.startswith("2026-12-25"):
@@ -55,6 +67,19 @@ class DailyTest(unittest.TestCase):
                 self.assertEqual([a["content_id"] for a in delayed["attachments"]], ["history@oci"])
                 empty = daily.report(book, days, [], now, "user@example.com", root)["mail"]
                 self.assertIn("缺数据", empty["subject"])
+                self.assertEqual(empty["html_body"].count(">待更新</div>"), 3)
+                self.assertIn(">待更新</div>", delayed["html_body"].split("<td ")[3])
+
+    def test_negative_flat_and_delayed(self):
+        self.assertIn("#08734F", daily.metric_card("收益", -.01, "", []))
+        self.assertIn("#BB3038", daily.metric_card("收益", .01, "", []))
+        self.assertIn(">0.000%</div>", daily.metric_card("收益", 0, "", []))
+        stale = dict(day="2026-12-23", equity=98, active=.01)
+        markup = daily.summary_html(dict(cost=100, positions={}), stale["day"], "2026-12-24",
+                                    [stale], dict(te=.03, samples=240), [])
+        self.assertIn(">3.000%</div>", markup)
+        self.assertIn(">-2.000%</div>", markup)
+        self.assertIn(">待更新</div>", markup.split("<td ")[3])
 
     def test_default_vpn_before_worker_and_no_direct_retry(self):
         with TemporaryDirectory() as tmp:
