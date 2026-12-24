@@ -210,7 +210,7 @@ class IndexEnhancementTests(unittest.TestCase):
         ratio_chart = reporting["exposure"]
         self.assertEqual(ratio_chart["latest"], "2026-12-17")
         self.assertEqual(ratio_chart["rows"][3], {"day": "2026-12-17", "net": "-25000", "index_mark": "1200000",
-                                                 "single_side": "600000", "size": "38500",
+                                                 "single_side": "600000", "size": "587500",
                                                  "ratio": str(Decimal(-25000) / Decimal(600000))})
         self.assertTrue(all(row["ratio"] is None for row in ratio_chart["rows"][-2:]))
         annual_image = (self.root / CHART_NAME).read_bytes()
@@ -428,6 +428,31 @@ class IndexEnhancementTests(unittest.TestCase):
         self.assertEqual(result["000852.SH"]["空头"], ["2000", "1000", "11000000", "3"])
         missing = daily_index_exposure(snapshot_positions(current, {}), None, after["date"])
         self.assertIsNone(missing["921446.CSI"]["多头"][3])
+
+    def test_index_size_nets_only_futures_per_index_and_preserves_exposure(self):
+        from .index_exposure import exposure_summary
+
+        day = "2026-12-18"
+        def legs(long, short):
+            return {"name": "指数", "多头": [0, 9999, long, 0], "空头": [0, 8888, short, 0]}
+
+        components = {day: {"index": {"000852.SH": legs(60, 100)},
+                            "otc_futures": {"000852.SH": legs(900, 910)}}}
+        im = AccountPosition(2, 1, 70, 20, 200, 0, 0)
+        ic = AccountPosition(0, 1, 0, 30, 200, 0, 0)
+        holdings = {day: {"5524": {"IM2703.CFE": im, "IC2706.CFE": ic}}}
+        def summary():
+            return exposure_summary([day], day, components, holdings)[1][0]
+
+        before = summary()
+        # IM futures net +40, IC net -30. Their contributions to size must not cancel.
+        self.assertEqual((before["size"], before["net"], before["single_side"], before["ratio"]),
+                         (115, -30, 100, Decimal("-0.3")))
+        components[day]["otc_futures"]["000852.SH"] = legs(0, 10)
+        self.assertEqual(summary(), before)
+        components[day]["otc_futures"]["000852.SH"] = legs(None, 10)
+        self.assertIsNone(summary()["size"])
+        self.assertIsNone(summary()["net"])
 
     def test_index_sheet_includes_otc_futures_and_both_exposure_measures_match_chart(self):
         from .index_exposure import exposure_summary

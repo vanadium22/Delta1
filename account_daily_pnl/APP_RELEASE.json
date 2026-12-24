@@ -1,7 +1,7 @@
 {
   "module": "account_daily_pnl",
   "release_date": "2026-12-23",
-  "business_scale": {"currency": "CNY", "display": "亿元", "method": "half of gross OTC principal and attributed exchange exposure", "swap_cache_version": 6, "option_sheet": "场外期权合约信息", "reset": "linear report year"},
+  "business_scale": {"currency": "CNY", "display": "亿元", "method": "half of gross OTC principal and attributed exchange exposure", "index_scale": "half of gross direct index market value plus absolute net futures market value per index across OTC and 5524", "swap_cache_version": 6, "option_sheet": "场外期权合约信息", "reset": "linear report year"},
   "business_check": {"sheet": "四业务核对", "snapshot_version": 7, "futures": "non-strategy OTC + 5524 once, strategy replacement 5526 once"},
   "missing_report_delivery": {"state": "pending_pnl.json", "partial": "explicit lending or client PnL gap, retain debt until complete", "notice": "once per report date and file", "order": "oldest pending first, current T-2 last"},
   "historical_stock_hedge": {"account": "2602", "match": "opposite_residual_capped", "pnl": "opening_share", "attribution_cache_version": 5},

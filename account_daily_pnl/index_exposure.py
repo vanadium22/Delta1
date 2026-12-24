@@ -5,7 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import NamedTuple
 
-from .business_size import futures_gross, gross, scale
+from .business_size import gross, scale
 from .index_positions import INDEX_NAMES, LONG, SHORT, decimal_value
 from .ledger import ZERO, total
 from .position_reconciliation import difference, exchange_by_index, negative
@@ -90,10 +90,16 @@ def exposure_summary(calendar, start, components, account_positions, root=None, 
 
     rows = []
     net_by_day, direct_shorts = defaultdict(list), defaultdict(list)
+    direct_marks, futures_net = defaultdict(list), defaultdict(list)
     labels = ("指数本身", "场外股指期货", "场内5524", "合计")
     for (day, code), records in sorted(positions.items()):
         price, source = prices.get((day, code), (None, None))
-        direct_shorts[day].append(records[1][0].market)
+        long, short = records
+        direct_shorts[day].append(short[0].market)
+        direct_marks[day].extend((long[0].market, short[0].market))
+        # Offset futures across venues and expiries only within this underlying index.
+        futures_net[day].append(difference(total([long[1].market, long[2].market]),
+                                           total([short[1].market, short[2].market])))
         for label, (long, short) in zip(labels, zip(*records)):
             net = Leg(difference(long.quantity, short.quantity), difference(long.market, short.market),
                       total([long.pnl, short.pnl]), difference(long.lots, short.lots))
@@ -120,12 +126,8 @@ def exposure_summary(calendar, start, components, account_positions, root=None, 
             single_side = total(direct_shorts[day])
         ratio = net / single_side if net is not None and single_side else None
         size = None
-        if day in covered:
-            parts = (components[day]["index"], components[day].get("otc_futures", {}))
-            if all(part is not None for part in parts):
-                otc = gross(decimal_value(item[side][1]) for part in parts for item in part.values()
-                            for side in (LONG, SHORT))
-                size = scale(otc, futures_gross(account_positions[day]["5524"]))
+        if day in covered and components[day].get("otc_futures", {}) is not None:
+            size = scale(gross(direct_marks[day]), gross(futures_net[day]))
         chart_rows.append({"day": day, "size": size, "net": net, "index_mark": index_mark, "single_side": single_side, "ratio": ratio})
     return (INDEX_EXPOSURE_SHEET, EXPOSURE_COLUMNS, rows), chart_rows
 

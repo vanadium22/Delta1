@@ -310,6 +310,7 @@ def write_index_enhancement_chart(path, rows, *, start, scope, sources, exposure
             draw_index_exposure(canvas, exposure_rows)
         actual = latest.get("actual_day") if latest else None
         caption = f"场内 5524 与场外互换实际日 {actual}" if actual else source_caption(sources)
+        caption += "  ·  规模＝（指数合约多空市值绝对值之和＋各指数场内外期货净市值绝对值之和）÷ 2"
         canvas.text(49, 960 if exposure_rows is not None else 531, caption, size=17, color=MUTED)
 
 
