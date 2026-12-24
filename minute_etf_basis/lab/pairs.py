@@ -109,10 +109,23 @@ def compose(signal,trading,*,original=None):
         fields = {k:original.params[name] for k,name in zip(fields,keys)}
         meta.update(id="migrated_"+original.sha[:20],name=original.meta["name"]+" · 迁移",
                     original=original.sha,products=original.meta["products"])
+    if b.meta.get("normalized"):
+        # Freeze legacy conversions with the pair. New files always use unit strength.
+        from .manual import source_file
+        scales = {"ladder":3, "core":2, "regime":2, "confirmation":2, "carry":2}
+        for key,scale in scales.items():
+            if a.meta["id"]=="signal_"+key and signal==source_file(api.SOURCES/"signal"/"migrated"/(key+".py")):
+                meta.update(scale=scale,legacy_signal=key)
+        for key in ("signal_template","dual_rank","curve_select"):
+            if a.meta["id"]==key and signal==source_file(api.SOURCES/"signal"/(key+".py")):
+                meta.update(legacy_signal="binary")
     # Nest each module in its own scope. Snapshots never follow mutable paths.
+    adapter = ""
+    if "legacy_signal" in meta:
+        adapter = f"    adapter = {meta['legacy_signal']!r}, {meta.get('scale',1)}\n"
     return (f"META = {meta!r}\nPARAMS = {fields!r}\n"
             "from minute_etf_basis.lab.pairs import Paired\n"
-            "class Strategy(Paired):\n"
+            f"class Strategy(Paired):\n{adapter}"
             f"    sources = ({signal!r}, {trading!r})\n")
 
 
@@ -187,6 +200,16 @@ class Paired(BaseStrategy):
         if not isinstance(sig,(Intent,Hold)) or isinstance(sig,Intent) and (
                 sig.contract not in ctx.codes or sig.action not in ("开仓","减仓","平仓") or not sig.reason):
             raise ValueError("信号应返回 Open、Reduce、Close 或 Hold，合约必须当日挂牌")
+        raw = getattr(sig,"strength",None)
+        if getattr(sig,"action",None)=="开仓" and hasattr(self,"adapter"):
+            kind,scale = self.adapter
+            value = 1. if kind=="binary" else raw/scale
+            if kind=="core" and raw==0:
+                value = getattr(self,"previous_strength",.5)
+            if kind=="carry" and raw==3:
+                value = 1.
+            self.previous_strength = value
+            sig = replace(sig,strength=value)
         result = self.trader.on_bar(ctx,sig)
         if ctx.forced and not self.renew_each_bar:
             result = Cancel("系统强平优先")
@@ -206,7 +229,7 @@ class Paired(BaseStrategy):
             a = ctx.account
             self.log.append(dict(日期=ctx.day,时间=ctx.time,信号=getattr(sig,"action","等待"),
                 信号合约=getattr(sig,"contract",""),信号强度=getattr(sig,"strength",None),
-                信号依据=sig.reason,任务=self.task.id,实际仓位=a.position_ratio,在途仓位=a.pending_ratio,
+                原始强度=raw,信号依据=sig.reason,任务=self.task.id,实际仓位=a.position_ratio,在途仓位=a.pending_ratio,
                 预计仓位=a.projected_ratio,目标仓位=self.task.target.position if self.task.target else a.position_ratio,
                 合约持仓=str(ctx.lots),预计合约=str(ctx.projected_lots),可卖份=a.free_shares,冻结份=a.frozen_shares,
                 在途笔数=len(ctx.orders.active),决策=result.reason,执行="等待在途" if ctx.orders.active else "无新增指令"))

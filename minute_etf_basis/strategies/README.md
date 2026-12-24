@@ -1,12 +1,12 @@
 # 策略目录
 
-需要和旧版对账时，进入「准备 → 策略回测 → 迁移组合」并选原文件名。要试验其他交易方法，使用「自由组合」。原有完整策略和 directions.py 保留原路径，旧命令、研究批次和手工对照仍可按原名找到它们。
+需要和旧版对账时，进入「准备 → 策略回测 → 迁移组合」并选原文件名。要试验其他交易方法，使用「常用组合」或「自定义组合」。原有完整策略和 directions.py 保留原路径，历史研究批次和手工对照仍可按原名找到它们。
 
 | 目录 | 用途 |
 | --- | --- |
 | 当前目录的 .py | 完整策略、方向示例、已入库的独立快照。原件不要直接覆盖。 |
-| [signal](signal) | 新信号写在这里，参考 [signal_template.py](signal/signal_template.py)。 |
-| [trading](trading) | 新交易方法写在这里，参考 [trade_template.py](trading/trade_template.py)。 |
+| [signal](signal) | 新信号写在这里，参考 [starter.py](signal/starter.py)。 |
+| [trading](trading) | 常用 fixed、batch、tiers、core、dynamic。新交易方法写在这里，参考 [trade_template.py](trading/trade_template.py)。 |
 | [signal/migrated](signal/migrated) | 从旧版提取的择时、择约和信号强度判断。 |
 | [trading/migrated](trading/migrated) | 对应的仓位、撤余和重复目标确认规则。 |
 | [portfolios/migrated.json](portfolios/migrated.json) | 按原文件名登记两个组件名和原始源码摘要。自动沿用原版的默认参数、范围、网格与品种。 |

@@ -7,11 +7,11 @@ from tkinter import ttk,filedialog
 from tkinter.scrolledtext import ScrolledText
 
 from ..strategy_ui import Panel
-from . import manual, pairs, migration, studio as api
+from . import manual, pairs, play, migration, studio as api
 from .workbench import Workbench
 from .studio_ui import put
 
-LABELS = {"signal":"信号策略","trading":"交易策略","complete":"完整策略","portfolio":"原版本"}
+LABELS = {"signal":"策略","trading":"交易策略","complete":"完整策略","portfolio":"原版本"}
 
 
 def catalog(role):
@@ -38,6 +38,24 @@ def catalog(role):
     return result
 
 
+def quick_catalog(role):
+    names = play.STRATEGIES if role=="signal" else play.TRADING
+    paths = [play.source(n,role) for n in names]
+    if role=="signal":
+        paths.extend(p for p in sorted(api.local_path(api.SOURCES/role).glob("*.py"))
+                     if not p.name.startswith("_") and p.stem not in play.EXAMPLES)
+    result = {}
+    for path in paths:
+        try:
+            label = pairs.component(manual.source_file(path),role).meta["name"].replace("·四指数","")
+        except Exception:
+            label = "待检查"
+        if label in result or label=="待检查":
+            label += " · "+path.stem
+        result[label] = path
+    return result
+
+
 def open_code(path):
     path = api.local_path(path)
     candidates = [Path(os.environ.get(k,""))/folder/"Microsoft VS Code"/"Code.exe"
@@ -61,7 +79,7 @@ class Quick(Workbench):
         self.tabs.select(self.config)
         self.header = row = ttk.Frame(self)
         row.pack(before=self.tabs,fill="x",pady=3)
-        self.type_box = self.combo(row,"方式",["自由组合","完整策略","迁移组合"],10)
+        self.type_box = self.combo(row,"方式",["常用组合","完整策略","迁移组合","自定义组合"],10)
         self.type_box.bind("<<ComboboxSelected>>",lambda _:self.refresh())
         self.picks = {}
         for role,label in LABELS.items():
@@ -83,11 +101,14 @@ class Quick(Workbench):
         self.research.history()
 
     def roles(self):
-        return (pairs.ROLES,("complete",),("portfolio",))[self.type_box.current()]
+        return (pairs.ROLES,("complete",),("portfolio",),pairs.ROLES)[self.type_box.current()]
 
     def refresh(self,paths=None):
         if self.busy:
             return
+        if paths and self.type_box.current() in (0,3):
+            paths = {r:p for r,p in ((r,self.sources.get(r,{}).get(self.picks[r][1].get()))
+                                     for r in pairs.ROLES) if p} | paths
         self.sources.clear()
         for role,(label,box) in self.picks.items():
             label.pack_forget()
@@ -96,11 +117,11 @@ class Quick(Workbench):
                 continue
             label.pack(side="left",padx=3)
             box.pack(side="left",padx=2)
-            files = self.sources[role] = catalog(role)
+            files = self.sources[role] = quick_catalog(role) if self.type_box.current()==0 else catalog(role)
             target = (paths or {}).get(role)
             previous = box.get()
             box.configure(values=list(files),width=20 if role in pairs.ROLES else 39)
-            default = {"signal":"signal_template","trading":"steps","complete":"template","portfolio":"template"}[role]
+            default = {"signal":"dual","trading":"fixed","complete":"template","portfolio":"template"}[role]
             name = next((k for k,p in files.items() if p==target),None)
             box.set(name or (previous if previous in files else next((k for k,p in files.items() if p.stem==default),next(iter(files),""))))
         self.shortcut(self.apply_files)
@@ -138,7 +159,7 @@ class Quick(Workbench):
             ttk.Button(self.shortcuts,text="组合入库",command=lambda:self.shortcut(self.save_pair)).pack(side="left")
         self.notice.set(("原版参数 · "+files["signal"].stem+" × "+files["trading"].stem+
                          " · 逐分钟重新确认，条件消失撤余。仅运行已审阅的源码。")
-                        if "portfolio" in self.selected() else self.spec.meta["description"]+"   ·   请仅运行已审阅的源码")
+                        if "portfolio" in self.selected() else (pairs.component(manual.source_file(files["trading"]),"trading").meta["description"]+"  ·  比例 0.2 表示 20%，仅运行可信代码。" if self.type_box.current()==0 else self.spec.meta["description"]))
 
     def save_pair(self):
         self.ensure_current()
@@ -180,7 +201,7 @@ class Components(Panel):
     def refresh(self,focus=None):
         self.files = catalog(self.role)
         self.box.configure(values=list(self.files))
-        default = {"signal":"signal_template","trading":"trade_template"}[self.role]
+        default = {"signal":"starter","trading":"fixed"}[self.role]
         self.box.set(next((k for k,p in self.files.items() if (p==focus if focus else p.stem==default)),next(iter(self.files),"")))
         self.load()
 
@@ -207,6 +228,10 @@ class Components(Panel):
     def use(self):
         if self.quick.busy:
             raise ValueError("正在回测")
-        self.quick.type_box.current(0)
+        common = self.files[self.box.get()] in quick_catalog(self.role).values()
+        if not common:
+            self.quick.type_box.current(3)
+        elif self.quick.type_box.current()!=3:
+            self.quick.type_box.current(0)
         self.quick.refresh({self.role:self.files[self.box.get()]})
         self.master.select(self.quick)

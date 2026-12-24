@@ -1,13 +1,17 @@
 ---
-description: 用统一 Python 模板编写独立贴水策略，调用公共引擎训练调参并保存源码
+description: 只写贴水信号策略，复用交易策略，默认单次开发段检查
 ---
 
-阅读 [策略接口及样本边界](../../minute_etf_basis/STRATEGY_API.md) 和 [示范源码](../../minute_etf_basis/strategies/template.py)。使用公司本地代码模式。用户另有指定时遵循其品种、策略思路、次数和成本上限。
+先读 [接口](../../minute_etf_basis/STRATEGY_API.md) 和 [模板](../../minute_etf_basis/strategies/signal/starter.py)。按用户指定范围工作。只卖 ETF 买股指期货。没有明确要求时不优化、不启动多轮任务、不接交易、不联网、不上传。
 
-1. 只在 minute_etf_basis/strategies/ 新建独立 .py 文件，每个逻辑版本另存，注明版本、作者、假设和修改理由。禁止修改引擎、前端、评分、样本或历史记录。只卖 ETF 买期货，允许分批、择约、换月和日内调整。默认以年化、绝对贴水与自然收敛为研究起点。
-2. 先审阅源码。策略只用框架提供的当前和历史信息。禁止外部读写、访问其他文件、网络、执行命令、读取未来或改写撮合。通用策略声明支持全部四品种，使用 ctx.codes 读取合约。每个品种独立优化。只在公司仓库根目录执行下列形式的命令，替换为自己写的英文文件名及指定品种、情景。
+1. 已有策略直接调用。写新策略时只在 minute_etf_basis/strategies/signal/ 复制模板为独立英文版本文件，修改唯一 id、名称、假设、作者和版本。META.role 为 signal，预热最多 90 日。PARAMS 只写信号条件。使用 ctx.codes、ctx.valid、ctx.allowed、ctx.lots 和当时可得数据。禁止前视、外部读写、网络、命令和修改引擎。
+2. on_bar(self,ctx) 返回 Open(code,原因,强度)、Reduce(code,原因)、Close(code,原因) 或 Hold(原因)。强度大于 0 且不超过 1，二元信号省略强度。持续 Open 才能分批加仓。Hold 不撤余。不要返回 Target 或自行记成交。
+3. 默认 fixed。持续信号分批选 batch，强度分档选 tiers，核心增强选 core，连续跟踪选 dynamic。优先复用，用户明确需要新下单规则时才转 /trading。不要擅自遍历择优。
+4. 在公司仓库根审阅源码后执行下列检查，按实际文件、品种和环境替换。只写代码时止于检查。用户需要测试时再运行第二行一次。
 
-   `.\minute_etf_basis\workbuddy_strategy.cmd my_strategy_v1.py IC 窗口日内 --limit 12`
+```powershell
+.\minute_etf_basis\workbuddy_strategy.cmd my_signal_v1.py IC 窗口日内 --trading batch --check
+.\minute_etf_basis\workbuddy_strategy.cmd my_signal_v1.py IC 窗口日内 --trading batch
+```
 
-3. 默认依次对 IH、IF、IC、IM 运行窗口日内和理想日内，各最多 12 个候选，一次只运行一个任务。未另行指定时完成一个源码版本即停止。只读本轮命令返回的 ranking.json 及其同级开发 analysis.md。无合格参数时说明原因。禁止读取历史结果库、人工回放、验证集和留出集，禁止外部 API、额外付费、实盘操作、上传或推送。运行异常时如实记录，不放宽风控或修改样本。
-4. 按品种说明交易逻辑、训练前段结果、参数敏感性、成本及假设可能失效的情形，给出源码和本轮记录路径。参数冻结后，由用户在策略库人工全历史回放。不要将开发排名表述为样本外表现。
+5. 只看本次命令的开发段输出。绝不读取人工回测、全历史、验证集、留出集或其他任务反馈。报告两份源码、参数、实际样本、环境、成交及快照编号。失败或零成交照实报告，不据此自动改参。

@@ -1,8 +1,42 @@
 # 用独立 Python 文件研究贴水策略
 
+## 写一次策略，选择下单方式
+
+在「准备 → 策略回测 → 常用组合」选策略、交易策略、指数、环境和区间，点「开始回测」。默认按固定上限交易，点「调整交易参数」才展开仓位设置。收益图点日期查看持仓开平。需要保留这对源码时点「组合入库」。临时改的参数随回测记录保存，不改变文件默认值。
+
+复制 [starter.py](strategies/signal/starter.py) 到同目录，另取文件名、id 和名称。保存后点刷新。研究页可导入独立版本。可在仓库根用同一个入口运行，未指定的参数沿用文件默认值。
+
+```python
+from minute_etf_basis.lab.play import backtest
+
+result = backtest("dual_basis", "batch", product="IM", mode="窗口日内",
+                  strategy_params={"days": 45, "low": 20},
+                  trading_params={"first": 0.2, "step": 0.2, "cap": 0.8})
+print(result.path, result.tables["绩效"])
+print(result.tables["仓位追踪"].tail())
+```
+
+内置策略名有 dual_basis、convergence、ladder、curve、core、regime、confirmation、carry、dual_template。它们复用迁移信号的通用默认值。自写策略传 signal 下的文件名（如 my_v1.py），自写交易策略传 trading 下的文件名，前端选「自定义组合」。默认使用应用行情目录，可传 root 指定授权目录。默认 scope="开发段"。人工可选 "全部历史" 或 "自选日期" 并传 first、last（YYYY-MM-DD）。人工结果不能交给 AI 选模或调参。
+
+策略只读当前可用的 ctx 和历史，输出 Open(实际合约,原因,强度)、Reduce(合约,原因)、Close(合约,原因) 或 Hold(原因)。Open 表示希望建仓或调整，强度须大于 0 且不超过 1，省略就是 1。连续发出表示条件持续。二元信号不能区分强弱，后三种方法可能与固定仓位效果相同。交易策略返回目标仓位，由引擎按底仓份额、整手约束、可用库存和成交规则模拟。
+
+| 交易策略 | 默认处理 | 可调参数 |
+| --- | --- | --- |
+| fixed 固定仓位 | 达到上限后，同目标不叠加 | cap=1 |
+| batch 分批加仓 | 首仓 20%，持续开仓且上批完成后，距最近成交满 10 个交易分钟再加 20 个百分点，换月按实仓转移 | first=0.2、step=0.2、cap=1、interval=10 |
+| tiers 四档仓位 | 强度向上取到上限的 25%、50%、75%、100%，转弱降档 | cap=1 |
+| core 核心仓增强 | 强度达到门槛升至上限，否则回核心仓 | base=0.4、threshold=0.75、cap=1 |
+| dynamic 动态跟踪 | 上限乘强度，同约有仓时忽略小于 5 个百分点的偏差，成交后冷却 | minimum=0.05、interval=10、cap=1 |
+
+cap 同时限制目标比例和累计净卖出的 ETF 份额占初始底仓的比例，环境设置更严格时以环境为准。期货按整手配对，可能达不到目标。
+
+五种方法都让 Close 优先清仓，连续同约 Reduce 只按实仓减半一次。Hold 沿用当日未完成目标，不能用来撤单。在途或任务未完成时，新 Open 等待，因此单次换约或强度变化可能错过。需要持续跟踪时请逐分钟确认。系统强平优先，跨日保留实仓，重建任务。
+
+通用方法将原 ladder 档位除以 3，core、regime、confirmation、carry 除以 2，core 的 0 延续原档，carry 的 3 按满强度。早期三个演示文件按二元信号处理。仓位追踪保留原始强度和转换值。原版对账仍用「迁移组合」，这些转换不适用于旧交易组件。新写的信号直接输出规范强度。
+
 ## 原策略迁移与回测环境
 
-「准备 → 策略回测」提供完整策略、迁移组合和自由组合。对账用前两种，输入同一品种、时间、环境和参数。[组件映射和信号强度约定](strategies/README.md)。方向示例仍只输出事件。迁移交易组件显式声明 renew_each_bar，逐分钟更新目标，允许原 carry 的相对减仓。其他组合默认保留未完成任务并要求绝对目标。迁移组件的下单意图仍经过库存、机会窗口、强平和撮合规则。
+「准备 → 策略回测」提供完整策略、迁移组合、常用组合和自定义组合。对账用前两种，输入同一品种、时间、环境和参数。[组件映射和信号强度约定](strategies/README.md)。方向示例仍只输出事件。迁移交易组件显式声明 renew_each_bar，逐分钟更新目标，允许原 carry 的相对减仓。其他组合默认保留未完成任务并要求绝对目标。迁移组件的下单意图仍经过库存、机会窗口、强平和撮合规则。
 
 「环境设置」可载入窗口或理想预设作为起点，修改后应用为自定义日内。金额按万元，参与率按百分数，费用和滑点按万分之填写。指定 ETF 份额优先于金额换算，收益分母仍用金额。历史窗口限制与实际分钟量为两层约束。有价全成跳过分钟量限制。设置滑点时注意取消 TWAP 免滑点。两腿同步和目标仓位模式保持开启。其余专用参数仍保留在其他工具的旧回测页。自定义设置只随人工快照保存，不覆盖研究预设。
 
@@ -23,7 +57,7 @@ print(compare(root, "basisalpha_ic_1_v1.py", "IC", "窗口日内",
 
 ## 将买卖条件与交易方法分开写
 
-先试「准备 → 策略回测 → 自由组合」。选[当月阈值](strategies/signal/signal_template.py)，依次搭配[固定目标](strategies/trading/trade_template.py)、[成交确认后再加一批](strategies/trading/confirm_then_add.py)或[分批成交与重复触发](strategies/trading/steps.py)。另外有[双分位确认](strategies/signal/dual_rank.py)和[期限结构择约](strategies/signal/curve_select.py)。样例参数用于演示，双分位需预热 90 日。比较时固定指数、日期、环境和仓位上限。
+其他组件示例见「准备 → 策略回测 → 自定义组合」。选[当月阈值](strategies/signal/signal_template.py)，依次搭配[固定目标](strategies/trading/trade_template.py)、[成交确认后再加一批](strategies/trading/confirm_then_add.py)或[分批成交与重复触发](strategies/trading/steps.py)。另外有[双分位确认](strategies/signal/dual_rank.py)和[期限结构择约](strategies/signal/curve_select.py)。样例参数用于演示，双分位需预热 90 日。比较时固定指数、日期、环境和仓位上限。
 
 「研究」可查看、用 VS Code 打开并导入各自的 .py。请另存新文件以保护模板。编辑后在回测页刷新并重新核对参数。组合入库固定两份源代码和各自的参数声明，实际运行参数保存在回测记录。进入策略库选已入库组合可做四指数人工回放。历史结果包括原始代码、参数、收益和成交，旧记录没有仓位追踪时不会补画。手工全历史只供人看。优化和 AI 反馈仅用允许的开发段。只执行已审阅的本地 Python，程序未提供隔离沙箱。
 
@@ -140,12 +174,12 @@ scope 可选「开发段」「全部历史」「自选日期」。自选日期�
 公司 WorkBuddy 输入 [`/strategy`](../.codebuddy/commands/strategy.md)。在公司仓库根目录也可以调用同一入口。
 
 ```powershell
-.\minute_etf_basis\workbuddy_strategy.cmd template.py IC 窗口日内 --limit 12
+.\minute_etf_basis\workbuddy_strategy.cmd starter.py IC 窗口日内 --trading batch
 ```
 
-命令行只接受开发调参。底层 studio.run 接受 root、Spec、品种、成交模式、参数字典，optimize 为正整数时优化，否则供人工回测。两条路径都经过 execute 和 trading.simulate。交易费用及库存由框架统一控制。
+该命令只跑一次开发段，追加 --check 仅检查声明和参数，不执行策略。需要新交易规则时可用 [/trading](../.codebuddy/commands/trading.md)。原完整策略的显式优化保留在 python -m minute_etf_basis.lab.studio，不能向新命令传 --limit。底层 studio.run 接受 root、Spec、品种、成交模式、参数字典，optimize 为正整数时优化，否则供人工回测。两条路径都经过 execute 和 trading.simulate。交易费用及库存由框架统一控制。
 
-训练范围沿用 workbuddy.SPANS，完成预热后取训练交易日的前 60%。从初始参数出发，轮流改变单个参数，再做组合，默认上限 12，最大 500。按额度复合年化减最大回撤降序，至少占用 3 天。胜出参数重跑核对评分及费用，无合格项时只留排名及源码。优化报告列出相对初始参数的单项变化。不同预热长度可能改变起始日，需在同一期间复测。人工全历史记录和自动调参记录分开，AI 只读取自己当轮开发结果。
+训练范围沿用 workbuddy.SPANS，完成预热后取训练交易日的前 60%。只有明确启动优化才从初始参数出发，轮流改变单个参数，再做组合，默认上限 12，最大 500。按额度复合年化减最大回撤降序，至少占用 3 天。胜出参数重跑核对评分及费用，无合格项时只留排名及源码。优化报告列出相对初始参数的单项变化。不同预热长度可能改变起始日，需在同一期间复测。人工全历史记录和自动调参记录分开，AI 只读取自己当轮开发结果。
 
 每次归档在行情目录的 studio_v1 下，含独立源码、参数、成交设置、数据和引擎摘要、排名、绩效、收益、持仓、逐分钟判断、成交、开平配对及图表行情。历史详情直接读取当时数据。重新运行使用当前引擎和行情，核对 manifest.json 的版本摘要后再比较。历史快照不包含 Python 环境或整个引擎，策略代码应自包含。
 

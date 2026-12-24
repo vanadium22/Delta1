@@ -8,7 +8,7 @@ if not defined MINUTE_PYTHON if exist "%CD%\.venv\Scripts\python.exe" set "MINUT
 if not defined MINUTE_PYTHON for %%P in (python.exe) do set "MINUTE_PYTHON=%%~$PATH:P"
 if not defined MINUTE_PYTHON goto failed
 chcp 65001 >nul
-"%MINUTE_PYTHON%" -B -s -X utf8 -m minute_etf_basis.lab.studio %*
+"%MINUTE_PYTHON%" -B -s -X utf8 -m minute_etf_basis.lab.play %*
 set "RESULT=%ERRORLEVEL%"
 popd
 exit /b %RESULT%

@@ -4,6 +4,8 @@
 
 ## 当前模块
 
+- 2026-12-24 分钟基差重开后默认「常用组合」，选择策略和五种交易方法即可回测。WorkBuddy /strategy 改为开发段单次测试，旧 --limit 不再适用。[调用说明](minute_etf_basis/STRATEGY_API.md)
+
 - 2026-12-24 分钟基差在「准备 → 策略回测」增加迁移组合和环境设置。重开后选原文件名可复核，原策略保留。新持仓图可切换 ETF 和指数。[策略目录](minute_etf_basis/strategies/README.md)
 
 - 2026-12-24 分钟基差按「准备」「研究」分组。重开后进入[策略回测](minute_etf_basis/STRATEGY_API.md)，可组合信号和交易策略，检查在途与实际成交。旧分步入口在左下角其他工具。

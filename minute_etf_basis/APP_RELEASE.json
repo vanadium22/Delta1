@@ -9,7 +9,7 @@
   "human_evaluation": {"products":["IH","IF","IC","IM"],"modes":["窗口日内","理想日内"],"output":"studio_v1/human","trade_review":true},
   "strategy_research_loop": {"command": "/basisloop", "rounds": 5, "candidate_limits": [12,24,36,24,24], "training_only": true},
   "direction_output": {"template": "strategies/directions.py", "file": "directions.csv", "simulate": false},
-  "python_strategy_api": {"version": 1, "command": "/strategy", "template": "strategies/template.py", "output": "studio_v1"},
+  "python_strategy_api": {"version": 2, "command": "/strategy", "template": "strategies/signal/starter.py", "api": "minute_etf_basis.lab.play.backtest", "trading_command": "/trading", "trading": ["fixed","batch","tiers","core","dynamic"], "optimize": false, "output": "studio_v1"},
   "workbuddy_command": "/im00",
   "workbuddy_all_command": "/basis",
   "workbuddy_goal": true,

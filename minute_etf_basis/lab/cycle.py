@@ -167,7 +167,20 @@ def feedback(state, tasks):
                 排名=winners,历轮=state["rounds"],下一轮=tasks)
 
 
-def run(root, job):
+def run(root, job, trading=None):
+    from . import play
+    directory_source = api.SOURCES
+    load_spec = read_spec
+    if trading is not None:
+        if trading not in play.TRADING:
+            raise ValueError("请选择通用交易策略")
+        directory_source = api.SOURCES/"signal"
+
+        def load_spec(file,product):
+            spec = play.spec_for(file,trading)
+            if product not in spec.meta["products"] or spec.meta["warmup"]>90:
+                raise ValueError("检查信号策略的品种和预热")
+            return spec
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,23}",job):
         raise ValueError("任务名用小写字母开头，限 24 位英文数字和下划线")
     directory = local_path(output_directory(root)/"workbuddy"/"cycles"/job)
@@ -176,6 +189,8 @@ def run(root, job):
     report = local_path(directory/"feedback.json")
     signature = [api.engine_id(),read_spec("carry.py","IF").sha,api.wb.SPANS["训练"],
                  api.dividends.for_root(root).VERSION,[[asdict(p),asdict(c),a] for p,c,a in map(environment,MODES)]]
+    if trading:
+        signature.extend([trading,api.digest(play.manual.source_file(play.source(trading,"trading")))])
     state = api.load(path) if path.exists() else dict(signature=signature,rounds=[],best={},samples={},bases={})
     if state["signature"]!=signature:
         raise ValueError("引擎、分红或成交配置已变更，请另起任务名")
@@ -190,19 +205,20 @@ def run(root, job):
 
     for stage in state["rounds"]:
         for row in stage:
-            if read_spec(row["file"],row["product"]).sha!=row["sha"]:
+            if load_spec(row["file"],row["product"]).sha!=row["sha"]:
                 raise ValueError("既有源码被修改，请恢复旧版本或使用新任务名")
     tasks = plan(job,state)
     if not tasks:
         return publish([])
-    if any(not local_path(api.SOURCES/t["file"]).is_file() for t in tasks):
+    if any(not local_path(directory_source/t["file"]).is_file() for t in tasks):
         persist()
         return publish(tasks)
-    specs = {t["file"]:read_spec(t["file"],t["product"]) for t in tasks}
+    specs = {t["file"]:load_spec(t["file"],t["product"]) for t in tasks}
     known = {(r["product"],r["logic"]) for stage in state["rounds"] for r in stage}
     for task in tasks:
         item = specs[task["file"]]
-        identity = (task["product"],logic(item))
+        signal = api.Spec(play.manual.source_file(directory_source/task["file"])) if trading else item
+        identity = (task["product"],logic(signal))
         if identity in known:
             raise ValueError(task["file"]+" 与同品种已有策略逻辑重复，请修改逻辑")
         known.add(identity)
@@ -223,7 +239,8 @@ def run(root, job):
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("job")
+    parser.add_argument("--trading")
     args = parser.parse_args()
     root = output_directory(Settings().data.get("output_directory") or str(DEFAULT_OUTPUT))
     with api.wb._writer_lock(local_path(folder(root)/"workbuddy")):
-        run(root,args.job)
+        run(root,args.job,args.trading)

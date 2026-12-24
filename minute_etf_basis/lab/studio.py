@@ -313,6 +313,10 @@ def execute(root, spec, params, data, env, trace=True, progress=None):
         raise ValueError("预热不足")
     algo.prepare({k:getattr(m,k)[start-warmup*240:start].copy() for k in m.fields})
     source = Runtime(algo,m,cfg,warmup,trace)
+    if source.paired:
+        from .standard import Execution
+        if isinstance(algo.trader,Execution):
+            p = algo.trader.constrain(p)
     if source.paired and (not cfg.sync or cfg.full_position or not p.opportunity_minutes):
         raise ValueError("组合回测需要同步双腿、目标仓位和机会窗口")
     if spec.output=="signals":

@@ -74,7 +74,7 @@ class App:
         self.quick.research = self.workbench
         tabs.add(self.quick,text="策略回测")
         tabs.group("研 究")
-        tabs.add(Components(tabs,directory,"signal",self.quick),text="信号策略")
+        tabs.add(Components(tabs,directory,"signal",self.quick),text="策略")
         tabs.add(Components(tabs,directory,"trading",self.quick),text="交易策略")
         tabs.add(self.workbench,text="策略工作台")
         backtest = BacktestPanel(tabs, directory)

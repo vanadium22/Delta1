@@ -284,12 +284,14 @@ class Workbench(Panel):
         if self.product.get() not in products:
             self.product.current(0)
         i = -1
-        section = None
+        section = trade_heading = None
         for k,f in spec.params.items():
             i += 1
             if spec.meta.get("paired") and section!=k.split("_")[0]:
                 section = k.split("_")[0]
-                title = "信号策略   ·   何时交易" if section=="signal" else "交易策略   ·   如何执行"
+                if section=="trading":
+                    trade_heading = i
+                title = "策略   ·   何时交易" if section=="signal" else "交易策略   ·   如何执行"
                 ttk.Label(self.form,text=title,foreground="#096778",font=("Microsoft YaHei UI",11,"bold")).grid(
                     row=i,column=0,columnspan=3,sticky="w",padx=9,pady=9)
                 i += 1
@@ -300,6 +302,17 @@ class Workbench(Panel):
             widget.grid(row=i,column=1,padx=8)
             note = f"{f['min']} 至 {f['max']}   步长 {f['step']}" if "min" in f else k
             ttk.Label(self.form,text=note+"    默认 "+str(f["default"])).grid(row=i,column=2,sticky="w")
+        if trade_heading is not None and hasattr(self,"type_box") and self.type_box.current()==0:
+            rows = [w for w in self.form.grid_slaves() if int(w.grid_info()["row"])>trade_heading]
+            def toggle():
+                for w in rows:
+                    w.grid() if expanded.get() else w.grid_remove()
+            changed = any(v.get()!=str(spec.params[k]["default"]) for k,v in self.fields.items()
+                          if k.startswith("trading_"))
+            expanded = tk.BooleanVar(value=changed)
+            ttk.Checkbutton(self.form,text="调整交易参数",variable=expanded,command=toggle).grid(
+                row=trade_heading,column=2,sticky="w")
+            toggle()
         self.view.yview_moveto(0)
         self.notice.set(spec.meta["name"]+" · "+spec.sha[:10]+"   仅运行已审阅的本地代码。可直接回测或先调参数。")
 
