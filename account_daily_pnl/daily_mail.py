@@ -153,6 +153,7 @@ def create_manifest(outputs, *, validate_only=False):
                 f"2602、5524 取《场内账户_{actual['swap']}.xlsx》。"
                 f"策略台取《D1策略台日报_{actual['strategy']}.xlsx》，"
                 f"5526 取《场内账户_{actual['strategy']}.xlsx》。")
+        body += f"两台规模取同报表日场外期权业务日报。年内统计起点 {reporting['profit']['annual']['start']}。"
         descriptions = {}
         sections.append(f"<p>{escape(body)}</p>")
         parts.sort(key=lambda part: part[2] != "income-gap@daily")

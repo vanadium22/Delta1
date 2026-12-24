@@ -100,8 +100,22 @@ def strategy_account_table(root, facts, calendar, start, config, no_wind):
     return "2602每日收益", ACCOUNT_COLUMNS, rows
 
 
+def annual_desk_rows(series):
+    year = series[-1]["day"][:4]
+    first = next(i for i, r in enumerate(series) if r["day"].startswith(year))
+    if not first:
+        return series
+    baseline = series[first - 1]
+    rows = series[first:]
+    for row in rows:
+        for key in ("cumulative", "interest"):
+            row[key] = (row[key] - baseline[key]
+                        if row[key] is not None and baseline[key] is not None else None)
+    return rows
+
+
 def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, report_state, *,
-                         allocation_tables=(), contract_tables=(), start=REPORTING_START, latest_days=None, actual_dates=None, date_issues=None):
+                         allocation_tables=(), contract_tables=(), start=REPORTING_START, latest_days=None, actual_dates=None, date_issues=None, local_only=True):
     from .business_charts import write_desk_profit_chart
     from .contract_audit import typed_cell
     from .desk_pnl import desk_tables
@@ -150,14 +164,20 @@ def publish_supplemental(repo, root, outputs, calendar, facts, config, no_wind, 
                                   "标的净收益前三（万元）": 68, "对冲补回前三（万元）": 68})
         report_state["_supplemental"] = fingerprint
     print(f"补充业务收益：{path}", flush=True)
+    from .business_size import desk_scales
     charts = {}
+    stamp = max(calendar)
+    sizes = desk_scales(repo, stamp, local_only=local_only)
     for title, columns, rows in desks:
         daily, cumulative, interest = (columns.index(name) for name in
                                        ("日收益（元）", "累计净利润（元）", "累计利息成本（元）"))
         series = [{"day": row[0].isoformat(), "daily": row[daily],
                    "cumulative": row[cumulative], "interest": row[interest]} for row in rows]
+        if series:
+            series[-1]["size"] = sizes[title]
+            series = annual_desk_rows(series)
         plot = outputs / f"{title}收益.png"
-        write_desk_profit_chart(plot, series, title=title, start=start)
+        write_desk_profit_chart(plot, series, title=title, start=series[0]["day"] if series else start)
         charts[plot.name] = sha256(plot)
         print(f"{title}收益图：{plot}", flush=True)
     return charts

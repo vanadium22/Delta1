@@ -742,10 +742,13 @@ def publish_index_enhancement(repo, outputs, swap, *, calendar_days=(), cache_ro
         chart_start = min(actual_dates)
         sources_through = {"account": max(actual_dates) if through >= swap["date"] else None,
                            "swap": by_actual.get(sources_through["swap"])}
+    sizes = {row["day"]: row["size"] for row in exposure_rows}
     annual_exposure = [row for row in exposure_rows if row["day"] >= views["annual"][0]]
     chart_info = {"start": chart_start, "sources_through": sources_through, "profit": {}}
     for scope, name in (("annual", CHART_NAME), ("history", HISTORY_CHART_NAME)):
         start, chart_rows = views[scope]
+        for row in chart_rows:
+            row["size"] = sizes.get(row["day"])
         write_index_enhancement_chart(outputs / name, chart_rows, start=start, scope=scope, sources=sources_through,
                                       exposure_rows=annual_exposure if scope == "annual" else None)
         latest_profit = latest_row(chart_rows, "daily")

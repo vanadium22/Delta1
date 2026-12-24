@@ -210,7 +210,7 @@ class IndexEnhancementTests(unittest.TestCase):
         ratio_chart = reporting["exposure"]
         self.assertEqual(ratio_chart["latest"], "2026-12-17")
         self.assertEqual(ratio_chart["rows"][3], {"day": "2026-12-17", "net": "-25000", "index_mark": "1200000",
-                                                 "single_side": "600000",
+                                                 "single_side": "600000", "size": "38500",
                                                  "ratio": str(Decimal(-25000) / Decimal(600000))})
         self.assertTrue(all(row["ratio"] is None for row in ratio_chart["rows"][-2:]))
         annual_image = (self.root / CHART_NAME).read_bytes()

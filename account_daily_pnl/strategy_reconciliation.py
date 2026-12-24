@@ -9,6 +9,8 @@ from shared_data.io import atomic_json, sha256
 
 from .baseline import BASE_DAY
 from .ledger import rounded, total
+from .business_size import futures_gross, scale
+from .index_positions import decimal_value
 from .reporting import REPORTING_START, profit_views
 from .series import SERIES_FILENAME, load_series
 from .sources import write_book
@@ -350,7 +352,7 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
         check = daily_table(business_report, timeline)
         audit_fields = check[1][9:16]
         tables.append(check)
-        write_income_gap(outputs / CHART, check[2])
+        write_income_gap(outputs / CHART, [r for r in check[2] if r[0].year == int(display_day[:4])])
         business_report["additional_charts"][CHART] = sha256(outputs / CHART)
         tables.append(comparison_table(repo, display_day, prior, business_report, paths, current["daily"]["replacement"]))
     workbook = outputs / BOOK_NAME
@@ -382,6 +384,9 @@ def publish_strategy(repo, root, outputs, days, *, source_dir=None, local_only=F
     for scope, name in (("annual", CHART_NAME), ("history", HISTORY_CHART_NAME)):
         start, chart_rows = views[scope]
         position_check = latest_position_check([row.get("actual_day", row["day"]) for row in chart_rows], snapshots, account_positions or {})
+        if chart_rows and chart_rows[-1].get("actual_day", chart_rows[-1]["day"]) == report_day:
+            exchange = futures_gross((account_positions or {}).get(report_day, {}).get("5526"))
+            chart_rows[-1]["size"] = scale(decimal_value(latest.get("otc_gross")), exchange)
         write_strategy_chart(outputs / name, chart_rows, start=start, scope=scope, positions=position_check)
     print(f"策略台对账：{workbook}", flush=True)
     print(f"策略台收益图：{outputs / CHART_NAME}、{outputs / HISTORY_CHART_NAME}", flush=True)

@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 
 from shared_data.io import atomic_json, sha256
 
+from .business_size import gross, scale
 from .index_enhancement import QUANT_DESK, decimal_value, label, otc_changes
 from .index_positions import index_code
 from .ledger import CASH_SECURITY, ZERO
@@ -23,7 +24,7 @@ SIDES = {("多头", "收取"): "lending", ("空头", "支付"): "lending",
 FOF = "财通证券资管智选FOF3号单一资产管理计划"
 EXCLUDED_COUNTERPARTIES = {DESK, FOF}
 CHARTS = {key: {"annual": name + "_年内.png", "history": name + "_历史.png"} for key, name in METRICS.items()}
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 
 
 def excluded(row, code):
@@ -85,7 +86,7 @@ def internal_openings(candidates, exposure):
 def read_business_snapshot(path, expected_sha):
     if sha256(path) != expected_sha:
         raise ReportError("互换日报在归档核验后发生变化。")
-    records, signatures, issues, exposure = {}, {}, {}, {}
+    records, signatures, issues, exposure, principals = {}, {}, {}, {}, {}
     valid_exposure = True
     counts = dict.fromkeys(METRICS, 0)
     candidates = defaultdict(list)
@@ -153,6 +154,12 @@ def read_business_snapshot(path, expected_sha):
                 # Keep excluded mirror balances for the bridge only, never as an owned position.
                 record = None, False, tuple(decimal_value(row[field]) for field in EARNINGS_COLUMNS)
             signature = record, direction, counterparty, settlement_currency(row), quantity, factor, price, zero_rate, opened
+            if group or fof:
+                principal = decimal_value(row["标的名义本金额"])
+                if (label(row["交易货币"]).upper() != "CNY"
+                        or (key in principals and decimal_value(principals[key]) != principal)):
+                    principal = None
+                principals[key] = str(principal) if principal is not None else None
             if key in records:
                 if signatures[key] != signature:
                     distinct = {bucket for bucket in (group, records[key][0]) if bucket}
@@ -205,7 +212,7 @@ def read_business_snapshot(path, expected_sha):
         prices = item.pop("active") or prices
         item["price"] = str(next(iter(prices))) if len(prices) == 1 else None
         item["units"] = {key: str(qty) if qty is not None else None for key, qty in item["units"].items()}
-    return records, issues, counts, exposure if valid_exposure else None, moved, legs
+    return records, issues, counts, exposure if valid_exposure else None, moved, legs, principals
 
 
 def cached_snapshot(source, target):
@@ -213,16 +220,20 @@ def cached_snapshot(source, target):
     try:
         cached = json.loads(target.read_text(encoding="utf-8"))
         if cached["version"] == CACHE_VERSION and cached["sha256"] == checksum:
-            records = {(contract, code): (group, settled, tuple(map(decimal_value, earnings)))
-                       for contract, code, group, settled, earnings in cached["records"]}
-            return records, cached["issues"], cached["counts"], cached["exposure"], set(map(tuple, cached["moved"])), cached["legs"]
+            records, principals = {}, {}
+            for contract, code, group, settled, earnings, principal in cached["records"]:
+                records[contract, code] = group, settled, tuple(map(decimal_value, earnings))
+                principals[contract, code] = principal
+            return (records, cached["issues"], cached["counts"], cached["exposure"],
+                    set(map(tuple, cached["moved"])), cached["legs"], principals)
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    records, issues, counts, exposure, moved, legs = read_business_snapshot(path, checksum)
+    records, issues, counts, exposure, moved, legs, principals = read_business_snapshot(path, checksum)
+    rows = [[*key, group, settled, [str(v) if v is not None else None for v in values], principals.get(key)]
+            for key, (group, settled, values) in records.items()]
     atomic_json(target, {"version": CACHE_VERSION, "sha256": checksum, "issues": issues, "counts": counts,
-                         "exposure": exposure, "moved": sorted(moved), "legs": legs, "records": [[*key, group, settled, [str(value) if value is not None else None for value in values]]
-                                     for key, (group, settled, values) in records.items()]})
-    return records, issues, counts, exposure, moved, legs
+                         "exposure": exposure, "moved": sorted(moved), "legs": legs, "records": rows})
+    return records, issues, counts, exposure, moved, legs, principals
 
 
 def historical_cover(otc, active, legacy):
@@ -338,7 +349,7 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None, 
             continue
         detail["source"] = source
         try:
-            current, issues, counts, exposure, moved, legs = cached_snapshot(source, cache_root / f"{day}.json")
+            current, issues, counts, exposure, moved, legs, principals = cached_snapshot(source, cache_root / f"{day}.json")
         except WORKBOOK_ERRORS as exc:
             detail["notes"] = dict.fromkeys(METRICS, str(exc))
             continue
@@ -358,6 +369,12 @@ def daily_changes(calendar, start, sources, cache_root, *, contract_audit=None, 
             detail["fof_pending"] = pending
         if contract_audit is not None and contract_audit.day == day:
             contract_audit.fof_notes = matched
+        detail["otc_gross"] = {}
+        for owner in METRICS:
+            value = gross(decimal_value(principals.get(key)) for key, record in current.items()
+                          if record[0] == owner)
+            if value is not None and owner not in issues and exposure is not None:
+                detail["otc_gross"][owner] = str(value)
         detail["rows"] = counts
         if exposure is not None:
             detail["exposure"] = exposure
@@ -516,6 +533,10 @@ def publish_swap_business(outputs, calendar, start, sources, cache_root, *, acco
         groups[group] = {}
         review = exposure_review(audit, title, review_day)
         for scope, (first, rows) in profit_views(calendar, start, amounts[group], actual_dates=actual_dates).items():
+            for row in rows:
+                state = trace.get(row.get("actual_day", row["day"]), {})
+                row["size"] = scale(decimal_value(state.get("otc_gross", {}).get(group)),
+                                    decimal_value(state.get("exchange_gross", {}).get(group)))
             name = CHARTS[group][scope]
             path = outputs / name
             incomplete = [row[0].isoformat() for row in audit[0][2]

@@ -228,6 +228,13 @@ def profit_metrics(canvas, latest, start, *, daily_label="当日总收益", cumu
         canvas.text(1473, y, "万元", size=17, color=MUTED, align="right")
 
 
+def size_metric(canvas, latest):
+    value = latest.get("size") if latest else None
+    text = f"{Decimal(value) / 100000000:,.2f} 亿元" if value is not None else "待核"
+    canvas.text(1113, 465, "业务规模", size=21, color="#000000")
+    canvas.text(1473, 465, text, size=26, color="#000000", bold=True, align="right")
+
+
 def difference_plot(canvas, rows, latest):
     canvas.panel(46, 509, 1000, 313)
     canvas.text(76, 558, "5526 累计盈亏差额", size=27, bold=True)
@@ -280,6 +287,7 @@ def write_strategy_chart(path, rows, *, start, scope, positions):
                      actual=latest.get("actual_day") if latest else None)
         profit_plot(canvas, rows, latest["day"] if latest else None, start)
         profit_metrics(canvas, latest, start)
+        size_metric(canvas, latest)
         difference_plot(canvas, rows, difference)
         difference_metrics(canvas, difference, positions)
         canvas.text(49, 854, "实际总收益采用个股＋全部 ETF＋5526 实盘。完整持仓差异见「5526差异明细」。",
@@ -297,6 +305,7 @@ def write_index_enhancement_chart(path, rows, *, start, scope, sources, exposure
                      actual=latest.get("actual_day") if latest else None)
         profit_plot(canvas, rows, latest["day"] if latest else None, start)
         profit_metrics(canvas, latest, start)
+        size_metric(canvas, latest)
         if exposure_rows is not None:
             draw_index_exposure(canvas, exposure_rows)
         actual = latest.get("actual_day") if latest else None
@@ -344,6 +353,7 @@ def write_swap_business_chart(path, rows, *, title, start, scope, review=None, i
         valid = latest_row(rows, "daily")
         profit_plot(canvas, rows, valid["day"] if valid else None, start)
         profit_metrics(canvas, latest, start)
+        size_metric(canvas, latest)
         caption = "场外四项收益变动 ＋ 2602 归属净收益 ＋ 业务间对冲补回 ＋ 剩余敞口损益划转"
         canvas.text(49, 524, caption + (" ＋ 借贷利息" if title.startswith("融券收益") else ""), size=17, color=MUTED)
         if incomplete:
@@ -362,6 +372,7 @@ def write_desk_profit_chart(path, rows, *, title, start):
         chart_header(canvas, title + "收益", start, latest_date)
         profit_plot(canvas, rows, day, start, daily_label="每日收益与累计净利润", cumulative_label="累计净利润")
         profit_metrics(canvas, latest, start, daily_label="当日收益", cumulative_label="累计净利润")
+        size_metric(canvas, latest)
         canvas.panel(46, 509, 1000, 313)
         canvas.text(76, 558, "累计利息成本", size=27, bold=True)
         canvas.text(79, 597, "累计（万元）", size=17, color=MUTED)

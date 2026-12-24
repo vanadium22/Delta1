@@ -114,7 +114,7 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(render.call_count, 2)
         for call, scope, filename in zip(render.call_args_list, ("annual", "history"), (CHART_NAME, HISTORY_CHART_NAME)):
             self.assertEqual(call.args, (self.outputs / filename, [
-                {"day": "2025-12-30", "daily": 99, "cumulative": 99, "difference": 25, "cumulative_difference": 25},
+                {"day": "2025-12-30", "daily": 99, "cumulative": 99, "difference": 25, "cumulative_difference": 25, "size": None},
             ]))
             self.assertEqual(call.kwargs["scope"], scope)
         self.assertTrue((self.outputs / SERIES_FILENAME).is_file())

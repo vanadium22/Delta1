@@ -46,10 +46,13 @@ def review_items(report):
     """Only explicit gaps in computed rows qualify. A stale or absent report never does."""
     business = report.get("swap_business", {})
     result = {}
+    year = max(report.get("actual_dates", {}), default="")[:4]
     for group, title in (("lending", "融券"), ("client_position", "多头业务")):
         history = business.get("groups", {}).get(group, {}).get("history", {})
         for row in history.get("rows", []):
             day = row["day"]
+            if day[:4] != year:
+                continue
             actual = report.get("actual_dates", {}).get(day, {}).get("swap")
             if actual and actual == row.get("actual_day") and row.get("daily", False) is None:
                 reason = business.get("trace", {}).get(actual, {}).get("missing", {}).get(group)
@@ -99,6 +102,9 @@ def profit_views(calendar, start, amounts, differences=None, *, actual_dates=Non
         values = {day: pair[business] for day, pair in actual_dates.items()}
         views = profit_views(values, min(values), {d: amounts.get(a) for d, a in values.items()},
                              {d: differences.get(a) for d, a in values.items()} if differences is not None else None)
+        _, annual = views["annual"]
+        if annual:
+            views["annual"] = (annual[0]["day"], annual)
         for _, rows in views.values():
             for row in rows:
                 row["actual_day"] = values[row["day"]]

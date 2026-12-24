@@ -542,7 +542,7 @@ def _generate(args, root, outputs, now, stack):
                                               args.no_wind, report_state, allocation_tables=tables,
                                               contract_tables=contract_tables, start=chart_start,
                                               latest_days=index_report["desk_days"], actual_dates=actual_dates,
-                                              date_issues=index_report["date_issues"]))
+                                              date_issues=index_report["date_issues"], local_only=args.no_download))
             atomic_json(state_path, report_state)
             index_report["supplemental_content"] = report_state["_supplemental"]
             index_report["supplemental_sha256"] = sha256(outputs / SUPPLEMENTAL_BOOK)

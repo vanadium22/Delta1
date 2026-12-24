@@ -129,6 +129,8 @@ def daily_table(report, timeline):
         parts = [decimal_value(x) for x in trace.get("bridge", [None] * 5)]
         known = [*parts, *gaps]
         gap = rounded(figures[-1])
+        if rows and rows[-1][0].year != int(day[:4]):
+            running = Decimal(0)
         running = total([running, gap])
         residual = difference(gap, total([rounded(v) for v in known]))
         rows.append((date.fromisoformat(day), pair["swap"], pair["strategy"], *map(rounded, figures),

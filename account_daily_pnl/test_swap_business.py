@@ -141,6 +141,8 @@ class SwapBusinessTests(unittest.TestCase):
             result = publish_swap_business(self.root, days, day, sources, self.cache,
                                            accounts={day: {}}, tables=tables, contract_audit=audit)
         self.assertEqual(tables[0][2][0][11:14], (-20, -4, 0))
+        self.assertEqual([result["groups"][key]["annual"]["rows"][0]["size"]
+                          for key in ("lending", "client_position")], ["600", "500"])
         self.assertEqual(tables[0][2][1][11:14], (20, 4, 4))
         calc = {name: rows for name, _, rows in audit.tables(sources, self.cache / "audit")}
         for i, (key, title, expected) in enumerate([("lending", "融券", 0), ("client_position", "多头业务", 4)]):

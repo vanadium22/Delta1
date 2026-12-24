@@ -8,6 +8,7 @@ import re
 
 from shared_data.io import atomic_json
 
+from .business_size import gross
 from .daily_cache import decode, digest, encode
 from .index_positions import decimal_value
 from .ledger import Ledger, NO_POSITION, POSITIONS, STRATEGY_ACCOUNT, ZERO, net, position_value, total
@@ -366,6 +367,12 @@ def attribute(calendar, start, trace, otc, accounts, cache_root, *, detail_days=
                     result = attribution_day(day, old, current, cash, state or {}, fresh)
                     atomic_json(path, encode({"inputs": fingerprint, "result": result}))
                 state = result["state"]
+                # Closing ownership already contains the matched historical shares.
+                trace[day]["exchange_gross"] = {}
+                for owner, title in METRICS.items():
+                    value = gross(position_value(r[6], r[10], 1) for r in result["symbols"] if r[2] == title)
+                    if value is not None:
+                        trace[day]["exchange_gross"][owner] = str(value)
                 transfers = price_transfers(result["symbols"])
                 show = detail_days is None or day in detail_days
                 offsets = closing_exposures(result["symbols"]) if show else {}

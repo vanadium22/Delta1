@@ -83,6 +83,11 @@ class IncomeAuditTests(unittest.TestCase):
         rows = daily_table(report, timeline)[2]
         self.assertEqual([r[8] for r in rows], [4, None, None])
         self.assertEqual(rows[-1][7], 4)
+        for name in ("actual_dates", "date_evidence"):
+            report[name]["2027-01-04"] = report[name].pop(days[-1])
+        for group in report["swap_business"]["groups"].values():
+            group["history"]["rows"][-1]["day"] = "2027-01-04"
+        self.assertEqual(daily_table(report, timeline)[2][-1][8], 4)
         with TemporaryDirectory() as folder:
             path = Path(folder) / "gap.png"
             write_income_gap(path, rows)

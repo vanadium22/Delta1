@@ -23,6 +23,7 @@ from shared_data.io import atomic_json, sha256
 from shared_data.paths import DataPaths
 
 from .baseline import BASE_DAY
+from .index_positions import decimal_value
 from .ledger import ZERO, money, multiplier, total
 from .series import SERIES_FILENAME, load_series
 from .swap_report import EARNINGS_COLUMNS, SETTLEMENT_CURRENCY, settlement_currency
@@ -140,6 +141,7 @@ def summarize(path, *, include_rollover=False, include_positions=False):
     unclassified = []
     positions = defaultdict(list)
     position_columns = {}
+    notionals = {}
     try:
         if SHEET not in book.sheetnames:
             raise ReportError(f"日报缺少「{SHEET}」工作表。")
@@ -156,6 +158,9 @@ def summarize(path, *, include_rollover=False, include_positions=False):
             raise ReportError(f"{SHEET}第 2 行须有唯一的「{SETTLEMENT_CURRENCY}」列。")
         if SETTLEMENT_CURRENCY in header:
             columns[SETTLEMENT_CURRENCY] = header.index(SETTLEMENT_CURRENCY)
+        size_fields = ("合约编号", "标的名义本金额")
+        size_columns = {field: header.index(field) for field in size_fields if header.count(field) == 1}
+        size_valid = len(size_columns) == len(size_fields)
         rollover_fields = ("合约编号", *SETTLED_FIELDS)
         rollover_columns = ({field: header.index(field) for field in rollover_fields}
                             if include_rollover and all(header.count(field) == 1 for field in rollover_fields)
@@ -191,6 +196,14 @@ def summarize(path, *, include_rollover=False, include_positions=False):
                 raise ReportError(f"{SHEET}第 {row_number} 行「起始日」无效。") from exc
             if settlement_currency(row) != "CNY":
                 raise ReportError(f"{SHEET}第 {row_number} 行的结算货币需要核对后再汇总。")
+            if group != FUTURES and size_valid:
+                ident, principal = (values[size_columns[f]] if size_columns[f] < len(values) else None
+                                    for f in size_fields)
+                key = str(ident or "").strip(), code
+                value = decimal_value(principal)
+                if (not key[0] or not code or value is None or str(row["交易货币"]).strip().upper() != "CNY"
+                        or notionals.setdefault(key, value) != value):
+                    size_valid = False
             if group == FUTURES and position_columns:
                 positions[code].append(futures_position(code, values, position_columns))
             earnings = amount(row, REALIZED, row_number), amount(row, UNREALIZED, row_number)
@@ -224,6 +237,8 @@ def summarize(path, *, include_rollover=False, include_positions=False):
                                  for start, groups in sorted(daily.items())},
                "unclassified": unclassified}
     if include_positions:
+        summary["otc_gross"] = (str(sum(map(abs, notionals.values()), ZERO))
+                                if size_valid and not unclassified else None)
         summary["futures_positions"] = ({code: [str(value) if value is not None else None
                                                for value in map(total, zip(*rows))]
                                          for code, rows in positions.items()}

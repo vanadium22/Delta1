@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import NamedTuple
 
+from .business_size import futures_gross, gross, scale
 from .index_positions import INDEX_NAMES, LONG, SHORT, decimal_value
 from .ledger import ZERO, total
 from .position_reconciliation import difference, exchange_by_index, negative
@@ -118,7 +119,14 @@ def exposure_summary(calendar, start, components, account_positions, root=None, 
             index_mark = total([mark for _, mark in net_by_day[day]])
             single_side = total(direct_shorts[day])
         ratio = net / single_side if net is not None and single_side else None
-        chart_rows.append({"day": day, "net": net, "index_mark": index_mark, "single_side": single_side, "ratio": ratio})
+        size = None
+        if day in covered:
+            parts = (components[day]["index"], components[day].get("otc_futures", {}))
+            if all(part is not None for part in parts):
+                otc = gross(decimal_value(item[side][1]) for part in parts for item in part.values()
+                            for side in (LONG, SHORT))
+                size = scale(otc, futures_gross(account_positions[day]["5524"]))
+        chart_rows.append({"day": day, "size": size, "net": net, "index_mark": index_mark, "single_side": single_side, "ratio": ratio})
     return (INDEX_EXPOSURE_SHEET, EXPOSURE_COLUMNS, rows), chart_rows
 
 
