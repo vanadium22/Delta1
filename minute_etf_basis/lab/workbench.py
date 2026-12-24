@@ -85,6 +85,7 @@ class Workbench(Panel):
         self.form.bind("<Configure>",lambda e:self.view.configure(scrollregion=self.view.bbox("all")))
         row = self.line(self.orders)
         self.kind = self.combo(row,"查看",("初步信号","指令","订单","成交","策略判断","决策","机会窗口","每日","组合","开平基差","绩效"),13)
+        self.base_kinds = self.tk.splitlist(self.kind.cget("values"))
         self.kind.bind("<<ComboboxSelected>>",self.rows)
         self.query = tk.StringVar()
         ttk.Entry(row,width=18,textvariable=self.query).pack(side="left",padx=5)
@@ -266,7 +267,16 @@ class Workbench(Panel):
         self.product.configure(values=products)
         if self.product.get() not in products:
             self.product.current(0)
-        for i,(k,f) in enumerate(spec.params.items()):
+        i = -1
+        section = None
+        for k,f in spec.params.items():
+            i += 1
+            if spec.meta.get("paired") and section!=k.split("_")[0]:
+                section = k.split("_")[0]
+                title = "信号策略   ·   何时交易" if section=="signal" else "交易策略   ·   如何执行"
+                ttk.Label(self.form,text=title,foreground="#096778",font=("Microsoft YaHei UI",11,"bold")).grid(
+                    row=i,column=0,columnspan=3,sticky="w",padx=9,pady=9)
+                i += 1
             var = self.fields[k] = tk.StringVar(value=str(old.get(k,f["default"])))
             ttk.Label(self.form,text=f["name"]+" "+f.get("unit","")).grid(row=i,column=0,sticky="w",padx=9,pady=6)
             choices = f.get("choices",["True","False"] if f["type"]=="bool" else [])
@@ -328,12 +338,17 @@ class Workbench(Panel):
             self.review.pack(fill="both",expand=True)
         self.review.load(out,review)
         self.query.set("")
+        self.kind.configure(values=self.base_kinds+tuple(k for k in ("仓位追踪","订单反馈") if k in out))
         self.kind.set("成交")
         self.rows()
         self.tabs.select(self.equity)
         label = f"{r['meta']['name']} · {r['sha'][:8]} · {r['product']} {r['mode']}  {r['first']} 至 {r['last']}"
         self.result_name.set("当前结果   "+label)
-        self.notice.set(f"信号 {len(out['初步信号'])} → 指令 {len(out['指令'])} → 成交 {len(out['成交'])} 行"+
+        summary = f"信号 {len(out['初步信号'])}"
+        if "仓位追踪" in out:
+            trace = out["仓位追踪"]
+            summary = f"有信号 {trace.信号.ne('等待').sum()} 分钟 → 目标任务 {trace.任务.max()} 个"
+        self.notice.set(f"{summary} → 指令 {len(out['指令'])} → 成交 {len(out['成交'])} 行"+
                         (" · 无成交，请查决策和机会窗口" if out["成交"].empty else ""))
 
     def day(self,day):

@@ -1,5 +1,41 @@
 # 用独立 Python 文件研究贴水策略
 
+## 将买卖条件与交易方法分开写
+
+先试「准备 → 策略回测 → 自由组合」。选[当月阈值](strategies/signal/signal_template.py)，依次搭配[固定目标](strategies/trading/trade_template.py)、[成交确认后再加一批](strategies/trading/confirm_then_add.py)或[分批成交与重复触发](strategies/trading/steps.py)。另外有[双分位确认](strategies/signal/dual_rank.py)和[期限结构择约](strategies/signal/curve_select.py)。样例参数用于演示，双分位需预热 90 日。比较时固定指数、日期、环境和仓位上限。
+
+「研究」可查看、用 VS Code 打开并导入各自的 .py。请另存新文件以保护模板。编辑后在回测页刷新并重新核对参数。组合入库固定两份源代码和各自的参数声明，实际运行参数保存在回测记录。进入策略库选已入库组合可做四指数人工回放。历史结果包括原始代码、参数、收益和成交，旧记录没有仓位追踪时不会补画。手工全历史只供人看。优化和 AI 反馈仅用允许的开发段。只执行已审阅的本地 Python，程序未提供隔离沙箱。
+
+在仓库根目录可直接调用同一入口。
+
+```python
+from minute_etf_basis.lab.manual import backtest_pair
+from minute_etf_basis.lab.studio import SOURCES
+
+path, out = backtest_pair(
+    SOURCES / "signal/signal_template.py",
+    SOURCES / "trading/steps.py",
+    product="IF", mode="窗口日内", scope="开发段",
+    params={"signal_entry": -8, "trading_first": 0.2, "trading_mode": "成交后"},
+)
+print(out["仓位追踪"].head(), out["订单反馈"].head())
+```
+
+每个组件独立声明 META、PARAMS 和 Strategy(BaseStrategy)。META.role 填 signal 或 trading，各自在 self.p 使用原参数名。组合取支持品种交集、较长的预热期，prepare 只分发各自声明的历史长度。引擎每分钟处理已有委托，更新快照，再依次回调 on_order(ctx, order)、on_fill(ctx, fill)、信号 on_bar(ctx) 和交易 on_bar(ctx, signal)。理想环境允许当分钟新单成交，策略在下一分钟或收盘结算收到该回报，收盘结算不再触发新决策。所有状态均来自回测，不连接真实账户。
+
+| 入口 | 用法 |
+| --- | --- |
+| 信号策略 | 返回 Open(合约,原因,强度)、Reduce(合约,原因)、Close(合约,原因) 或 Hold(原因)。交易策略自行解释这些条件。 |
+| 交易策略 | 返回 Target(合约,绝对比例,原因)、Hold(原因) 保留未完成目标或 Cancel(原因) 撤余。零目标平仓。相同合约与目标合并，目标改变时撤冲突余单，保留已成交部分。强平优先。日终任务不结转，实仓结转。 |
+| ctx.account | base_shares、current_shares、available_shares、frozen_shares、free_shares 均为份。后者已扣在途卖单，当日回购不恢复可卖。position_ratio 为已卖底仓比例，pending_ratio 为有符号在途变化，projected_ratio 为两者之和，target_ratio 为上个目标。 |
+| ctx.lots、ctx.projected_lots、ctx.positions | 按实际期货合约列出已成交、预计手数与明细。明细含 lots、prior、today、closable、average、pending、projected。 |
+| ctx.orders.active、ctx.orders.events、ctx.fills | 当前有效委托、增量回报、本次成交。订单按 day、group、code 区分，含 task_id、size、filled、remaining、average、status。SUBMITTED、WORKING、PARTIAL、FILLED、CANCELLED、EXPIRED、REJECTED 分别表示已报、等待、部分成交、全成、已撤、到期、计划受阻。终态余量不再计入预计仓位。 |
+| ctx.task、ctx.bar、ctx.minutes_since_last_fill | 任务编号 id、目标 target、尝试次数 attempts、未完成标志 unfinished、交易分钟序号和距上次成交的交易分钟数。可在策略里自定义重试、间隔和换月。 |
+
+分批示例中，“首次”在条件新出现或合约变化时触发，“持续”每分钟允许上调目标，“间隔”按上次接收时间计，“成交后”还要求没有未完成任务或在途订单且满足成交后间隔，“分层”要求强度进一步增加，“跟踪”固定目标上限。持续加仓可能频繁撤改，默认使用成交后。信号消失可选继续补单、撤销剩余或只等当前委托。普通开仓任务到期或尝试耗尽后，持续同一条件不自动重开，等信号重置或下个交易日。撤单不会退还已占用的机会窗口。因整手、可卖份额或成交限制，实际比例可能偏离目标。
+
+在「信号与成交」查看仓位追踪、订单反馈。仓位对照图中实际与预计取本分钟发指令前的快照，目标取本次决策。持仓开平按真实模拟成交时刻绘制。换月看合约明细，ETF 占用不变也可能发生换月。当前组合仅支持卖 ETF、买期货的配对回测。
+
 ## 自己修改策略并回测
 
 首次使用建议直接打开「策略工作台」，保留默认模板，点击「一键回测」。默认使用 IF、窗口日内和开发段。这里的回测均为模拟，不向交易账户发单。工作台只接收统一模板的目标仓位策略，不导入旧插件或仅方向事件。只运行审阅过的本地代码，执行时具有当前用户权限。

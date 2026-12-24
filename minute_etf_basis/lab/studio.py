@@ -174,6 +174,10 @@ def candidates(spec, base, limit):
 
 class Runtime:
     def __init__(self, strategy, market, cfg, warmup, trace):
+        from .pairs import Paired
+        self.paired = isinstance(strategy,Paired)
+        if self.paired:
+            strategy.trace = trace
         self.strategy, self.market, self.cfg = strategy, market, cfg
         # Reuse the research FIFO book and decomposition for actual fills.
         self.book = Signals(market, Rule(0), cfg)
@@ -191,6 +195,12 @@ class Runtime:
             self.book.settle(day,[f])
             self.ctx.entries = {c:tuple(map(tuple,q)) for c,q in self.book.queue.items() if q}
             self.strategy.on_fill(self.ctx, dict(f))
+
+    def receive(self,ctx,fills,tail=False):
+        for f in fills:
+            self.book.settle(ctx.day,[f])
+        ctx.entries = {c:tuple(map(tuple,q)) for c,q in self.book.queue.items() if q}
+        self.strategy.feedback(ctx,tail)
 
     def context(self, day, minute, lots):
         m = self.market
@@ -218,7 +228,10 @@ class Runtime:
         ctx = self.ctx = self.context(day,minute,lots)
         codes = ctx.codes
         ctx.entries = {c:tuple(map(tuple,self.book.queue[c])) for c in lots}
-        self.settle(day,fills)
+        if self.paired:
+            self.receive(ctx,fills)
+        else:
+            self.settle(day,fills)
         if fills:
             ctx.entries = {c:tuple(map(tuple,self.book.queue[c])) for c in lots}
         result = self.strategy.on_bar(ctx)
@@ -299,6 +312,8 @@ def execute(root, spec, params, data, env, trace=True, progress=None):
         raise ValueError("预热不足")
     algo.prepare({k:getattr(m,k)[start-warmup*240:start].copy() for k in m.fields})
     source = Runtime(algo,m,cfg,warmup,trace)
+    if source.paired and (not cfg.sync or cfg.full_position or not p.opportunity_minutes):
+        raise ValueError("组合回测需要同步双腿、目标仓位和机会窗口")
     if spec.output=="signals":
         return {"方向信号":collect(source,sessions,progress or (lambda *_:None))}
     meta = pd.DataFrame([dict(日期=sessions[0][0],期货=m.product+"00")])
@@ -310,6 +325,9 @@ def execute(root, spec, params, data, env, trace=True, progress=None):
     carry3.check_inventory(out,PRODUCTS[m.product][1][:6],intraday)
     if trace:
         out["策略判断"] = pd.DataFrame(source.log,columns=["日期","时间","合约","目标仓位","减仓比例","原因"])
+    if trace and source.paired:
+        out["仓位追踪"] = pd.DataFrame(algo.log)
+        out["订单反馈"] = pd.DataFrame(algo.events,columns="日期 时间 任务 交易组 标的 方向 状态 数量 成交 余量 均价 原因".split())
     book = source.book
     out["参数"] = out["参数"].assign(自然收敛估算=book.natural,额外收敛估算=book.extra,未归因手数=book.unattributed)
     return out

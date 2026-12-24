@@ -46,7 +46,7 @@ class Equity(ttk.Frame):
             return
         d = out["每日"].reset_index(drop=True)
         self.data = d
-        self.names = [("底仓复利","额度净值",BLUE),("03 理论贴水","基准净值",GOLD),
+        self.names = [("底仓复利","额度净值",BLUE),("远月基准","基准净值",GOLD),
                       ("上次","上次净值","#607893"),("峰值占用","实际净值","#7c57ac")]
         self.usage = None
         pos = out.get("组合")
@@ -144,6 +144,7 @@ class Equity(ttk.Frame):
         for j,(label,v,color) in enumerate(cards):
             left = j*w/len(cards)
             c.create_rectangle(left,0,left+w/len(cards)-3,42,fill="#f0f5fa",outline="")
+            c.create_rectangle(left,0,left+3,42,fill=color,outline="")
             c.create_text(left+10,11,text="全期"+label,anchor="w",fill=DIM,font=("Microsoft YaHei UI",8))
             c.create_text(left+10,29,text=v,anchor="w",fill=color,font=("Segoe UI",11,"bold"))
         lines = [(name,d[k].to_numpy()-1,color) for name,k,color in self.names
@@ -162,11 +163,13 @@ class Equity(ttk.Frame):
             for v in ticks:
                 c.create_line(72,y(v),right,y(v),fill="#dfe8f0")
                 c.create_text(66,y(v),text=f"{v:.2%}",anchor="e",fill=DIM)
+            if lo<0<hi:
+                c.create_line(72,y(0),right,y(0),fill="#8095ad",dash=(4,3))
             for j,(name,v,color) in enumerate(items):
                 c.create_text(72+j*min(110,(w-74)/len(items)),top-13,text="━  "+name,anchor="w",fill=color)
                 pts = [(x(i),y(v[i])) for i in range(a,b)]
                 if b-a>1:
-                    c.create_line(*pts,width=2,fill=color,dash=(5,3) if j else ())
+                    c.create_line(*pts,width=2 if j else 2.5,fill=color,dash=(5,3) if j else ())
                 u,t = pts[-1]
                 c.create_oval(u-3,t-3,u+3,t+3,fill=color,outline="white")
         bottom = h-26

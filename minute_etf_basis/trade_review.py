@@ -185,6 +185,9 @@ class Review(ttk.Frame):
         self.profit.current(0)
         self.profit.pack(side="left",padx=4)
         self.profit.bind("<<ComboboxSelected>>",self.draw)
+        from .position_view import open_positions
+        self.compare = ttk.Button(bar,text="仓位对照",width=9,
+            command=lambda:open_positions(self,self.result["仓位追踪"],self.day.get()))
         self.info = tk.StringVar()
         details = tk.Label(self,textvariable=self.info,anchor="w",justify="left",height=2)
         details.pack(fill="x",pady=3)
@@ -301,6 +304,10 @@ class Review(ttk.Frame):
         if getattr(self,"popup",None) is not None and self.popup.winfo_exists():
             self.popup.destroy()
         self.result = result
+        if hasattr(self,"compare"):
+            self.compare.pack_forget()
+            if "仓位追踪" in result and not result["仓位追踪"].empty:
+                self.compare.pack(side="left",padx=3)
         self.curves, fills = review
         self.fills = positions(fills)
         self.notes = reasons(result)
@@ -500,8 +507,14 @@ class Review(ttk.Frame):
         for i in np.flatnonzero(np.diff(values))+1:
             coords.extend([(x(i),y(values[i-1])),(x(i),y(values[i]))])
         coords.append((x(len(values)-1),y(values[-1])))
-        self.canvas.create_polygon((x(0),y(0)),*coords,(x(len(values)-1),y(0)),fill="#dcf1ef",outline="")
+        self.canvas.create_polygon((x(0),y(0)),*coords,(x(len(values)-1),y(0)),fill="#d7f2eb",outline="")
         self.canvas.create_line(*coords,fill="#007c78",width=2)
+        changes = np.flatnonzero(np.diff(values))+1
+        if len(changes)<self.canvas.winfo_width()//16:
+            for i in changes:
+                u,v = x(i),y(values[i])
+                color = "#007c78" if values[i]>values[i-1] else "#cc523b"
+                self.canvas.create_oval(u-4,v-4,u+4,v+4,fill=color,outline="white")
 
     def draw_profit(self,x,panel,height):
         c = self.canvas

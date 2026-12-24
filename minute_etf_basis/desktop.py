@@ -44,41 +44,53 @@ class App:
         self.running = self.closing = False
         self.last_output = None
         root.title("ETF 与期指分钟基差")
-        root.geometry("1000x740")
+        root.geometry(f"{min(1280,root.winfo_screenwidth()-32)}x{min(850,root.winfo_screenheight()-90)}")
         root.minsize(840, 630)
         root.configure(bg=BG)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.style()
-        header = tk.Frame(root, bg="#122c46", padx=23, pady=15)
+        header = tk.Frame(root, bg="#122c46", padx=17, pady=8)
         header.pack(fill="x")
-        tk.Label(header, text="ETF 与期指分钟基差", font=(FONT, 19, "bold"),
-                 bg="#122c46", fg=WHITE).pack(anchor="w")
-        tabs = ttk.Notebook(root)
-        tabs.pack(fill="both", expand=True, padx=18, pady=14)
+        tk.Label(header, text="ETF 与期指分钟基差", font=(FONT, 15, "bold"),
+                 bg="#122c46", fg=WHITE).pack(side="left")
+        from .navigation import Navigation,DataView
+        from .lab.pair_ui import Quick,Components
+        self.section = tk.StringVar()
+        tk.Label(header,textvariable=self.section,bg="#122c46",fg="#92ded9",font=(FONT,12)).pack(side="left",padx=24)
+        tabs = Navigation(root,self.section)
+        tabs.pack(fill="both",expand=True)
+        tabs.group("准 备")
         work = ttk.Frame(tabs, padding=15, style="Panel.TFrame")
         tabs.add(work, text="下载与处理")
         self.chart = BasisChart(tabs, lambda: self.directory.get())
-        tabs.add(self.chart, text="基差走势")
         def directory():
             return self.directory.get()
 
         from .lab.workbench import Workbench
         self.workbench = Workbench(tabs,directory)
+        tabs.add(DataView(tabs,directory),text="数据预览")
+        tabs.add(self.chart,text="基差走势")
+        self.quick = Quick(tabs,directory)
+        self.quick.research = self.workbench
+        tabs.add(self.quick,text="策略回测")
+        tabs.group("研 究")
+        tabs.add(Components(tabs,directory,"signal",self.quick),text="信号策略")
+        tabs.add(Components(tabs,directory,"trading",self.quick),text="交易策略")
         tabs.add(self.workbench,text="策略工作台")
         backtest = BacktestPanel(tabs, directory)
         trade = TradePanel(tabs, directory, backtest)
-        tabs.add(InitialPanel(tabs, directory, trade, backtest), text="初步信号")
-        tabs.add(trade, text="交易信号")
-        tabs.add(backtest, text="回测")
+        tabs.add(InitialPanel(tabs, directory, trade, backtest), text="初步信号",tool=True)
+        tabs.add(trade, text="交易信号",tool=True)
+        tabs.add(backtest, text="回测",tool=True)
         self.build_work(work)
         self.lab = Lab(tabs, directory, self.settings, backtest)
-        self.workbench.link = self.lab
+        self.quick.link = self.workbench.link = self.lab
         self.lab.studio.workbench = self.workbench
         tabs.add(self.lab, text="AI 研究")
         tabs.add(self.lab.library, text="策略库")
-        tabs.add(Access(tabs), text="交易接入")
+        tabs.add(Access(tabs), text="交易接入",tool=True)
         settings_tabs = ttk.Notebook(tabs)
-        tabs.add(settings_tabs, text="设置")
+        tabs.add(settings_tabs, text="设置",tool=True)
         accounts = ttk.Frame(settings_tabs, padding=12, style="Panel.TFrame")
         settings_tabs.add(accounts, text="行情账号")
         settings_tabs.add(self.lab.credentials(settings_tabs), text="模型密钥")
@@ -400,7 +412,7 @@ class App:
         messagebox.showerror("操作中止", f"{kind.__name__}，请在设置中查看运行日志与诊断。")
 
     def close(self):
-        if self.workbench.busy:
+        if self.workbench.busy or self.quick.busy:
             self.status.set("策略正在回测，请等保存完成后关闭。")
             return
         if self.workbench.dirty() and not messagebox.askyesno("策略未保存","放弃策略工作台中未保存的源码并退出？",parent=self.root):

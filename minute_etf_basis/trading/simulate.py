@@ -13,6 +13,7 @@ from ..liquidity import history_start, volume_profile
 from ..research import read_minutes
 from ..signals import COLUMNS, TIMES, normalize_signals
 from ..strategy import restrictions, session_calendar, force_minute
+from .feedback import Feedback, working
 from .portfolio import Inventory, clean, next_stage, plan
 
 
@@ -72,6 +73,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
     cfg = replace(settings or Settings(), share_unit=100, quota=p.initial_cash, roll_mode=p.roll,
                   open_cutoff=p.open_end)
     book = Book(cfg)
+    feedback = Feedback() if getattr(signal_source,'paired',False) else None
     if prepared is None:
         front, calendar, raw = history(root, product, first, last, p.volume_days)
         sessions = market_days(root, [product], first, last)
@@ -155,8 +157,11 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             records = by_time.get((day, t), [])
             if signal_source is not None and t:
                 if hasattr(signal_source, "account"):
-                    signal_source.account(available=max(0,base+opening_net-sold), stock=base+net,
-                                          pending=tuple((o.size-o.filled) for o in active if not o.cancelled_at))
+                    available = max(0,base+opening_net-sold)
+                    extra = feedback.snapshot(book,etf,day,t,cfg,base,available,lots,fills,forced,goal) if feedback else {}
+                    signal_source.account(available=available,stock=base+net,
+                        pending=tuple(o.size-o.filled for o in active
+                                      if (working(o,t,cfg) if feedback else not o.cancelled_at)),**extra)
                 records = signal_source(day, i, lots.copy(), [dict(f) for f in fills])
                 generated.extend(dict(日期=day, 时间=t, ETF=etf, **r) for r in records)
             if long_only and any(r.get("信号",0) < 0 for r in records):
@@ -179,8 +184,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                     reached = goal is None or lots == {k:v for k,v in goal.items() if v}
                     if key and previous_key == key and reached:
                         confirmed = key
-            pending = [o for o in active if not o.cancelled_at and o.filled < o.size and
-                       (t < o.end or cfg.fast and t < o.fast_end)]
+            pending = [o for o in active if working(o,t,cfg)]
             if active and pd.notna(index) and pd.notna(price) and price > 0:
                 for o in active:
                     if o.side.endswith("开") and o.filled and not repairing:
@@ -214,12 +218,14 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             if confirmed and not forced:
                 active = []
                 return
-            repair = bool(active and not repairing and any(o.filled < o.size for o in active)
+            repair = bool(active and not (feedback and changed) and not repairing and any(o.filled < o.size for o in active)
                           and any(o.filled for o in active) and not forced)
             active = []
             if not forced and not repair and not events:
                 return
             if not repair and opportunity.busy(t, cfg.instant):
+                if feedback and t and signal_source.strategy.log:
+                    signal_source.strategy.log[-1]["执行"] = "等待下一机会窗口"
                 return
             prior = {c: sum(q for d, q, _ in book.lots[c, 1 if n > 0 else -1] if d < day) for c, n in lots.items()}
             pos = Inventory(base, base+net, lots, 0 if intraday else traded,
@@ -235,6 +241,12 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 result = plan(p, pos, events, allowed=permissions(events, mapping), goal=goal, **args)
             original = result
             result = opportunity.limit(result, price)
+            if feedback and t:
+                feedback.reason = result.reason
+                task = signal_source.strategy
+                task.planned(result.reason,result.rows)
+                if not result.rows and events and result.reason!="无需调整或不足一手":
+                    feedback.rejected(day,t,events[0]["code"],result.reason,task.task.id)
             if mode == "成交确认" and not forced and not repair and original.rows:
                 if p.opportunity_minutes and goal is None:
                     goal, goal_key = lots.copy(), key
@@ -262,6 +274,8 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 audit[-1]["指令组"] = ",".join(str(g).zfill(3) for g in frame.交易组.unique())
                 next_batches = opportunity.schedule(frame, mapping, cfg)
                 active = [o for batch in next_batches for o in batch]
+                if feedback:
+                    feedback.submit(active,t or "开盘前",signal_source.strategy.task.id if t and not forced else 0)
                 if not repair:
                     ticket = events
                 repairing = repair
@@ -276,7 +290,14 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             raise ValueError("无有效底仓价格")
         if intraday or signal_source:
             tail = settle()
-            if signal_source is not None and tail:
+            if feedback:
+                lots = {c:book.net(c) for c in stages if book.net(c)}
+                available = max(0,base+opening_net-sold)
+                extra = feedback.snapshot(book,etf,day,TIMES[-1],cfg,base,available,lots,tail,False,goal,closing=True)
+                signal_source.account(available=available,stock=base+book.net(etf),pending=(),**extra)
+                if tail or extra["orders"].events:
+                    signal_source.receive(signal_source.context(day,len(TIMES)-1,lots),tail,True)
+            elif signal_source is not None and tail:
                 signal_source.settle(day, [dict(f) for f in tail])
         orders.extend(o.record() for b in batches for o in b)
         for code, (_, _, stage) in stages.items():

@@ -178,8 +178,19 @@ def comparison(current,previous):
 def backtest_file(file, *, product="IF", mode="窗口日内", params=None, scope="开发段",
                   first="", last="", root=None, progress=lambda _:None):
     """Run a trusted local strategy and return (snapshot directory, result tables)."""
-    from ..app_settings import Settings,DEFAULT_OUTPUT,output_directory
     spec = inspect(source_file(file))
+    return _backtest(spec,product,mode,params,scope,first,last,root,progress)
+
+
+def backtest_pair(signal,trading, *, product="IF",mode="窗口日内",params=None,scope="开发段",
+                  first="",last="",root=None,progress=lambda _:None):
+    from .pairs import compose
+    spec = inspect(compose(source_file(signal),source_file(trading)))
+    return _backtest(spec,product,mode,params,scope,first,last,root,progress)
+
+
+def _backtest(spec,product,mode,params,scope,first,last,root,progress):
+    from ..app_settings import Settings,DEFAULT_OUTPUT,output_directory
     root = output_directory(root or Settings().data.get("output_directory") or str(DEFAULT_OUTPUT))
     with api.wb._writer_lock(api.local_path(api.carry3.lab.folder(root)/"workbuddy")):
         path,(out,_) = run(root,spec,params or {},product,mode,scope,first,last,progress)
