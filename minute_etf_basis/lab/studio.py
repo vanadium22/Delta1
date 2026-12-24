@@ -475,12 +475,16 @@ def restore(path):
             raise ValueError("无效快照表名")
         lines = local_path(path/(k+".jsonl")).read_text(encoding="utf8").splitlines()
         out[k] = pd.DataFrame.from_records((json.loads(x) for x in lines if x),columns=columns)
+    return out,restore_review(path)
+
+
+def restore_review(path):
     fills = pd.read_parquet(local_path(path/"future_fills.parquet"))
     curves = {}
     curve_path = local_path(path/"curves.parquet")
     if curve_path.exists():
         curves = {code:part.droplevel(0) for code,part in pd.read_parquet(curve_path).groupby(level=0)}
-    return out,(curves,fills)
+    return curves,fills
 
 
 def main():

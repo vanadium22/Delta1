@@ -259,6 +259,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
                 elif lots:
                     closing.update(lots)
                 frame = result.orders()
+                audit[-1]["指令组"] = ",".join(str(g).zfill(3) for g in frame.交易组.unique())
                 next_batches = opportunity.schedule(frame, mapping, cfg)
                 active = [o for batch in next_batches for o in batch]
                 if not repair:

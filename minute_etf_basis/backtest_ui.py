@@ -7,6 +7,7 @@ from tkinter import ttk, filedialog
 import pandas as pd
 
 from . import dividends, trade_review
+from .equity_view import Equity
 from .backtest import Settings, export_results, run_backtest
 from .basis import PRODUCTS
 from .strategy import TRIGGERS, BatchStrategy, Strategy, run_intents
@@ -94,9 +95,8 @@ class BacktestPanel(Panel):
         self.button("查看开平与收益",lambda:self.nav.selection_set("基差图"),bar=switch)
         for title,key in (("收益曲线","净值"),("开平仓配对","开平基差")):
             self.button(title,lambda k=key:self.nav.selection_set(k),bar=self.pages["基差图"].bar)
-        self.canvas = tk.Canvas(plot, background="white", height=320, highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", self.draw)
+        self.equity = Equity(plot,self.open_day)
+        self.equity.pack(fill="both",expand=True)
         self.stats_view = table(self.pages["绩效"])
         self.grid_page = ttk.Frame(self.body)
         self.trace_bar = ttk.Frame(self.grid_page)
@@ -117,7 +117,7 @@ class BacktestPanel(Panel):
         if self.result:
             self.result = {}
             self.summary.set("")
-            self.canvas.delete("all")
+            self.equity.load(None)
             self.navigation()
             self.enable()
             self.notice.set("参数已更改，请重新运行。")
@@ -422,7 +422,7 @@ class BacktestPanel(Panel):
         stats = result["绩效"].iloc[0]
         self.summary.set("    ".join(f"{k.replace('额度', '底仓').replace('实际', '峰值占用')} {display(k, stats[k])}" for k in
                          ("净损益", "额度年化收益率", "实际年化收益率", "额度最大回撤", "实际最大回撤", "周期胜率")))
-        self.draw()
+        self.equity.load(result)
         self.navigation()
         self.enable()
         warning = ""
@@ -455,33 +455,13 @@ class BacktestPanel(Panel):
             self.notice.set(str(exc))
 
     def draw(self, event=None):
-        c = self.canvas
-        c.delete("all")
-        data = self.result.get("每日")
-        if data is None or c.winfo_width() < 150 or c.winfo_height() < 100:
-            return
-        right, bottom = c.winfo_width()-30, c.winfo_height()-34
-        from .utilization import draw_usage, usage_stats
-        pos = self.result.get("组合")
-        if pos is not None and bottom>140:
-            seq = usage_stats(pos).get("份额使用序列",[])
-            lower = bottom
-            bottom = int(bottom*.60)
-            draw_usage(c,[(92,right-92,seq)],92,right,bottom+44,lower)
-        lines = [("额度净值", "#1763aa"), ("实际净值", "#bd6323")]
-        if "基准净值" in data:
-            lines.append(("基准净值", "#803aa7"))
-        values = [1.] + [v for k, _ in lines for v in data[k]]
-        low, high = min(values), max(values)
-        span = high-low or .001
-        for i in range(5):
-            y = bottom-(bottom-34)*i/4
-            c.create_line(92, y, right, y, fill="#d9e3eb")
-            c.create_text(86, y, text=f"{low+span*i/4:.6f}", anchor="e")
-        for i, (key, color) in enumerate(lines):
-            c.create_text(100+i*130, 14, text=key.replace("额度", "底仓").replace("实际", "峰值占用").replace("基准净值","03 贴水基准"), fill=color, anchor="w")
-            coords = [(92+(right-92)*j/len(data), bottom-(v-low)/span*(bottom-34))
-                      for j, v in enumerate([1., *data[key]])]
-            c.create_line(*coords, fill=color, width=2, dash=(6, 3) if i else ())
-        c.create_text(92, bottom+17, text="起点 1", anchor="w")
-        c.create_text(right, bottom+17, text=data.日期.iloc[-1], anchor="e")
+        self.equity.load(self.result)
+
+    def open_day(self,day):
+        view = self.pages["基差图"]
+        view.code.set("全历史")
+        view.select_code()
+        view.day.set(day)
+        view.reset_view()
+        self.nav.selection_set("基差图")
+        self.nav.see("基差图")

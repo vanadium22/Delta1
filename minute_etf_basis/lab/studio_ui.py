@@ -72,6 +72,7 @@ class Studio(Panel):
         ttk.Entry(row,textvariable=self.filter,width=18).pack(side="left",padx=4)
         ttk.Label(row,text="Ctrl 多选，双击看源码。").pack(side="left")
         self.button("研究轮次",self.history)
+        self.button("编辑回测",self.to_workbench)
         self.button("四指数回放",self.full,bar=row)
         self.button("补算所选版本",lambda:self.full(True),bar=row)
         self.button("选中待补源码",self.pending,bar=row)
@@ -395,6 +396,23 @@ class Studio(Panel):
                     self.notice.set(warning)
             self.after_idle(show)
         self.start(task,done)
+
+    def to_workbench(self):
+        if not self.spec or self.spec.output!="target":
+            raise ValueError("请选择一个目标仓位策略")
+        page = self.workbench
+        if page.busy:
+            raise ValueError("工作台正在回测")
+        page.master.select(page)
+        if page.replace_text(self.spec.source,self.path):
+            for k,var in self.fields.items():
+                page.fields[k].set(var.get())
+            page.product.set(page.products([self.product.get()])[0])
+            if self.mode.get() in evaluation.MODES:
+                page.mode.set(self.mode.get())
+            page.scope.set("开发段")
+            page.dates()
+            page.run_settings()
 
     def pending(self):
         if not self.pending_ids:

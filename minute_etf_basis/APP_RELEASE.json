@@ -1,6 +1,7 @@
 {
   "module": "minute_etf_basis",
-  "release_date": "2026-12-22",
+  "release_date": "2026-12-24",
+  "manual_research": {"panel":"策略工作台","api":"minute_etf_basis.lab.manual.backtest_file","default_scope":"开发段","default_mode":"窗口日内"},
   "ufx_portable": {"version": "0.2.0", "target": "Windows 10/11 x64", "live": false},
   "ufx_offline": {"version": "0.1", "launcher": "start_ufx_check.cmd", "live": false},
   "human_evaluation": {"products":["IH","IF","IC","IM"],"modes":["窗口日内","理想日内"],"output":"studio_v1/human","trade_review":true},

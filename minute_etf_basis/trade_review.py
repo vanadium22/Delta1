@@ -132,6 +132,36 @@ def envelope(indices, values, scale):
     return np.unique(np.r_[indices[0], series.idxmin(), series.idxmax(), indices[-1]])
 
 
+def positions(fills):
+    """Gross futures lots after each fill, preserving exchange order within a minute."""
+    rows = fills.copy()
+    delta = rows.数量.where(rows.方向.str.endswith("开"),-rows.数量).astype("int64")
+    rows["余仓"] = delta.groupby(rows.实际标的,sort=False).cumsum()
+    rows["动作"] = np.where(delta.gt(0),np.where(rows.余仓.eq(delta),"开仓","加仓"),
+                          np.where(rows.余仓.eq(0),"平仓","减仓"))
+    return rows
+
+
+def reasons(result):
+    audit = result.get("决策")
+    if audit is None or "交易组" not in audit:
+        return {}
+    by_order = {}
+    for row in audit.dropna(subset=["交易组"]).itertuples():
+        if not str(row.交易组).strip():
+            continue
+        groups = getattr(row,"指令组",None)
+        keys = groups.split(",") if isinstance(groups,str) else [f"{int(row.交易组):03}"]
+        for key in keys:
+            by_order[row.日期,key] = (row.时间,row.处理)
+    trace = result.get("策略判断")
+    notes = {}
+    if trace is not None and "原因" in trace:
+        active = trace.loc[trace.合约.ne(""),["日期","时间","原因"]]
+        notes = {(d,t):reason for d,t,reason in active.itertuples(index=False,name=None)}
+    return {key:f"{t} · {notes.get((key[0],t),'')} {why}" for key,(t,why) in by_order.items()}
+
+
 class Review(ttk.Frame):
     def __init__(self,parent, expanded=False):
         super().__init__(parent)
@@ -240,15 +270,40 @@ class Review(ttk.Frame):
         self.left = min(len(self.timeline())-self.span,max(0,left+offset))
         self.redraw_later()
 
-    def end_drag(self,*_):
+    def end_drag(self,event=None):
+        if event is not None and self.scale and (not self.drag or abs(event.x-self.drag[0])<4):
+            self.inspect_fill(event)
         self.drag = None
         self.canvas.configure(cursor="")
 
+    def inspect_fill(self,event):
+        near = [(abs(a-event.x)+abs(b-event.y),i,code,text)
+                for a,b,i,code,text in self.markers if abs(event.x-a)<8 and abs(event.y-b)<14]
+        if not near:
+            return
+        _,i,code,text = min(near)
+        stamp = self.times[i]
+        rows = self.fills.loc[self.fills.时刻.eq(stamp)]
+        if code:
+            rows = rows.loc[rows.实际标的.eq(code)]
+        lines = [str(stamp)[:16]+"  "+code,text,"该分钟实际成交"]
+        for r in rows.itertuples():
+            key = (r.日期,str(r.交易组).zfill(3))
+            lines.append(f"{r.实际标的}  {r.动作} {r.方向}  {r.数量} 手  成交价 {r.成交价:.2f}  余仓 {r.余仓} 手")
+            lines.append("指令组 "+key[1]+"    "+self.notes.get(key,"此记录未保存对应判断"))
+        from tkinter import messagebox
+        messagebox.showinfo("成交与决策", "\n".join(lines),parent=self)
+
     def load(self, result, review):
+        if getattr(self,"pending_draw",None) is not None:
+            self.after_cancel(self.pending_draw)
+            self.pending_draw = None
         if getattr(self,"popup",None) is not None and self.popup.winfo_exists():
             self.popup.destroy()
         self.result = result
-        self.curves, self.fills = review
+        self.curves, fills = review
+        self.fills = positions(fills)
+        self.notes = reasons(result)
         self.daily = result["每日"].set_index("日期")
         self.quota = self.daily.额度本金.iloc[0]
         self.cycles = result["周期"]
@@ -274,6 +329,9 @@ class Review(ttk.Frame):
         offsets = pd.to_timedelta([t+":00" for t in TIMES]).to_numpy()
         grid = pd.to_datetime(days).to_numpy()[:,None]+offsets
         self.grid_time = pd.DatetimeIndex(grid.ravel()).tz_localize(zone)
+        selected = self.fills.loc[self.fills.实际标的.isin(self.parts)]
+        delta = selected.数量.where(selected.方向.str.endswith("开"),-selected.数量).astype("int64")
+        self.lots = delta.groupby(selected.时刻).sum().reindex(self.grid_time,fill_value=0).cumsum()
         self.by_close = defaultdict(list)
         for pair in self.pairs.itertuples():
             if pair.平仓时间 != "未平" and pair.实际合约 in self.parts:
@@ -289,6 +347,8 @@ class Review(ttk.Frame):
             return
         width, height = c.winfo_width()-25, c.winfo_height()-25
         if width<240 or height<180:
+            if width>100 and height>10:
+                c.create_text(width/2,height/2,text="图表空间较小，请点左上角「放大查看」",fill="#546b80",width=width-15)
             return
         times = self.timeline()
         if self.span:
@@ -297,6 +357,7 @@ class Review(ttk.Frame):
             return
         self.times = times
         self.scale = (width-78)/max(1,len(times)-1)
+        self.held = self.lots.reindex(times).to_numpy()
         x = lambda i: 78+i*self.scale
         mode = self.mode.get()
         self.paths = []
@@ -306,7 +367,7 @@ class Review(ttk.Frame):
                 self.paths.append((code,times.get_indexer(s.index),s.to_numpy(dtype=float)))
         annual = mode and self.ranks is not None
         rank = self.ranks.reindex(times.tz_localize(None)) if annual else None
-        label = ("年化基差 %" if mode else "绝对基差 点")+"    ▲ 开仓    ▼ 平仓"
+        label = ("年化基差 %" if mode else "绝对基差 点")+"    ▲ 开仓    ● 加仓    ◆ 减仓    ▼ 平仓"
         guides = []
         if annual:
             label += "    虚线为开平阈值"
@@ -315,9 +376,10 @@ class Review(ttk.Frame):
             if self.basis=="etf":
                 label += "    灰线为 ETF 信号"
                 guides.append((rank["年化%"].to_numpy(dtype=float),"#818b99"))
-        self.info.set(f"{times[0]:%Y-%m-%d %H:%M} 至 {times[-1]:%Y-%m-%d %H:%M}    ·    滚轮缩放    拖动平移    双击复位    悬停看明细")
+        self.info.set(f"{times[0]:%Y-%m-%d %H:%M} 至 {times[-1]:%Y-%m-%d %H:%M}    ·    滚轮缩放    拖动平移    双击复位    点击标记查成交判断")
         def panel(title, values, top, bottom):
-            c.create_text(12,top+9,text=title,anchor="w",fill="#233e59")
+            c.create_rectangle(0,top,width+24,top+19,fill="#edf3f9",outline="")
+            c.create_text(12,top+9,text=title,anchor="w",fill="#193854",font=("Microsoft YaHei UI",9,"bold"))
             top += 26
             a = np.asarray(values,dtype=float)
             valid = a[np.isfinite(a)]
@@ -351,14 +413,18 @@ class Review(ttk.Frame):
         for j,(code,ix,a) in enumerate(self.paths):
             if self.ranks is not None and ix[0]>0:
                 c.create_line(x(ix[0]),26,x(ix[0]),height*.43,fill="#becbd7",dash=(2,4))
-            line(ix,a,y,("#365f98","#6887b3","#58759a")[j%3])
+            line(ix,a,y,("#2468b6","#7661a8","#438898")[j%3])
+        if height>=320:
+            self.position_step(x,panel,height)
+        elif width>660:
+            c.create_text(width-4,9,text="放大查看持仓阶梯",anchor="e",fill="#546b80")
         self.draw_profit(x,panel,height)
         # Merge fills only within a few screen pixels. Single-day views
         # keep the original minutes and weighted prices.
         visible = self.fills.loc[self.fills.实际标的.isin(self.parts) &
                                  self.fills.时刻.isin(times)].copy()
         visible["像素组"] = times.get_indexer(visible.时刻)//max(1,int(6/self.scale))
-        for (code,_,side),g in visible.groupby(["实际标的","像素组","方向"]):
+        for (code,_,side,action),g in visible.groupby(["实际标的","像素组","方向","动作"]):
             t = g.时刻.iloc[-1]
             if code not in self.parts or t not in times:
                 continue
@@ -368,8 +434,14 @@ class Review(ttk.Frame):
                 continue
             a,b = x(i),y(v)
             d = 1 if side.endswith("开") else -1
-            c.create_polygon(a,b,a-4,b+8*d,a+4,b+8*d,fill="#008374" if d==1 else "#cf641e")
-            desc = f"{side} {g.数量.sum()} 手 · 均价 {np.average(g.成交价,weights=g.数量):.2f}"
+            mid = b+5*d
+            if action=="加仓":
+                c.create_oval(a-4,mid-4,a+4,mid+4,fill="#2463bb",outline="white")
+            elif action=="减仓":
+                c.create_polygon(a,mid-5,a+5,mid,a,mid+5,a-5,mid,fill="#dd8b0b",outline="white")
+            else:
+                c.create_polygon(a,b,a-6,b+10*d,a+6,b+10*d,fill="#008374" if d==1 else "#bc483b",outline="white")
+            desc = f"{action} {side} {g.数量.sum()} 手 · 均价 {np.average(g.成交价,weights=g.数量):.2f}"
             if g.时刻.nunique()>1:
                 desc = f"{str(g.时刻.iloc[0])[:16]} 起合计 " + desc
             rows = [row for stamp in g.时刻.unique()
@@ -391,7 +463,18 @@ class Review(ttk.Frame):
             title = f"当日收盘累计    策略 {gains.iloc[0,0]:+.3f}%"
             if base and pd.notna(gains.iloc[0,1]):
                 title += f"    03 基准 {gains.iloc[0,1]:+.3f}%"
-        y = panel(title,gains.to_numpy(),height*.70,height)
+        show_dd = height>=500 and "额度回撤" in self.nav and len(closes)>1
+        y = panel(title,gains.to_numpy(),height*(.78 if height>=320 else .70),height*.89 if show_dd else height)
+        if show_dd:
+            dd = -100*self.nav.额度回撤.to_numpy()
+            if times[-1].strftime("%H:%M") != TIMES[-1]:
+                dd = dd[:-1]
+            y_dd = panel("底仓回撤 %",np.r_[0,dd],height*.90,height)
+            if len(dd):
+                points = [(x(closes[j]),y_dd(v)) for j,v in enumerate(dd)]
+                c.create_polygon((points[0][0],y_dd(0)),*points,(points[-1][0],y_dd(0)),fill="#fae3de",outline="")
+                if len(dd)>1:
+                    c.create_line(*points,fill="#b64b3a",width=1.6)
         for k,color in reversed(list(zip(cols,["#087b78","#cd902d"]))):
             a = gains[k].to_numpy()
             if times[-1].strftime("%H:%M") != TIMES[-1]:
@@ -409,6 +492,16 @@ class Review(ttk.Frame):
         for i in ticks:
             c.create_text(x(i),height+13,text=times[i].strftime(fmt),
                           anchor="w" if i==0 else "e" if i==len(times)-1 else "center",fill="#52677b")
+
+    def position_step(self,x,panel,height):
+        values = self.held
+        y = panel("期货持仓 · 手  /  多空合计",np.r_[0,values],height*.44,height*.575)
+        coords = [(x(0),y(values[0]))]
+        for i in np.flatnonzero(np.diff(values))+1:
+            coords.extend([(x(i),y(values[i-1])),(x(i),y(values[i]))])
+        coords.append((x(len(values)-1),y(values[-1])))
+        self.canvas.create_polygon((x(0),y(0)),*coords,(x(len(values)-1),y(0)),fill="#dcf1ef",outline="")
+        self.canvas.create_line(*coords,fill="#007c78",width=2)
 
     def draw_profit(self,x,panel,height):
         c = self.canvas
@@ -429,11 +522,12 @@ class Review(ttk.Frame):
             if t in times:
                 visible.append((times.get_loc(t),code,pnl,label))
         title = "期货净损益 元 · 按平仓分钟汇总" if single else "组合净损益 元 · 完整开平周期"
-        y = panel(title,[0]+[r[2] for r in visible],height*.44,height*.69)
+        top,bottom = (.59,.77) if height>=320 else (.44,.69)
+        y = panel(title,[0]+[r[2] for r in visible],height*top,height*bottom)
         zero = y(0)
         c.create_line(78,zero,x(len(times)-1),zero,fill="#abbccc")
         if not visible:
-            c.create_text(95,height*.57+10,text="本段暂无平仓记录" if single else "本段暂无完整周期",
+            c.create_text(95,height*(top+bottom)/2+10,text="本段暂无平仓记录" if single else "本段暂无完整周期",
                           fill="#687e91",anchor="w")
         last = -100
         for i,code,pnl,label in sorted(visible):
@@ -461,7 +555,7 @@ class Review(ttk.Frame):
         x = 78+i*self.scale
         c.create_line(x,0,x,c.winfo_height()-24,fill="#8598a9",dash=(3,3),tags="cursor")
         t = self.times[i]
-        parts = [str(t)[:16]]
+        parts = [str(t)[:16],f"期货 {self.held[i]:g} 手"]
         for symbol,frame in self.parts.items():
             if (not code or code==symbol) and t in frame.index:
                 v,w = frame.loc[t]
@@ -479,6 +573,8 @@ class Review(ttk.Frame):
                 parts.append(f"{'ETF' if self.basis=='etf' else '指数'} 分位 {row['当前分位%']:.1f}%   开 {row.开仓线:.2f}% / 平 {row.平仓线:.2f}%")
         nav = self.nav.loc[str(t)[:10]]
         parts.append(f"日终累计 {nav.额度净值-1:+.3%}")
+        if "额度回撤" in nav:
+            parts.append(f"日终回撤 {-nav.额度回撤:.2%}")
         if pd.notna(nav.get("基准净值")):
             parts.append(f"基准 {nav.基准净值-1:+.3%}")
         self.info.set("    ".join(parts))

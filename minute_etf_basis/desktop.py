@@ -62,6 +62,9 @@ class App:
         def directory():
             return self.directory.get()
 
+        from .lab.workbench import Workbench
+        self.workbench = Workbench(tabs,directory)
+        tabs.add(self.workbench,text="策略工作台")
         backtest = BacktestPanel(tabs, directory)
         trade = TradePanel(tabs, directory, backtest)
         tabs.add(InitialPanel(tabs, directory, trade, backtest), text="初步信号")
@@ -69,6 +72,8 @@ class App:
         tabs.add(backtest, text="回测")
         self.build_work(work)
         self.lab = Lab(tabs, directory, self.settings, backtest)
+        self.workbench.link = self.lab
+        self.lab.studio.workbench = self.workbench
         tabs.add(self.lab, text="AI 研究")
         tabs.add(self.lab.library, text="策略库")
         tabs.add(Access(tabs), text="交易接入")
@@ -94,7 +99,7 @@ class App:
         style.theme_use("clam")
         style.configure(".", font=(FONT, 10), foreground=INK)
         style.configure("TNotebook", background=BG, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(17, 8), background=BG)
+        style.configure("TNotebook.Tab", padding=(9, 7), background=BG)
         style.map("TNotebook.Tab", background=[("selected", WHITE)],
                   foreground=[("selected", ACCENT)])
         style.configure("Panel.TFrame", background=WHITE)
@@ -395,6 +400,11 @@ class App:
         messagebox.showerror("操作中止", f"{kind.__name__}，请在设置中查看运行日志与诊断。")
 
     def close(self):
+        if self.workbench.busy:
+            self.status.set("策略正在回测，请等保存完成后关闭。")
+            return
+        if self.workbench.dirty() and not messagebox.askyesno("策略未保存","放弃策略工作台中未保存的源码并退出？",parent=self.root):
+            return
         if self.lab.running:
             self.lab.stop.set()
             self.status.set("正在等待当前研究请求或交易日结束并保存进度。")
