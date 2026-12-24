@@ -16,6 +16,8 @@ print(result.path, result.tables["绩效"])
 print(result.tables["仓位追踪"].tail())
 ```
 
+另有两个固定规则示例。传 `far_discount` 持有贴水远季，传 `annual_pick` 在空仓时选剩余至少 15 日、年化贴水最深的合约，持有到收敛或禁开。两者均持续输出强度 1，使用 90 日统一预热。比较不同预热长度的策略时由人工指定相同日期，不能直接比较起止日不同的开发段。
+
 内置策略名有 dual_basis、convergence、ladder、curve、core、regime、confirmation、carry、dual_template。它们复用迁移信号的通用默认值。自写策略传 signal 下的文件名（如 my_v1.py），自写交易策略传 trading 下的文件名，前端选「自定义组合」。默认使用应用行情目录，可传 root 指定授权目录。默认 scope="开发段"。人工可选 "全部历史" 或 "自选日期" 并传 first、last（YYYY-MM-DD）。人工结果不能交给 AI 选模或调参。
 
 策略只读当前可用的 ctx 和历史，输出 Open(实际合约,原因,强度)、Reduce(合约,原因)、Close(合约,原因) 或 Hold(原因)。Open 表示希望建仓或调整，强度须大于 0 且不超过 1，省略就是 1。连续发出表示条件持续。二元信号不能区分强弱，后三种方法可能与固定仓位效果相同。交易策略返回目标仓位，由引擎按底仓份额、整手约束、可用库存和成交规则模拟。
