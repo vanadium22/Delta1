@@ -67,12 +67,12 @@ def intent_key(events):
                   r.get("交易意图"),r.get("范围"),r.get("档位")) for r in events)
 
 
-def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None, intraday=False, long_only=False, signal_source=None):
+def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None, intraday=False, long_only=False, signal_source=None, cash_events=None):
     product, first = data.期货.iloc[0][:2], data.日期.iloc[0]
     etf = PRODUCTS[product][1][:6]
     cfg = replace(settings or Settings(), share_unit=100, quota=p.initial_cash, roll_mode=p.roll,
                   open_cutoff=p.open_end)
-    book = Book(cfg)
+    book = Book(cfg,cash_events) if cash_events is not None else Book(cfg)
     feedback = Feedback() if getattr(signal_source,'paired',False) else None
     if prepared is None:
         front, calendar, raw = history(root, product, first, last, p.volume_days)
@@ -218,7 +218,7 @@ def simulate(root, data, last, p, settings=None, progress=None, *, prepared=None
             if confirmed and not forced:
                 active = []
                 return
-            repair = bool(active and not (feedback and changed) and not repairing and any(o.filled < o.size for o in active)
+            repair = bool(active and not (feedback and not signal_source.strategy.renew_each_bar and changed) and not repairing and any(o.filled < o.size for o in active)
                           and any(o.filled for o in active) and not forced)
             active = []
             if not forced and not repair and not events:

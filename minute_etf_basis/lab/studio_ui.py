@@ -280,7 +280,8 @@ class Studio(Panel):
                 if (base/"analysis.md").is_file():
                     lines.insert(0,api.local_path(base/"analysis.md").read_text(encoding="utf8"))
                 put(self.report,"\n".join(lines)+"\n\n"+json.dumps(dict(执行=env,记录=r),ensure_ascii=False,indent=2))
-                self.notice.set(f"{r['scope']} · {r['first']} — {r['last']} · 再运行默认全历史，沿用快照成交设置")
+                warning = f" · ETF 折算缺失 {len(r['missing_etf_days'])} 日" if r.get("missing_etf_days") else ""
+                self.notice.set(f"{r['scope']} · {r['first']} — {r['last']} · 再运行默认全历史，沿用快照成交设置"+warning)
                 if directions:
                     file = api.local_path(base/"directions.csv")
                     preview = pd.read_csv(file,dtype=str,nrows=2000)
@@ -409,6 +410,9 @@ class Studio(Panel):
                 page.fields[k].set(var.get())
             page.product.set(page.products([self.product.get()])[0])
             if self.mode.get() in evaluation.MODES:
+                page.mode.set(self.mode.get())
+            elif self.mode.get()=="自定义日内" and self.record:
+                page.custom_env = self.env
                 page.mode.set(self.mode.get())
             page.scope.set("开发段")
             page.dates()

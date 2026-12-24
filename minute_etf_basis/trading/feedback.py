@@ -90,7 +90,7 @@ class Feedback:
         positions = {}
         for code in lots.keys() | projected.keys():
             n = lots.get(code,0)
-            entries = book.lots[code,1]
+            entries = book.lots.get((code,1),())
             old = sum(q for d,q,_ in entries if d<day)
             closes = sum(v.remaining for v in active if v.code==code and v.side.endswith("平"))
             positions[code] = SimpleNamespace(lots=n,prior=old,today=n-old,closable=max(0,n-closes),

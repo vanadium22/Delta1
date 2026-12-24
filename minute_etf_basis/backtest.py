@@ -21,7 +21,8 @@ FILL_COLUMNS = ("日期 分钟 交易组 组键 实际标的 方向 数量 收�
 
 
 class Book:
-    def __init__(self, cfg):
+    def __init__(self, cfg, cash_events=dividends):
+        self.cash_events = cash_events
         self.cfg = cfg
         self.lots = defaultdict(deque)
         self.distributions = []
@@ -118,7 +119,7 @@ class Book:
     def session(self, day, stream, batches, after_minute=None):
         fees, tax, slip = self.fees, self.tax, self.slippage
         dividend = 0.
-        for ex, record, code, rate in dividends.DISTRIBUTIONS:
+        for ex, record, code, rate in self.cash_events.DISTRIBUTIONS:
             if day != ex or not self.daily or code not in stream[TIMES[0]]:
                 continue
             if self.daily[-1]["日期"] != record:
@@ -271,10 +272,11 @@ def results(book, orders, signals):
                           if book.cycles else None)}
     stats["交易日"] = len(daily)
     stats["分红损益"] = daily.分红损益.sum()
-    stats["分红版本"] = dividends.VERSION
-    stats["分红覆盖"] = (dividends.STATUS if not dividends.DISTRIBUTIONS else
-                       "已覆盖" if dividends.FIRST <= daily.日期.iloc[0] <= daily.日期.iloc[-1] <= dividends.LAST
-                       else f"仅覆盖 {dividends.FIRST} 至 {dividends.LAST}，区间外须补核")
+    cash = book.cash_events
+    stats["分红版本"] = cash.VERSION
+    stats["分红覆盖"] = (cash.STATUS if not cash.DISTRIBUTIONS else
+                       "已覆盖" if cash.FIRST <= daily.日期.iloc[0] <= daily.日期.iloc[-1] <= cash.LAST
+                       else f"仅覆盖 {cash.FIRST} 至 {cash.LAST}，区间外须补核")
     for prefix in ("额度", "实际"):
         nav = daily[prefix+"净值"] = (1+daily[prefix+"收益率"]).cumprod()
         drawdown = daily[prefix+"回撤"] = 1-nav/nav.cummax().clip(lower=1)

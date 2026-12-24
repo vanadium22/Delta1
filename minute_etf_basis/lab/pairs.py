@@ -89,7 +89,7 @@ def component(text,role):
     return spec
 
 
-def compose(signal,trading):
+def compose(signal,trading,*,original=None):
     parts = [component(text,role) for text,role in zip((signal,trading),ROLES)]
     a,b = parts
     products = [p for p in api.UNIVERSE if all(p in s.meta["products"] for s in parts)]
@@ -98,9 +98,17 @@ def compose(signal,trading):
     meta = dict(id=f"pair_{a.sha[:12]}_{b.sha[:12]}",name=a.meta["name"]+" × "+b.meta["name"],
                 author=" / ".join(s.meta["author"] for s in parts),
                 version=" / ".join(s.meta["version"] for s in parts),
-                description="；".join(s.meta["description"] for s in parts),
+                description="；".join(s.meta["description"].rstrip("。") for s in parts),
                 products=products,warmup=max(s.meta["warmup"] for s in parts),paired=True)
     fields = {role+"_"+key:field for role,s in zip(ROLES,parts) for key,field in s.params.items()}
+    if original is not None:
+        # A shared algorithm can have different per-index defaults and search grids.
+        keys = [k.split("_",1)[1] for k in fields]
+        if sorted(keys)!=sorted(original.params) or not set(original.meta["products"])<=set(products):
+            raise ValueError("迁移组合参数或品种与原策略不匹配")
+        fields = {k:original.params[name] for k,name in zip(fields,keys)}
+        meta.update(id="migrated_"+original.sha[:20],name=original.meta["name"]+" · 迁移",
+                    original=original.sha,products=original.meta["products"])
     # Nest each module in its own scope. Snapshots never follow mutable paths.
     return (f"META = {meta!r}\nPARAMS = {fields!r}\n"
             "from minute_etf_basis.lab.pairs import Paired\n"
@@ -122,6 +130,7 @@ class Paired(BaseStrategy):
     def __init__(self,params):
         super().__init__(params)
         self.signal,self.trader = [build(t,r,params) for t,r in zip(self.sources,ROLES)]
+        self.renew_each_bar = getattr(self.trader,"renew_each_bar",False)
         self.task = Task()
         self.day = None
         self.bar = -1
@@ -179,14 +188,14 @@ class Paired(BaseStrategy):
                 sig.contract not in ctx.codes or sig.action not in ("开仓","减仓","平仓") or not sig.reason):
             raise ValueError("信号应返回 Open、Reduce、Close 或 Hold，合约必须当日挂牌")
         result = self.trader.on_bar(ctx,sig)
-        if ctx.forced:
+        if ctx.forced and not self.renew_each_bar:
             result = Cancel("系统强平优先")
         old = self.task.target
         if isinstance(result,Cancel):
             self.task = Task(self.task.id)
             self.reached = False
         elif isinstance(result,Target):
-            if result.reduce_by is not None:
+            if result.reduce_by is not None and not self.renew_each_bar:
                 raise ValueError("组合交易策略请返回绝对目标仓位")
             if old is None or (result.contract,result.position)!=(old.contract,old.position):
                 self.task = Task(self.task.id+1,result,self.bar)
@@ -201,6 +210,10 @@ class Paired(BaseStrategy):
                 预计仓位=a.projected_ratio,目标仓位=self.task.target.position if self.task.target else a.position_ratio,
                 合约持仓=str(ctx.lots),预计合约=str(ctx.projected_lots),可卖份=a.free_shares,冻结份=a.frozen_shares,
                 在途笔数=len(ctx.orders.active),决策=result.reason,执行="等待在途" if ctx.orders.active else "无新增指令"))
+        # Legacy signals expire each bar. Let the simulator deduplicate repeated
+        # targets and handle fractional reductions exactly as for standalone files.
+        if self.renew_each_bar:
+            return Hold(result.reason) if isinstance(result,Cancel) else result
         if self.task.unfinished:
             return replace(self.task.target,reason=result.reason)
         return Hold(result.reason)

@@ -1,4 +1,4 @@
-"""Execution-minute index basis and actual-contract FIFO review."""
+"""Execution-minute ETF and index basis and actual-contract FIFO review."""
 from collections import defaultdict, deque
 import tkinter as tk
 from tkinter import ttk
@@ -20,7 +20,7 @@ def prepare(root, result):
     products = futures.实际标的.str[:2].unique() if review is None else [result["初步信号"].期货.iloc[0][:2]]
     for product in products:
         raw = read_minutes(root,product,days.iloc[0],days.iloc[-1],"00" if review is not None else None,
-                           columns=["minute_end","contract","index_basis_points","index_annualized_pct"])
+                           columns=["minute_end","contract","index_basis_points","index_annualized_pct","etf_basis_points","etf_annualized_pct"])
         raw["合约"] = raw.contract.str.removesuffix(".CFE")
         if review is None:
             raw = raw.loc[raw.合约.isin(futures.实际标的.unique())]
@@ -36,7 +36,7 @@ def prepare(root, result):
                 result["分位复核"] = review.merge(actions[["日期","时间","处理"]],how="left",on=["日期","时间"])
         for code, part in raw.groupby("合约"):
             series = part.sort_values("minute_end").set_index("minute_end")
-            curves[code] = series[["index_basis_points","index_annualized_pct"]]
+            curves[code] = series[["index_basis_points","index_annualized_pct","etf_basis_points","etf_annualized_pct"]]
     points = []
     for code, t in zip(futures.实际标的, futures.日期+" "+futures.分钟):
         series = curves[code]
@@ -45,9 +45,15 @@ def prepare(root, result):
     futures["时刻"] = [p[0] for p in points]
     futures["绝对基差点"] = [p[1] for p in points]
     futures["年化基差%"] = [p[2] for p in points]
-    for k in ("绝对基差点","年化基差%"):
+    futures["ETF基差点"] = [p[3] for p in points]
+    futures["ETF年化基差%"] = [p[4] for p in points]
+    # Keep the original keys for old archives and FIFO accounting.
+    futures["指数基差点"] = futures["绝对基差点"]
+    futures["指数年化基差%"] = futures["年化基差%"]
+    for k in ("绝对基差点","年化基差%","指数基差点","指数年化基差%","ETF基差点","ETF年化基差%"):
         fills[k] = futures[k]
     result["开平基差"] = match(futures, paired_cash(fills),result["分红"])
+    result["开平基差"]["基差口径"] = "指数"
     quota = result["每日"].额度本金.iloc[0]
     result["周期"]["底仓贡献率"] = result["周期"].净损益 / quota
     result["开平基差"]["双腿底仓贡献率"] = result["开平基差"].双腿净损益元 / quota
@@ -178,6 +184,10 @@ class Review(ttk.Frame):
         self.day = ttk.Combobox(bar,width=11,state="readonly")
         self.day.pack(side="left",padx=3)
         self.day.bind("<<ComboboxSelected>>",self.reset_view)
+        self.reference = ttk.Combobox(bar,width=6,state="readonly",values=["指数"])
+        self.reference.current(0)
+        self.reference.pack(side="left",padx=2)
+        self.reference.bind("<<ComboboxSelected>>",self.draw)
         self.mode = tk.IntVar(value=1)
         for i,label in enumerate(("点数","年化 %")):
             ttk.Radiobutton(bar,text=label,value=i,variable=self.mode,command=self.draw).pack(side="left",padx=3)
@@ -218,6 +228,7 @@ class Review(ttk.Frame):
         view.pack(fill="both",expand=True,padx=10,pady=8)
         view.mode.set(self.mode.get())
         view.load(self.result, (self.curves,self.fills))
+        view.reference.set(self.reference.get())
         view.code.set(self.code.get())
         view.select_code()
         view.day.set(self.day.get())
@@ -317,6 +328,10 @@ class Review(ttk.Frame):
         self.pairs = result["开平基差"]
         self.ranks = result.get("分位复核")
         self.basis = result["参数"].iloc[0].get("分位口径","index")
+        if hasattr(self,"reference"):
+            dual = bool(self.curves) and all("etf_basis_points" in f for f in self.curves.values())
+            self.reference.configure(values=["指数","ETF"] if dual else ["指数"])
+            self.reference.current(int(dual and (self.basis=="etf" or "策略判断" in result)))
         if self.ranks is not None:
             r = self.ranks
             self.ranks = r.set_index(pd.to_datetime(r.日期+" "+r.时间))
@@ -366,23 +381,22 @@ class Review(ttk.Frame):
         self.scale = (width-78)/max(1,len(times)-1)
         self.held = self.lots.reindex(times).to_numpy()
         x = lambda i: 78+i*self.scale
-        mode = self.mode.get()
+        ref = self.reference.get() if hasattr(self,"reference") else "指数"
+        mode = self.mode.get() + (2 if ref=="ETF" else 0)
         self.paths = []
         for code, frame in self.parts.items():
             s = frame.iloc[:,mode].loc[times[0]:times[-1]]
             if len(s):
                 self.paths.append((code,times.get_indexer(s.index),s.to_numpy(dtype=float)))
-        annual = mode and self.ranks is not None
+        annual = mode%2 and self.ranks is not None and (ref=="ETF")== (self.basis=="etf")
         rank = self.ranks.reindex(times.tz_localize(None)) if annual else None
-        label = ("年化基差 %" if mode else "绝对基差 点")+"    ▲ 开仓    ● 加仓    ◆ 减仓    ▼ 平仓"
+        label = ref+("年化基差 %" if mode%2 else "绝对基差 点")+"    ▲ 开仓    ● 加仓    ◆ 减仓    ▼ 平仓"
         guides = []
         if annual:
             label += "    虚线为开平阈值"
             guides = [(rank[k].to_numpy(dtype=float),color) for k,color in
                       (("开仓线","#008374"),("平仓线","#c47a29"))]
-            if self.basis=="etf":
-                label += "    灰线为 ETF 信号"
-                guides.append((rank["年化%"].to_numpy(dtype=float),"#818b99"))
+
         self.info.set(f"{times[0]:%Y-%m-%d %H:%M} 至 {times[-1]:%Y-%m-%d %H:%M}    ·    滚轮缩放    拖动平移    双击复位    点击标记查成交判断")
         def panel(title, values, top, bottom):
             c.create_rectangle(0,top,width+24,top+19,fill="#edf3f9",outline="")
@@ -571,8 +585,11 @@ class Review(ttk.Frame):
         parts = [str(t)[:16],f"期货 {self.held[i]:g} 手"]
         for symbol,frame in self.parts.items():
             if (not code or code==symbol) and t in frame.index:
-                v,w = frame.loc[t]
-                parts.append(f"{symbol} {v:.2f}点 / {w:.2f}%")
+                vals = frame.loc[t].tolist()
+                text = f"{symbol} 指数 {vals[0]:.2f}点 / {vals[1]:.2f}%"
+                if len(vals)>=4:
+                    text += (f" · ETF {vals[2]:.2f}点 / {vals[3]:.2f}%" if pd.notna(vals[2]) else " · ETF 缺值")
+                parts.append(text)
                 if len(parts)>=4:
                     break
         if desc:

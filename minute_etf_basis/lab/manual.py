@@ -123,12 +123,17 @@ def check_range(scope,first,last):
     return "",""
 
 
-def run(root,spec,params,product,mode,scope,first,last,progress):
-    if mode not in MODES or product not in spec.meta["products"] or spec.output!="target":
+def run(root,spec,params,product,mode,scope,first,last,progress,*,environment=None):
+    if environment is not None:
+        if mode!="自定义日内" or not environment[2]:
+            raise ValueError("请使用自定义日内环境")
+    elif mode not in MODES:
+        raise ValueError("请选择窗口或理想环境")
+    if product not in spec.meta["products"] or spec.output!="target":
         raise ValueError("检查策略支持的指数、成交方式和输出")
     params = spec.values(params)
     first,last = check_range(scope,first,last)
-    env = api.carry3.environment(mode)
+    env = environment or api.carry3.environment(mode)
     progress("读取行情及预热数据")
     data = api.sample(root,product,env[0],spec.meta["warmup"],scope=="开发段",first,last)
     if scope=="开发段":

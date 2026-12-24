@@ -39,12 +39,12 @@ def split(days, train, valid):
     return {k: [v[0], v[-1]] for k, v in zip(("训练", "验证", "留出"), (days[:a], days[a:b], days[b:]))}
 
 
-def audit(out):
+def audit(out, cash_events=dividends):
     """Rebuild daily cash and inventory value from fills and marked closing prices."""
     cash = previous = 0.
     inventory = {}
     for day in out["每日"].itertuples():
-        expected = sum(inventory.get(code, 0)*rate for ex, _, code, rate in dividends.DISTRIBUTIONS
+        expected = sum(inventory.get(code, 0)*rate for ex, _, code, rate in cash_events.DISTRIBUTIONS
                        if ex == day.日期)
         if abs(expected-day.分红损益) > .005:
             raise ValueError("按登记日成交重建的分红损益不一致")

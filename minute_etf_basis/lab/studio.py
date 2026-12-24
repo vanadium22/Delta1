@@ -262,6 +262,7 @@ class Sample:
     prepared: tuple
     fingerprint: str
     scope: str
+    cash_events: object = dividends
 
 
 def sample(root, product, policy, warmup, train, first="", last=""):
@@ -297,7 +298,7 @@ def sample(root, product, policy, warmup, train, first="", last=""):
     market = Market(raw,calendar,policy)
     fingerprint = hashlib.sha256(pd.util.hash_pandas_object(raw,index=False).values.tobytes()).hexdigest()
     history = front,calendar,raw.loc[raw.trade_date.ge(sessions[0][0])]
-    return Sample(market,(history,sessions),fingerprint,"训练前段" if train else "人工回放")
+    return Sample(market,(history,sessions),fingerprint,"训练前段" if train else "人工回放",dividends.for_root(root))
 
 
 def execute(root, spec, params, data, env, trace=True, progress=None):
@@ -320,8 +321,8 @@ def execute(root, spec, params, data, env, trace=True, progress=None):
     meta.attrs.update(触发模式="成交确认",策略=spec.meta["name"],源码摘要=spec.sha,
                       策略参数=json.dumps(spec.values(params),ensure_ascii=False))
     out = simulate(root,meta,sessions[-1][0],p,cfg,progress,prepared=data.prepared,
-                   intraday=intraday,long_only=True,signal_source=source)
-    carry3.lab.audit(out)
+                   intraday=intraday,long_only=True,signal_source=source,cash_events=data.cash_events)
+    carry3.lab.audit(out,data.cash_events)
     carry3.check_inventory(out,PRODUCTS[m.product][1][:6],intraday)
     if trace:
         out["策略判断"] = pd.DataFrame(source.log,columns=["日期","时间","合约","目标仓位","减仓比例","原因"])
@@ -378,9 +379,16 @@ def save(root,spec,data,env,mode,params,out,ranking,*,evaluation=None):
     dump("parameters.json",params)
     dump("execution.json",dict(policy=asdict(p),settings=asdict(cfg),intraday=intraday))
     dump("ranking.json",ranking)
-    manifest = dict(meta=spec.meta,sha=spec.sha,engine=engine_id(),data=data.fingerprint,dividends=dividends.VERSION,
+    manifest = dict(meta=spec.meta,sha=spec.sha,engine=engine_id(),data=data.fingerprint,dividends=data.cash_events.VERSION,
                     product=data.market.product,mode=mode,scope=data.scope,spans=wb.SPANS,
                     first=data.prepared[1][0][0],last=data.prepared[1][-1][0],ranked=len(ranking))
+    if spec.output=="target":
+        # A missing NAV affects all four ETF-based signals. Keep the gap visible
+        # to the human reviewer; never substitute the index or a future NAV.
+        market = data.market
+        manifest["missing_etf_days"] = [
+            day for day,_,_ in data.prepared[1]
+            if not np.isfinite(market.spot[market.offset[day]:market.offset[day]+240]).any()]
     if evaluation is not None:
         manifest["evaluation"] = evaluation
     if spec.output=="signals":

@@ -7,17 +7,23 @@ from tkinter import ttk,filedialog
 from tkinter.scrolledtext import ScrolledText
 
 from ..strategy_ui import Panel
-from . import manual, pairs, studio as api
+from . import manual, pairs, migration, studio as api
 from .workbench import Workbench
 from .studio_ui import put
 
-LABELS = {"signal":"信号策略","trading":"交易策略","complete":"完整策略"}
+LABELS = {"signal":"信号策略","trading":"交易策略","complete":"完整策略","portfolio":"原版本"}
 
 
 def catalog(role):
+    if role=="portfolio":
+        files = migration.recipes()
+        return {n[:-3]:api.SOURCES/n for n in files}
     directory = api.SOURCES if role=="complete" else api.SOURCES/role
     result = {}
-    for path in sorted(api.local_path(directory).glob("*.py")):
+    paths = sorted(api.local_path(directory).glob("*.py"))
+    if role!="complete":
+        paths.extend(sorted(api.local_path(directory/"migrated").glob("*.py")))
+    for path in paths:
         if path.name.startswith("_"):
             continue
         try:
@@ -28,7 +34,7 @@ def catalog(role):
             name = spec.meta["name"]
         except Exception:
             name = "待检查"
-        result[name+"  ·  "+path.stem] = path
+        result[name+"  ·  "+path.relative_to(directory).with_suffix("").as_posix()] = path
     return result
 
 
@@ -55,7 +61,7 @@ class Quick(Workbench):
         self.tabs.select(self.config)
         self.header = row = ttk.Frame(self)
         row.pack(before=self.tabs,fill="x",pady=3)
-        self.type_box = self.combo(row,"方式",["自由组合","完整策略"],10)
+        self.type_box = self.combo(row,"方式",["自由组合","完整策略","迁移组合"],10)
         self.type_box.bind("<<ComboboxSelected>>",lambda _:self.refresh())
         self.picks = {}
         for role,label in LABELS.items():
@@ -77,7 +83,7 @@ class Quick(Workbench):
         self.research.history()
 
     def roles(self):
-        return pairs.ROLES if self.type_box.current()==0 else ("complete",)
+        return (pairs.ROLES,("complete",),("portfolio",))[self.type_box.current()]
 
     def refresh(self,paths=None):
         if self.busy:
@@ -93,8 +99,8 @@ class Quick(Workbench):
             files = self.sources[role] = catalog(role)
             target = (paths or {}).get(role)
             previous = box.get()
-            box.configure(values=list(files),width=20 if role!="complete" else 33)
-            default = {"signal":"signal_template","trading":"steps","complete":"template"}[role]
+            box.configure(values=list(files),width=20 if role in pairs.ROLES else 39)
+            default = {"signal":"signal_template","trading":"steps","complete":"template","portfolio":"template"}[role]
             name = next((k for k,p in files.items() if p==target),None)
             box.set(name or (previous if previous in files else next((k for k,p in files.items() if p.stem==default),next(iter(files),""))))
         self.shortcut(self.apply_files)
@@ -102,11 +108,20 @@ class Quick(Workbench):
     def selected(self):
         return {role:self.sources[role][self.picks[role][1].get()] for role in self.roles()}
 
+    def resolve_selection(self):
+        files = self.selected()
+        if "portfolio" in files:
+            name = files["portfolio"].name
+            source = migration.convert(name).source
+            files = migration.files(name)
+        else:
+            texts = [manual.source_file(path) for path in files.values()]
+            source = pairs.compose(*texts) if len(texts)==2 else texts[0]
+        return files,source
+
     def apply_files(self):
         self.bound = None
-        files = self.selected()
-        texts = [manual.source_file(path) for path in files.values()]
-        source = pairs.compose(*texts) if len(texts)==2 else texts[0]
+        files,source = self.resolve_selection()
         manual.inspect(source)
         try:
             if not self.replace_text(source):
@@ -114,14 +129,16 @@ class Quick(Workbench):
         finally:
             self.tabs.hide(self.code)
             self.tabs.select(self.config)
-        self.bound = (files,texts)
+        self.bound = (self.selected(),source)
         for widget in self.shortcuts.winfo_children():
             widget.destroy()
         for role,path in files.items():
             ttk.Button(self.shortcuts,text="VS Code · "+LABELS[role],command=lambda p=path:self.shortcut(lambda:open_code(p))).pack(side="left",padx=4)
-        if len(texts)==2:
+        if len(files)==2:
             ttk.Button(self.shortcuts,text="组合入库",command=lambda:self.shortcut(self.save_pair)).pack(side="left")
-        self.notice.set(self.spec.meta["description"]+"   ·   请仅运行已审阅的源码")
+        self.notice.set(("原版参数 · "+files["signal"].stem+" × "+files["trading"].stem+
+                         " · 逐分钟重新确认，条件消失撤余。仅运行已审阅的源码。")
+                        if "portfolio" in self.selected() else self.spec.meta["description"]+"   ·   请仅运行已审阅的源码")
 
     def save_pair(self):
         self.ensure_current()
@@ -129,8 +146,8 @@ class Quick(Workbench):
         self.notice.set("已保存组合及两份源码 · "+path.name+"，运行参数随回测记录保存")
 
     def ensure_current(self):
-        files = self.selected()
-        if self.bound!=(files,[manual.source_file(path) for path in files.values()]):
+        _,source = self.resolve_selection()
+        if self.bound!=(self.selected(),source):
             raise ValueError("源码已变化，请刷新并核对参数")
 
     def run(self):

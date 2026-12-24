@@ -8,6 +8,7 @@ from ..strategy_ui import Panel, table, show
 from ..trade_review import Review
 from . import manual as model, studio as api
 from .evaluation import NAMES
+from . import environment_ui as settings
 from .studio_ui import put
 
 
@@ -62,7 +63,9 @@ class Workbench(Panel):
         row = self.line(self.config)
         self.product = self.combo(row,"指数",self.products(api.UNIVERSE),17)
         self.product.set(self.products(["IF"])[0])
-        self.mode = self.combo(row,"成交",model.MODES,10)
+        self.custom_env = api.carry3.environment("窗口日内")
+        self.mode = self.combo(row,"成交",(*model.MODES,settings.CUSTOM),11)
+        self.button("环境设置",self.edit_environment,bar=row)
         self.scope = self.combo(row,"区间",model.SCOPES,10)
         self.scope.bind("<<ComboboxSelected>>",self.dates)
         self.button("恢复默认",lambda:self.parse(True),bar=row)
@@ -72,6 +75,8 @@ class Workbench(Panel):
             ttk.Label(self.range_row,text=name).pack(side="left",padx=5)
             ttk.Entry(self.range_row,textvariable=var,width=13).pack(side="left")
         ttk.Label(self.range_row,text="  YYYY-MM-DD").pack(side="left")
+        self.environment_label = ttk.Label(self.config,foreground="#096778")
+        self.environment_label.pack(anchor="w",padx=7)
         self.explain = ttk.Label(self.config,wraplength=700)
         self.explain.pack(anchor="w",padx=7,pady=5)
         self.dates()
@@ -113,7 +118,18 @@ class Workbench(Panel):
         for box in (self.product,self.mode,self.scope):
             box.bind("<<ComboboxSelected>>",lambda e:self.run_settings(),add="+")
 
+    def environment(self):
+        return self.custom_env if self.mode.get()==settings.CUSTOM else api.carry3.environment(self.mode.get())
+
+    def edit_environment(self):
+        def apply(env):
+            self.custom_env = env
+            self.mode.set(settings.CUSTOM)
+            self.run_settings()
+        settings.editor(self,self.environment(),apply)
+
     def run_settings(self):
+        self.environment_label.configure(text=settings.summary(self.environment()))
         self.origin.set(f"{self.product.get()}  ·  {self.mode.get()}  ·  {self.scope.get()}")
 
     def refresh_header(self):
@@ -152,7 +168,7 @@ class Workbench(Panel):
         if self.scope.get()=="自选日期":
             self.range_row.pack(fill="x",before=self.explain)
         self.explain.configure(text=("开发段用于手工试验。全部历史与自选日期仅供人工复核，禁止反馈给 AI。"
-                                     "窗口按 10 分钟、30 日历史量计费撮合，理想环境可同分钟免手续费成交。"))
+                                     "窗口预设计费，理想预设免手续费。"))
 
     def shortcut(self,command):
         if not self.busy:
@@ -301,9 +317,10 @@ class Workbench(Panel):
             raise
         root = self.root_path()
         args = root,self.spec,params,self.product.get().split()[0],self.mode.get(),scope,first,last
+        env = self.environment() if self.mode.get()==settings.CUSTOM else None
         def task(progress):
             with api.wb._writer_lock(api.local_path(api.carry3.lab.folder(root)/"workbuddy")):
-                return model.run(*args,progress)
+                return model.run(*args,progress,environment=env)
         self.editor.configure(state="disabled")
         self.files_box.configure(state="disabled")
         self.freeze(self.config,True)
@@ -343,6 +360,9 @@ class Workbench(Panel):
         self.rows()
         self.tabs.select(self.equity)
         label = f"{r['meta']['name']} · {r['sha'][:8]} · {r['product']} {r['mode']}  {r['first']} 至 {r['last']}"
+        missing = r.get("missing_etf_days",[])
+        if missing:
+            label += f" · ETF 折算缺失 {len(missing)} 日，首日 {missing[0]}"
         self.result_name.set("当前结果   "+label)
         summary = f"信号 {len(out['初步信号'])}"
         if "仓位追踪" in out:
@@ -426,7 +446,12 @@ class Workbench(Panel):
             for k,v in api.load(path/"parameters.json").items():
                 self.fields[k].set(str(v))
             self.product.set(self.products([r["product"]])[0])
-            self.mode.set(r["mode"] if r["mode"] in model.MODES else model.MODES[0])
+            if r["mode"]==settings.CUSTOM:
+                saved = api.load(path/"execution.json")
+                self.custom_env = (api.replay.Policy(**saved["policy"]),api.replay.Settings(**saved["settings"]),saved["intraday"])
+                self.mode.set(settings.CUSTOM)
+            else:
+                self.mode.set(r["mode"] if r["mode"] in model.MODES else model.MODES[0])
             self.scope.set("开发段" if r["scope"] in ("人工开发","训练前段") else "自选日期")
             self.first.set(r["first"])
             self.last_day.set(r["last"])

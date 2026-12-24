@@ -119,7 +119,7 @@ def replay(root,spec,progress,selected=None):
             if data.scope!="人工回放":
                 raise ValueError("仅允许人工回放样本")
             dev = dev or development(data.market.days,spec.meta["warmup"])
-            row.update(来源=origin,参数=params,开发=dev,引擎=engine,分红=api.dividends.STATUS)
+            row.update(来源=origin,参数=params,开发=dev,引擎=engine,分红=data.cash_events.STATUS)
         except Exception as exc:
             row["状态"] = f"准备失败 · {exc}"
             publish()
@@ -128,7 +128,7 @@ def replay(root,spec,progress,selected=None):
             for mode in MODES:
                 try:
                     env = api.carry3.environment(mode)
-                    identity = [spec.sha,product,mode,params,engine,data.fingerprint,api.dividends.VERSION,
+                    identity = [spec.sha,product,mode,params,engine,data.fingerprint,data.cash_events.VERSION,
                                 api.wb.SPANS,dev,repr(env),sorted(data.prepared[0][1].items())]
                     key = api.digest(json.dumps(identity,sort_keys=True,default=str))
                     entry = dict(key=key,record=cache.get(key))

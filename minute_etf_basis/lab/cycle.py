@@ -175,7 +175,7 @@ def run(root, job):
     path = local_path(directory/"state.json")
     report = local_path(directory/"feedback.json")
     signature = [api.engine_id(),read_spec("carry.py","IF").sha,api.wb.SPANS["训练"],
-                 api.dividends.VERSION,[[asdict(p),asdict(c),a] for p,c,a in map(environment,MODES)]]
+                 api.dividends.for_root(root).VERSION,[[asdict(p),asdict(c),a] for p,c,a in map(environment,MODES)]]
     state = api.load(path) if path.exists() else dict(signature=signature,rounds=[],best={},samples={},bases={})
     if state["signature"]!=signature:
         raise ValueError("引擎、分红或成交配置已变更，请另起任务名")

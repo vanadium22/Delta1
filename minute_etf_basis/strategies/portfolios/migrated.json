@@ -1,0 +1,142 @@
+{
+  "basisalpha_ic_1_v1.py": {
+    "signal": "dual",
+    "trading": "fixed",
+    "sha": "7c6aa6f9bf0403528688ef50740e3523c7fa972e594f4e4ac918892cadea662c"
+  },
+  "basisalpha_ic_2_v1.py": {
+    "signal": "convergence",
+    "trading": "fixed",
+    "sha": "a6352c01486c4ca2e7cb6b1b0e6959e9f0e997ebe473451a7cb9ef490f7c8ce4"
+  },
+  "basisalpha_ic_3_v1.py": {
+    "signal": "ladder",
+    "trading": "ladder",
+    "sha": "16fd626f42e7ac1fa8bfba6330abec1b2ac9a9076635904ed33162e32d0ec670"
+  },
+  "basisalpha_ic_4_v1.py": {
+    "signal": "curve",
+    "trading": "fixed",
+    "sha": "e9e16b277b6031e99d788fc01d6331d8dfa0fc7475580be5913a64de025a2051"
+  },
+  "basisalpha_ic_5_v1.py": {
+    "signal": "core",
+    "trading": "core",
+    "sha": "7b0f4b3d633177d617bf7f74963c5d3734fcfca57372b5fb2776675420df9f79"
+  },
+  "basisalpha_ic_6_v1.py": {
+    "signal": "regime",
+    "trading": "regime",
+    "sha": "2da03118c4fc448a2acebe56e3c6a8b436d423c0505b71ceb6d480cb63a128a3"
+  },
+  "basisalpha_if_1_v1.py": {
+    "signal": "dual",
+    "trading": "fixed",
+    "sha": "defc7ee6f3748a1065673d78ed6f8e1ce156f831572c38431333fa2432d1ae9f"
+  },
+  "basisalpha_if_2_v1.py": {
+    "signal": "convergence",
+    "trading": "fixed",
+    "sha": "719e7dcf710007737aef14a63b46b3dec81fb151bac146dcea6d7f0de8d53c59"
+  },
+  "basisalpha_if_3_v1.py": {
+    "signal": "ladder",
+    "trading": "ladder",
+    "sha": "090f06f76a45ff7be458c6a6e25aec9be7d900b6a23783935585fc2378ac3e3e"
+  },
+  "basisalpha_if_4_v1.py": {
+    "signal": "curve",
+    "trading": "fixed",
+    "sha": "c72634ff7b9c362bb63ed704c80c6742579697c01b05219c11d343dcfbaef2df"
+  },
+  "basisalpha_if_5_v1.py": {
+    "signal": "core",
+    "trading": "core",
+    "sha": "711ce5bd285a74c0c923cdb2fffc081009edc263ade0d3c836dbffc210e9e8cf"
+  },
+  "basisalpha_if_6_v1.py": {
+    "signal": "regime",
+    "trading": "regime",
+    "sha": "797d700cc903b502facfec9b3dd2d1453eefc20b3bc3a0e892edd2aa985866b6"
+  },
+  "basisalpha_im_1_v1.py": {
+    "signal": "dual",
+    "trading": "fixed",
+    "sha": "888feacd99b657f60d3bf613439e107a6f28a67936c0568de65e86e03f913655"
+  },
+  "basisalpha_im_2_v1.py": {
+    "signal": "convergence",
+    "trading": "fixed",
+    "sha": "de243a7a9e28d331998cb1611dd4f0477fc7cb4f27f3535e9235214834514363"
+  },
+  "basisalpha_im_3_v1.py": {
+    "signal": "ladder",
+    "trading": "ladder",
+    "sha": "56169ae4a58dac9d78496d341f7025f6e7fe3a2498a56be26a7a76aa27e93990"
+  },
+  "basisalpha_im_4_v1.py": {
+    "signal": "curve",
+    "trading": "fixed",
+    "sha": "450f47e7dcbd407a80978b252301c43709804b0396d2501556dc7e493309ea4e"
+  },
+  "basisalpha_im_5_v1.py": {
+    "signal": "core",
+    "trading": "core",
+    "sha": "31b426da315ae623f061c956b1aa81f8ce80846d86a62c202c6822c95ba9bfe1"
+  },
+  "basisalpha_im_6_v1.py": {
+    "signal": "regime",
+    "trading": "regime",
+    "sha": "f2dc22dfe44fddff4007b1db7aad10c25eb237da17ca378529aae9ec21e13696"
+  },
+  "carry.py": {
+    "signal": "carry",
+    "trading": "carry",
+    "sha": "4aabbd4dfbbc93900d89e7b03dc11e6091db16f4dbe1fdaa5f4e51eea36372df"
+  },
+  "confirm_carry_v1.py": {
+    "signal": "confirmation",
+    "trading": "confirmation",
+    "sha": "5ad2291f5bddd6b68ba1bd586fbd1bde7a4ea8d664db5136d332b5af68df46a0"
+  },
+  "confirm_carry_v2.py": {
+    "signal": "confirmation",
+    "trading": "confirmation",
+    "sha": "078ec97f4b42104aea4ff4aebc676cccfa8ea9e130347ea108f267a8466ec32f"
+  },
+  "template.py": {
+    "signal": "dual_template",
+    "trading": "fixed",
+    "sha": "aa3d962bfe1f58ed75c42bdffb3f9058d4b32118fc14c81be6485548176c2f7c"
+  },
+  "four_index_line1_dual_basis_v1.py": {
+    "signal": "dual",
+    "trading": "fixed",
+    "sha": "175055cdd00c5347d3853927350d8069c1ae3791af51df4277a529bde9320807"
+  },
+  "four_index_line2_natural_convergence_v1.py": {
+    "signal": "convergence",
+    "trading": "fixed",
+    "sha": "eefde37d9076f28ba31c4b23fad615b721bb9806353c1f25f56ed84672cce09d"
+  },
+  "four_index_line3_ladder_v1.py": {
+    "signal": "ladder",
+    "trading": "ladder",
+    "sha": "a0ec7a116a8496d7214736ace360b232b275079a1a957fd1a980008a9dccb6c6"
+  },
+  "four_index_line4_term_structure_v1.py": {
+    "signal": "curve",
+    "trading": "fixed",
+    "sha": "eb2414e3396bbc959f622b68493fd3ac707e0e9e93ce2bf35f676367db0a59d2"
+  },
+  "four_index_line5_core_timing_v1.py": {
+    "signal": "core",
+    "trading": "core",
+    "sha": "f4f70d4fcd504530b34c86ee0cbfa1157ac9d6e53580111aaf034557dc7d5e6d"
+  },
+  "four_index_line6_regime_adaptive_v1.py": {
+    "signal": "regime",
+    "trading": "regime",
+    "sha": "e36a3aebf429e914dab5bd3b7bd6a12cb38e472c4a5ff44b70a9a0040ccd722d"
+  }
+}

@@ -147,6 +147,8 @@ class Windows(TestCase):
         self.market()
         out = run_strategy(self.root,self.day,"2026-12-11",Strategy(window=1),self.policy,self.cfg)
         r = Review.__new__(Review)
+        r.reference = mock.Mock()
+        r.reference.get.return_value = "ETF"
         for key in ("canvas","code","day","profit","mode","info"):
             setattr(r,key,mock.Mock())
         r.canvas.winfo_width.return_value=940
@@ -168,6 +170,7 @@ class Windows(TestCase):
         r.popup = None
         with mock.patch.object(trade_review.tk,"Toplevel") as top, mock.patch.object(trade_review,"Review") as view:
             r.expand()
+            view.return_value.reference.set.assert_called_once_with("ETF")
             top.return_value.state.assert_called_once_with("zoomed")
             self.assertEqual((view.return_value.left,view.return_value.span),(84,312))
             view.return_value.draw.assert_called_once()

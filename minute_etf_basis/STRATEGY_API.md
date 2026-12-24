@@ -1,5 +1,26 @@
 # 用独立 Python 文件研究贴水策略
 
+## 原策略迁移与回测环境
+
+「准备 → 策略回测」提供完整策略、迁移组合和自由组合。对账用前两种，输入同一品种、时间、环境和参数。[组件映射和信号强度约定](strategies/README.md)。方向示例仍只输出事件。迁移交易组件显式声明 renew_each_bar，逐分钟更新目标，允许原 carry 的相对减仓。其他组合默认保留未完成任务并要求绝对目标。迁移组件的下单意图仍经过库存、机会窗口、强平和撮合规则。
+
+「环境设置」可载入窗口或理想预设作为起点，修改后应用为自定义日内。金额按万元，参与率按百分数，费用和滑点按万分之填写。指定 ETF 份额优先于金额换算，收益分母仍用金额。历史窗口限制与实际分钟量为两层约束。有价全成跳过分钟量限制。设置滑点时注意取消 TWAP 免滑点。两腿同步和目标仓位模式保持开启。其余专用参数仍保留在其他工具的旧回测页。自定义设置只随人工快照保存，不覆盖研究预设。
+
+Studio 在行情根目录查找 etf_dividends.json。没有文件时沿用旧默认分红配置，所选目录的文件无效时中止。快照记录分红版本。整日缺少 ETF 折算值会在结果和策略库提示，manifest.json 记录缺失日期。未补齐数据前，缺失日不应解读为验证过的无机会日。开平图切换口径同步切换成交标记的位置，仅显示同口径分位线。开平基差配对表沿用指数口径，成交表增加两种口径的明确列名。旧快照只有指数数据时不补造 ETF 曲线。
+
+以下代码用同一份行情样本和原参数逐表严格比较，返回行数和日期，遇到差异会抛出异常。不会调参或发布研究结果。请在仓库根目录用授权行情目录运行。
+
+```python
+from pathlib import Path
+from minute_etf_basis.lab.migration import compare
+
+root = Path("local_artifacts/minute_etf_basis").absolute()
+print(compare(root, "basisalpha_ic_1_v1.py", "IC", "窗口日内",
+              first="2023-06-01", last="2023-07-07"))
+```
+
+省略日期会使用预热后全历史。可传原参数名的 params 字典。不要把全历史结果输入研究轮次。
+
 ## 将买卖条件与交易方法分开写
 
 先试「准备 → 策略回测 → 自由组合」。选[当月阈值](strategies/signal/signal_template.py)，依次搭配[固定目标](strategies/trading/trade_template.py)、[成交确认后再加一批](strategies/trading/confirm_then_add.py)或[分批成交与重复触发](strategies/trading/steps.py)。另外有[双分位确认](strategies/signal/dual_rank.py)和[期限结构择约](strategies/signal/curve_select.py)。样例参数用于演示，双分位需预热 90 日。比较时固定指数、日期、环境和仓位上限。
