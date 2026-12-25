@@ -155,7 +155,7 @@ def read_day(day, book, root=ROOT, *, settle=1):
         raise ValueError(f"账户日报格式或工作表异常（{type(exc).__name__}）") from exc
 
 
-def collect(book, days, root=ROOT, cache=CACHE, *, intervals=(20, 40), settle=1):
+def collect(book, days, root=ROOT, cache=CACHE, *, intervals=(20, 40), settle=1, refresh=False):
     cache.mkdir(parents=True, exist_ok=True)
     snapshots, warnings = {}, []
     for day in days:
@@ -169,7 +169,8 @@ def collect(book, days, root=ROOT, cache=CACHE, *, intervals=(20, 40), settle=1)
                     snapshots[day] = old["account"]
             except (OSError, ValueError, TypeError, KeyError):
                 pass
-        if day in snapshots and day != days[-1] and (day != book["day"] or "executions" in snapshots[day]):
+        if (not refresh and day in snapshots and day != days[-1]
+                and (day != book["day"] or "executions" in snapshots[day])):
             continue
         waits = intervals if day == days[-1] else ()
         for pause in (0, *waits):

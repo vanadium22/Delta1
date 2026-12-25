@@ -149,7 +149,7 @@ def actual_series(book, daily):
     return [[row["equity"] / book["cost"] - 1, row["index_close"] / anchor - 1] for row in daily], note
 
 
-def download(book, now, config, *, collect=None):
+def download(book, now, config, *, collect=None, refresh=False):
     config = dict(config, MARKET_RUNNER=vpn_runner(config))
     end = (now.date() - timedelta(days=1)).isoformat()
     start = book["day"]
@@ -177,7 +177,7 @@ def download(book, now, config, *, collect=None):
             print(warning, flush=True)
     stocks = sorted(book["positions"])
     try:
-        app.sync_ddb(config, INDEX, stocks, days, force=False, allow_vpn=False, job=None)
+        app.sync_ddb(config, INDEX, stocks, days, force=refresh, allow_vpn=False, job=None)
     except (ValueError, OSError) as error:
         if not book.get("accounts"):
             raise
@@ -384,6 +384,15 @@ def report(book, days, quotes, now, recipient, folder):
     return dict(delivery_key=f"oci-{now.date()}-{end}", mail=mail)
 
 
+def save_preview(mail, folder):
+    markup = mail["html_body"]
+    for item in mail["attachments"]:
+        markup = markup.replace("cid:" + item["content_id"], Path(item["path"]).name)
+    path = folder / "report.html"
+    path.write_text('<meta charset="utf-8">' + markup, encoding="utf8")
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser()
     action = parser.add_mutually_exclusive_group(required=True)
@@ -418,11 +427,7 @@ def main():
         folder = BOOK.parent / "oci-preview"
         folder.mkdir(exist_ok=True)
         mail = report(book, days, quotes, now, "preview@example.invalid", folder)["mail"]
-        markup = mail["html_body"]
-        for item in mail["attachments"]:
-            markup = markup.replace("cid:" + item["content_id"], Path(item["path"]).name)
-        path = folder / "report.html"
-        path.write_text('<meta charset="utf-8">' + markup, encoding="utf8")
+        path = save_preview(mail, folder)
         print(mail["body"], path, sep="\n")
         return
     output = args.wa_output
