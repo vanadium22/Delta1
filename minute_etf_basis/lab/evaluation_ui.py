@@ -29,7 +29,8 @@ class Overview(ttk.Frame):
         tools.pack(fill="x")
         for color,name in zip(COLORS,("窗口","理想","最远月理论贴水")):
             tk.Label(tools,text="━ "+name,fg=color).pack(side="left")
-        ttk.Label(tools,text="固定额度累计收益 · 双击放大 / 返回 · 滚轮缩放").pack(side="left",padx=6)
+        self.scale_label = ttk.Label(tools)
+        self.scale_label.pack(side="left",padx=6)
         self.pick = ttk.Combobox(tools,state="readonly",width=15)
         self.pick.pack(side="left")
         studio.button("持仓开平图",lambda:self.open(False),bar=tools)
@@ -53,14 +54,18 @@ class Overview(ttk.Frame):
             c.bind("<MouseWheel>",lambda e,k=p:self.wheel(e,k))
         self.stats = ScrolledText(parent,wrap="none",font=("Consolas",10))
 
-    def load(self,root,spec):
+    def load(self,root,spec,*,frozen=None):
         self.root,self.spec = root,spec
+        label = "额度复利" if frozen is not None else "固定额度累计收益"
+        self.scale_label.configure(text=label+" · 双击放大 / 返回 · 滚轮缩放")
         self.rows,self.data,self.plots,self.days = {},{},{},[]
         self.zoom = None
         if self.focus_product:
             self.expand(self.focus_product)
         lines,choices = [],{}
-        if spec and spec.output=="target":
+        if frozen is not None:
+            self.rows,self.data = frozen
+        elif spec and spec.output=="target":
             self.rows = ev.read_report(root,spec)
             self.data = ev.curves(root,spec,self.rows)
         all_days = set()
@@ -77,10 +82,20 @@ class Overview(ttk.Frame):
                 choices[p+" "+mode] = path
                 all_days.update(d.日期)
                 plot = self.plots.setdefault(p,dict(curves={},spans=spans))
-                plot["curves"][j] = dict(zip(d.日期,d.净损益.cumsum()/d.额度本金.iloc[0]))
+                values = ((1+d.额度收益率).cumprod()-1 if frozen is not None else
+                          d.净损益.cumsum()/d.额度本金.iloc[0])
+                plot["curves"][j] = dict(zip(d.日期,values))
                 if d.理论贴水收益率.notna().all():
                     plot["curves"][2] = dict(zip(d.日期,d.理论贴水收益率.cumsum()))
                 lines.append(mode+"  "+path.name)
+                if frozen is not None:
+                    from .results import split_metrics
+                    for key,r in split_metrics(d,spans,row["开发"]).items():
+                        diff = "—" if r["excess"] is None else f"{r['excess']*100:+.3f} 个百分点"
+                        lines.append(f"  {key}  {r['first']} 至 {r['last']}  {r['days']} 天  策略年化 {pct(r['annual'])}"
+                                     f"  基准 {pct(r['benchmark'])}  超额 {diff}  回撤 {pct(r['drawdown'])}"
+                                     f"  手续费 {r['fees']:,.0f} 元  平均峰值占用 {pct(r['usage'])}")
+                    continue
                 for metrics in ev.summarize(d,spans,row.get("开发")):
                     lines.append("  ".join(f"{k} {pct(v) if k in ('固定收益','固定年化','固定回撤','复利收益','理论贴水') else f'{v:,.2f}' if k.endswith('元') else v}" for k,v in metrics.items()))
         self.choices = choices
@@ -89,9 +104,13 @@ class Overview(ttk.Frame):
         self.days = sorted(all_days)
         self.stats.configure(state="normal")
         self.stats.delete("1.0","end")
-        self.stats.insert("end","固定收益按累计净损益 / 初始额度，复利收益按日连乘。分段只重置统计，不重置持仓。\n"+"\n".join(lines))
+        heading = ("策略按额度日收益复利，最远月基准按日累加，均按 252 日年化。" if frozen is not None
+                   else "固定收益按累计净损益 / 初始额度，复利收益按日连乘。")
+        self.stats.insert("end",heading+"分段只重置统计，不重置持仓。\n"+"\n".join(lines))
         self.stats.configure(state="disabled")
         self.status.set("已归档的人工回放 · 详见分段绩效，行情更新后请补算" if choices else "选择已审阅的策略，点击「四指数回放」生成结果")
+        if frozen is not None:
+            self.status.set("冻结回放 · 仅供人工复核 · 分段不重置持仓")
         self.redraw()
 
     def open(self,details):

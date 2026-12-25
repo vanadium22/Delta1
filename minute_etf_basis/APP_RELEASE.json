@@ -1,6 +1,7 @@
 {
   "module": "minute_etf_basis",
-  "release_date": "2026-12-24",
+  "release_date": "2026-12-25",
+  "human_package": {"format":"minute-etf-human-1","panel":"研究 / 策略库 / Python 策略 / 研究成果","directory":"studio_v1/packages","optimizer_input":false},
   "discount_controls": ["far_discount.py", "annual_pick.py"],
   "migration": {"panel":"准备 / 策略回测 / 迁移组合","recipes":"strategies/portfolios/migrated.json","verification":"minute_etf_basis.lab.migration.compare","custom_intraday":true,"basis":["ETF","指数"]},
   "paired_strategies": {"panel":"准备 / 策略回测","signal":"strategies/signal/signal_template.py","trading":"strategies/trading/trade_template.py","api":"minute_etf_basis.lab.manual.backtest_pair","feedback":"minute_simulation","live":false},

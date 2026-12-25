@@ -11,7 +11,7 @@ from .research import read_minutes
 from .signals import ETF, TIMES
 
 
-def prepare(root, result):
+def prepare(root, result, *, archived=None):
     fills = result["成交"]
     futures = fills.loc[~fills.实际标的.isin(ETF)].copy()
     days = result["每日"].日期
@@ -19,7 +19,7 @@ def prepare(root, result):
     review = result.get("分位复核")
     products = futures.实际标的.str[:2].unique() if review is None else [result["初步信号"].期货.iloc[0][:2]]
     for product in products:
-        raw = read_minutes(root,product,days.iloc[0],days.iloc[-1],"00" if review is not None else None,
+        raw = archived.copy() if archived is not None else read_minutes(root,product,days.iloc[0],days.iloc[-1],"00" if review is not None else None,
                            columns=["minute_end","contract","index_basis_points","index_annualized_pct","etf_basis_points","etf_annualized_pct"])
         raw["合约"] = raw.contract.str.removesuffix(".CFE")
         if review is None:

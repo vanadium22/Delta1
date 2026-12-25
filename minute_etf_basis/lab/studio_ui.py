@@ -71,6 +71,7 @@ class Studio(Panel):
         ttk.Label(row,text="搜索").pack(side="left")
         ttk.Entry(row,textvariable=self.filter,width=18).pack(side="left",padx=4)
         ttk.Label(row,text="Ctrl 多选，双击看源码。").pack(side="left")
+        self.button("研究成果",self.human_results,"Primary.TButton",bar=row)
         self.button("研究轮次",self.history)
         self.button("编辑回测",self.to_workbench)
         self.button("四指数回放",self.full,bar=row)
@@ -424,6 +425,14 @@ class Studio(Panel):
         self.tree.selection_set(self.pending_ids)
         self.tree.see(self.pending_ids[0])
         self.after_idle(lambda:self.notice.set(f"已选 {len(self.pending_ids)} 份待补源码，请仅对已审阅的策略执行补算。"))
+
+    def human_results(self):
+        from .results_ui import Results
+        dialog = getattr(self,"results",None)
+        if dialog is not None and dialog.winfo_exists():
+            dialog.winfo_toplevel().lift()
+            return
+        self.results = Results(self)
 
     def history(self):
         put(self.report,evaluation.history(self.root_path()))

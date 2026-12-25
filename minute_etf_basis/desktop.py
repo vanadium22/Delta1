@@ -412,6 +412,10 @@ class App:
         messagebox.showerror("操作中止", f"{kind.__name__}，请在设置中查看运行日志与诊断。")
 
     def close(self):
+        reader = getattr(self.lab.studio,"results",None)
+        if reader is not None and reader.winfo_exists() and reader.busy:
+            self.status.set("请等待人工成果包读取完毕再关闭。")
+            return
         if self.workbench.busy or self.quick.busy:
             self.status.set("策略正在回测，请等保存完成后关闭。")
             return

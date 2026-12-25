@@ -4,6 +4,8 @@
 
 ## 当前模块
 
+- 2026-12-25 分钟基差增加「研究成果」。重开后在「研究 → 策略库 → Python 策略」导入人工成果 ZIP，就能查看分段收益、持仓开平和逐分钟判断。成果包通过公司授权方式另行传递。[导入说明](minute_etf_basis/STRATEGY_API.md#人工研究成果)
+
 - 2026-12-24 分钟基差的「常用组合」新增远月贴水持有、年化优先持有，按固定条件作为研究对照。[策略说明](minute_etf_basis/STRATEGY_API.md)
 
 - 2026-12-24 分钟基差重开后默认「常用组合」，选择策略和五种交易方法即可回测。WorkBuddy /strategy 改为开发段单次测试，旧 --limit 不再适用。[调用说明](minute_etf_basis/STRATEGY_API.md)
