@@ -47,11 +47,17 @@ def correction(service, now, archive, *, confirm=input, show=os.startfile):
     source_id, _ = oci_resend.original(service, day)
     current = settings(service)
     task_id, recipient, prefix, overrides = current
-    key = "oci-correction-" + hashlib.sha256(f"{task_id}:{source_id}".encode()).hexdigest()
-    previous = pipeline_api.send_status(service, key)
-    if previous:
-        print(f"已有修正版记录 {previous['id']}，状态 {previous['status']}，未重复提交。")
-        return
+    # Keep the original unversioned key for corrections sent before V2 support.
+    base = "oci-correction-" + hashlib.sha256(f"{task_id}:{source_id}".encode()).hexdigest()
+    version, key = 1, base
+    while previous := pipeline_api.send_status(service, key):
+        if previous["status"] != "accepted":
+            print(f"修正版 V{version} 邮件编号 {previous['id']}，状态 {previous['status']}，"
+                  "请先核对工作台投递记录。未提交新版本。")
+            return
+        version += 1
+        key = f"{base}-v{version}"
+    label = "【修正版】" if version == 1 else f"【修正版 V{version}】"
     # Each run owns its files. A later preview must not overwrite queued images.
     folder = archive / str(day) / uuid4().hex
     folder.mkdir(parents=True)
@@ -59,7 +65,7 @@ def correction(service, now, archive, *, confirm=input, show=os.startfile):
     mail, issues = recalculate(now, recipient, folder)
     # Apply current addressing and subject, preserving the new HTML cards and charts.
     mail = pipeline_api.apply_mail_overrides({k: v for k, v in mail.items() if k not in ("cc", "bcc")}, overrides)
-    mail["subject"] = "【修正版】" + mail["subject"]
+    mail["subject"] = label + mail["subject"]
     preview = pipeline_api.preview(service, mail, subject_prefix=prefix)
     mail["subject"] = preview["subject"]
     path = daily.save_preview(mail, folder)
@@ -73,15 +79,18 @@ def correction(service, now, archive, *, confirm=input, show=os.startfile):
         show(str(path))
     except OSError:
         print("请手动打开上方预览文件。")
-    if confirm("将向以上全部地址发送修正版。输入 YES 确认，其他输入取消：").strip() != "YES":
+    if confirm(f"将向以上全部地址发送修正版 V{version}。输入 YES 确认，其他输入取消：").strip() != "YES":
         print("已取消，未入队。")
         return
     if (daily.market.china_now().date() != day or settings(service) != current
             or oci_resend.original(service, day)[0] != source_id):
         raise ValueError("日期、工作台设置或原邮件已变化，请重新预览确认")
+    if pipeline_api.send_status(service, key):
+        print(f"预览期间修正版 V{version} 已提交，请核对工作台记录。未重复提交。")
+        return
     # The exact rendered title and addresses have already been confirmed.
     outcome = pipeline_api.send(service, dict(idempotency_key=key, mail=mail, subject_prefix=""))
-    print(f"修正版邮件编号 {outcome['id']}，状态 {outcome['status']}。请在工作台核对投递结果。")
+    print(f"修正版 V{version} 邮件编号 {outcome['id']}，状态 {outcome['status']}。请在工作台核对投递结果。")
 
 
 def main():

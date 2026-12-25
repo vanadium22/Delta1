@@ -142,6 +142,42 @@ class ResendTests(unittest.TestCase):
         self.assertEqual(len(corrected["attachments"]), 2)
         self.assertEqual(self.api.send(self.service, self.request)["id"], self.source)
 
+    def test_legacy_correction_to_v2_and_v3(self):
+        from . import oci_correction as fix
+        from datetime import datetime
+        from unittest.mock import patch
+        self.configure_daily()
+        now = datetime(2026, 12, 23, 10)
+        base = "oci-correction-" + hashlib.sha256(f"task:{self.source}".encode()).hexdigest()
+        legacy = self.api.send(self.service, dict(idempotency_key=base, mail=self.request["mail"]))
+
+        def run(confirm):
+            fix.correction(self.service, now, self.service.root, confirm=confirm, show=lambda _: None)
+
+        def concurrent(prompt):
+            self.assertIn("V2", prompt)
+            run(lambda _: "YES")
+            second = self.api.send_status(self.service, base + "-v2")
+            self.service.finish_mail(second["id"], "accepted")
+            return "YES"
+
+        with (patch.object(fix.daily.market, "china_now", return_value=now),
+              patch.object(fix, "recalculate", return_value=(self.request["mail"], [])) as compute):
+            for status in ("queued", "sending", "partial", "uncertain", "failed"):
+                self.service.finish_mail(legacy["id"], status)
+                run(lambda _: self.fail("pending"))
+            compute.assert_not_called()
+            self.service.finish_mail(legacy["id"], "accepted")
+            run(lambda _: "no")
+            self.assertIsNone(self.api.send_status(self.service, base + "-v2"))
+            run(concurrent)
+            self.assertEqual(len(self.messages()), 3)
+            self.assertIn("【修正版 V2】", self.messages()[-1]["subject"])
+            run(lambda _: "YES")
+            self.assertIn("【修正版 V3】", self.messages()[-1]["subject"])
+            self.assertEqual(len(self.messages()), 4)
+            self.assertEqual(self.api.send(self.service, self.request)["id"], self.source)
+
     def test_correction_cancellation_incomplete_and_address_change(self):
         from . import oci_correction as fix
         from datetime import datetime

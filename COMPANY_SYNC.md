@@ -33,7 +33,7 @@
 | account_daily_pnl | 三账户场内收益日更、策略台和指数增强收益邮件、补充业务收益 | [PnL 交接](account_daily_pnl/PROJECT_HANDOFF.md) |
 | index_futures_basis | 独立基差、分红、期限结构及报告；历史 Excel 与简报生成问题可双击 `diagnose_recent_brief.cmd` 测试 | [基差交接](index_futures_basis/PROJECT_HANDOFF.md) |
 | basis_trade_ledger | 基差记账、今日成交和敞口、指数实际持仓、ETF 融券额度、逐笔基差、对冲数量及估值 | [台账交接](basis_trade_ledger/PROJECT_HANDOFF.md) |
-| index_tracking_error | 本地浏览器、Excel 导入、指数跟踪误差、目标篮子和工作日 09:10 跟踪日报（上一交易日公盘账户日报、含建仓日的累计收益、累计总盈亏与当日总盈亏、JC VPN、原件补发与全员重算修正） | [跟踪误差交接](index_tracking_error/PROJECT_HANDOFF.md) |
+| index_tracking_error | 本地浏览器、Excel 导入、指数跟踪误差、目标篮子和工作日 09:10 跟踪日报（上一交易日公盘账户日报、含建仓日的累计收益、累计总盈亏与当日总盈亏、JC VPN、原件补发与全员多次重算修正） | [跟踪误差交接](index_tracking_error/PROJECT_HANDOFF.md) |
 | index_strategy | 历史 / 实时采集与兼容桌面工具 | [采集接口](index_strategy/instant_dld/README.md) |
 | minute_etf_basis | [UFX V0.2.0 隔离加载与离线诊断](minute_etf_basis/UFX_ACCESS.md)、独立 Windows App，行情下载、休市日自动对齐、初步信号、多合约决策、指令回放、[前端自主研究、请求诊断、滚动前推与历史贴水基准](minute_etf_basis/WORKBUDDY.md)、策略库和故障诊断 | [业务说明](minute_etf_basis/分钟基差业务与开发说明.md) · [研究操作](minute_etf_basis/AI_RESEARCH.md) · [交接](minute_etf_basis/PROJECT_HANDOFF.md) |
 | shared_data | 公共目录、数据登记与原有迁移 | [公共数据说明](SHARED_DATA.md) |
