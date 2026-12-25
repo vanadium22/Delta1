@@ -417,7 +417,7 @@ def main():
         day = args.verify_account.isoformat()
         account = oci_account.read_day(day, book)
         print(f"核验通过 {day} ｜ {len(account['positions'])} 只 ｜ 持仓成本 {account['cost']:,.2f} 元")
-        print("\n".join(oci_account.describe(account, None)))
+        print("\n".join(oci_account.describe(account, None, verification=True)))
         if day == book["day"]:
             print(f"建仓投资收益 {account['pnl'] / book['cost']:+.4%}")
         return

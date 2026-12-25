@@ -21,7 +21,7 @@ class AccountTests(unittest.TestCase):
         self.collect = partial(account.collect, root=self.root, cache=self.root/"snapshots",
                                intervals=(), settle=0)
 
-    def export(self, day, quantity=100, price=11, pnl=100, *, cost=1000, stamped=None, total=None):
+    def export(self, day, quantity=100, price=11, pnl=100, *, cost=1000, stamped=None, total=None, cumulative=None):
         folder = self.root/day
         folder.mkdir(exist_ok=True)
         wb = Workbook()
@@ -33,6 +33,11 @@ class AccountTests(unittest.TestCase):
                                               (pnl, 2, 3, 10, pnl-5 if total is None else total)), 11):
             sheet.cell(i, 4, name)
             sheet.cell(i, 5, value)
+        sheet["I10"] = "总盈亏"
+        sheet["D16"] = "累计总盈亏"
+        sheet["I16"] = cumulative
+        sheet["D17"] = "累计总盈亏（剔除资产波动）"
+        sheet["I17"] = -10
         sheet = wb.create_sheet("盈亏统计")
         for i, label in enumerate(("标的代码", "持仓", "持仓成本", "持仓市值", "当日盈亏", "当日费用", "收盘价"), 1):
             sheet.cell(6, i, label)
@@ -103,3 +108,19 @@ class AccountTests(unittest.TestCase):
         mail = daily.report(book, dates, quotes, now, "me@example.com", self.root)["mail"]
         self.assertEqual(len(mail["attachments"]), 2)
         self.assertIn("建仓以来组合 +10.000%", mail["body"])
+
+    def test_cumulative_total_display_only(self):
+        day = self.days[0]
+        for value, label in [(-1234.56, "-1,234.56"), (0, "0.00"), (None, "待更新")]:
+            row = account.parse(self.export(day, cumulative=value).read_bytes(), day, self.book)
+            markup = account.cards(row)
+            self.assertIn("累计总盈亏", markup)
+            self.assertIn(f">{label}</strong>", markup.split("累计总盈亏")[1].split("</td>")[0])
+            self.assertNotIn("持仓盈亏", markup)
+            self.assertIn("当日总盈亏", markup)
+            self.assertIn("累计总盈亏", account.describe(row, None)[0])
+            self.assertIn("持仓盈亏 +100.00", account.describe(row, None, verification=True)[0])
+            self.assertEqual((row["pnl"], row["total"]), (100, 95))
+            self.assertAlmostEqual(account.returns([day], {day: row}, {}, daily.INDEX, 1000)[0]["portfolio"], .1)
+        del row["cumulative_total"]
+        self.assertIn("待更新", account.cards(row))

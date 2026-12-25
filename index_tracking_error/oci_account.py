@@ -89,6 +89,12 @@ def parse(data, day, book):
     if summary[9][4] != "当日盈亏":
         raise ValueError("总表当日盈亏列变化")
     pnl, dividend, lending, funding, total = [amount(r[4]) for r in summary[10:15]]
+    # I16 includes asset movements and net funding. Never substitute daily P&L.
+    cumulative = None
+    if len(summary) >= 16 and summary[15][3] == "累计总盈亏" and summary[9][8] == "总盈亏":
+        value = summary[15][8]
+        if type(value) in (float, int) and isfinite(value):
+            cumulative = value
     reconcile(pnl + dividend + lending - funding, total, "总表净盈亏")
     header = rows[5]
     indices = {key: header.index(key) for key in
@@ -133,7 +139,7 @@ def parse(data, day, book):
         reconcile(totals["持仓市值"] - book["cost"], pnl, "建仓持仓盈亏")
     return dict(day=day, positions=positions, prices=prices, executions=executions, value=totals["持仓市值"],
                 cost=totals["持仓成本"], pnl=pnl, dividend=dividend, lending=lending,
-                funding=funding, total=total, fees=totals["当日费用"], sha256=sha256(data).hexdigest())
+                funding=funding, total=total, cumulative_total=cumulative, fees=totals["当日费用"], sha256=sha256(data).hexdigest())
 
 
 def read_day(day, book, root=ROOT, *, settle=1):
@@ -212,8 +218,12 @@ def returns(days, accounts, indexed, benchmark, cost):
     return result
 
 
-def describe(account, prior):
-    lines = [f"账户经营（元） {account['day']} ｜ 持仓市值 {account['value']:,.2f} ｜ 持仓盈亏 {account['pnl']:+,.2f}",
+def describe(account, prior, *, verification=False):
+    cumulative = account.get("cumulative_total")
+    metric = "累计总盈亏 " + (f"{cumulative:+,.2f}" if cumulative is not None else "待更新")
+    if verification:
+        metric = f"持仓盈亏 {account['pnl']:+,.2f}"
+    lines = [f"账户经营（元） {account['day']} ｜ 持仓市值 {account['value']:,.2f} ｜ {metric}",
              f"红利 {account['dividend']:,.2f} ｜ 出借分成 {account['lending']:,.2f} ｜ 净资金成本 {account['funding']:,.2f}",
              f"当日总盈亏 {account['total']:+,.2f} ｜ 费用另列 {account['fees']:,.2f}（按总表，不重复扣减）"]
     if prior is not None:
@@ -225,11 +235,14 @@ def describe(account, prior):
 
 
 def cards(account):
-    fields = [("持仓市值", "value"), ("持仓盈亏", "pnl"), ("净资金成本", "funding"),
+    fields = [("持仓市值", "value"), ("累计总盈亏", "cumulative_total"), ("净资金成本", "funding"),
               ("当日总盈亏", "total"), ("红利", "dividend"), ("出借分成", "lending"),
               ("当日费用（另列）", "fees"), ("持仓成本", "cost")]
+    def display(key):
+        return f"{account[key]:,.2f}" if account.get(key) is not None else "待更新"
+
     cells = [f'<td width="25%" bgcolor="#F3F7FA" style="padding:8px;font-size:13px">{label}'
-             f'<br><strong style="font-size:15px">{account[key]:,.2f}</strong></td>'
+             f'<br><strong style="font-size:15px">{display(key)}</strong></td>'
              for label, key in fields]
     return (f'<p><strong>账户经营（元）　{account["day"]}</strong></p>'
             '<table role="presentation" width="100%" cellspacing="4"><tr>' +
