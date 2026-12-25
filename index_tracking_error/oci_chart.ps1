@@ -12,7 +12,7 @@ $colors = @([Drawing.Color]::Teal, [Drawing.Color]::Chocolate)
 $labels = @('实盘组合','沪深300')
 $n = $d.days.Count
 $points = $d.series
-$caption = '累计收益  /  建仓收盘为基准'
+$caption = '累计收益  /  含建仓日收益'
 if ($d.history) {
     $caption = '历史模拟  /  最新固定权重'
     $labels[0] = '模拟组合'

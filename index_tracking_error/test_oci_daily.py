@@ -1,7 +1,7 @@
 from math import sqrt
 from statistics import stdev
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,7 +40,7 @@ class DailyTest(unittest.TestCase):
                 if dt.startswith("2026-12-25"):
                     self.assertIn("+2.400%", cards[1])
                     self.assertIn("+0.098%", cards[2])
-                    self.assertIn("超额 +0.098%", cards[1])
+                    self.assertIn("累计超额 +2.400%", cards[1])
                     self.assertIn("2026-12-24", cards[2])
                 self.assertTrue(days[-1] < dt[:10])
                 expected = {"history@oci"}
@@ -105,3 +105,54 @@ class DailyTest(unittest.TestCase):
                 vpn.side_effect = lambda *a: calls.append("vpn")
                 run("python", "ddb", args)
                 self.assertEqual(calls, ["vpn", "ddb"])
+
+
+class OpeningIndexTests(unittest.TestCase):
+    def test_cash_weighting_and_actual_curve(self):
+        fills = {"13:34:00": 400, "13:36:00": 600}
+        runner = Mock(return_value={"13:34:00": 100, "13:36:00": 120})
+        config = dict(MARKET_RUNNER=runner, DDB_PYTHON="python")
+        with patch.object(daily.app, "ddb_arguments", return_value={}):
+            anchor = daily.opening_index(config, "2026-12-23", fills)
+            self.assertAlmostEqual(anchor, 1000/9)
+            runner.return_value = {"13:34:00": 100}
+            self.assertIsNone(daily.opening_index(config, "2026-12-23", fills))
+        rows = [dict(equity=990, index_close=110), dict(equity=999.9, index_close=121)]
+        series, note = daily.actual_series(dict(cost=1000, opening_index=anchor), rows)
+        self.assertAlmostEqual(series[0][0], -.01)
+        self.assertAlmostEqual(series[0][1], -.01)
+        self.assertAlmostEqual(series[1][0], -.0001)
+        self.assertAlmostEqual(series[1][1], .089)
+        self.assertNotIn("回退", note)
+        fallback, note = daily.actual_series(dict(cost=1000), rows)
+        self.assertIn("回退", note)
+        self.assertEqual(fallback[0][1], 0)
+        self.assertAlmostEqual(fallback[-1][1], .1)
+        self.assertAlmostEqual(fallback[-1][0], -.0001)
+
+    def test_exact_minute_not_future_bar(self):
+        import pandas as pd
+        client = Mock()
+        client.fetch.return_value = (pd.DataFrame(dict(
+            timestamp=pd.to_datetime(["2026-12-23 13:34:00", "2026-12-23 13:35:00"]), close=[4100, 4200])), {})
+        prices = daily.market.execution_prices
+        self.assertEqual(prices(client, daily.INDEX, "2026-12-23", ["13:34:00"]), {"13:34:00": 4100})
+        self.assertEqual(prices(client, daily.INDEX, "2026-12-23", ["13:34:01"]), {})
+
+    def test_only_fully_matched_executions(self):
+        from openpyxl import Workbook
+        wb = Workbook()
+        sh = wb.active
+        sh.title = "交易流水"
+        sh.append(["成交"])
+        sh.append(["代码", "成交数量", "成交金额", "买卖", "委托时间"])
+        sh.append(["600000.SH", 100, 1000, "BUYER", "2026-12-23 13:34:00"])
+        day = "2026-12-23"
+        book = dict(day=day, positions={"600000.SH": 100}, cost=1000)
+        read = daily.oci_account.execution_amounts
+        self.assertEqual(read(wb, day, book), {})
+        sh["E2"] = "成交时间"
+        self.assertEqual(read(wb, day, book), {"13:34:00": 1000})
+        sh["B3"] = 99
+        self.assertEqual(read(wb, day, book), {})
+        self.assertIsNone(daily.oci_account.execution_time(day, 107.65))

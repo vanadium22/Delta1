@@ -102,4 +102,4 @@ class AccountTests(unittest.TestCase):
         quotes += [dict(asset="stock", symbol="600000.SH", close=11, source="DDB test", day=d) for d in dates]
         mail = daily.report(book, dates, quotes, now, "me@example.com", self.root)["mail"]
         self.assertEqual(len(mail["attachments"]), 2)
-        self.assertIn("建仓收盘以来组合 +0.000%", mail["body"])
+        self.assertIn("建仓以来组合 +10.000%", mail["body"])

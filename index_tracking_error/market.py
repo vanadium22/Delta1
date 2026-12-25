@@ -316,8 +316,36 @@ def wind_listings(w, codes):
     return dates
 
 
+def execution_prices(client, benchmark, day, times):
+    """Require exact labels. Never look forward to the end of an unfinished bar."""
+    from index_strategy.history.catalog import route
+
+    wanted = {datetime.fromisoformat(day + "T" + t) for t in times}
+    for frequency, field in (("tick", "last"), ("1m", "close")):
+        if frequency == "1m" and any(t.second or t.microsecond for t in wanted):
+            continue
+        try:
+            _, table = route(benchmark, frequency)
+        except ValueError:
+            continue
+        data, _ = client.fetch(table, benchmark, datetime.fromisoformat(day).date(),
+                               dict(asset="index", depth=0, oi=False, mode="native", frequency=frequency))
+        prices = {}
+        for row in data.itertuples(index=False):
+            stamp = row.timestamp
+            if stamp not in wanted:
+                continue
+            price = positive(getattr(row, field))
+            if not price or prices.get(stamp, price) != price:
+                return {}
+            prices[stamp] = price
+        if prices.keys() == wanted:
+            return {t.time().isoformat(): prices[t] for t in wanted}
+    return {}
+
+
 def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_profile=None, requests=None,
-             on_batch=None, on_connected=None, calendar_only=False, lookup=None):
+             on_batch=None, on_connected=None, calendar_only=False, lookup=None, execution_times=None):
     import numpy as np
     from dashboard.marketdata.ddb_connection import app_endpoint
     from dashboard.marketdata.history_maintenance import CredentialsUnavailable, DDBConnectionError
@@ -335,6 +363,8 @@ def ddb_rows(profile, benchmark, stocks, days, *, profile_endpoint=False, vpn_pr
         client = connect_ddb(profile, None if profile_endpoint else app_endpoint({}), vpn_profile)
         if on_connected is not None:
             on_connected()
+        if execution_times:
+            return execution_prices(client, benchmark, days[0], execution_times)
         if calendar_only:
             first, last = (datetime.fromisoformat(day).strftime("%Y.%m.%d") for day in (days[0], days[-1]))
             try:

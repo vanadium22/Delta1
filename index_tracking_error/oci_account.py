@@ -1,4 +1,6 @@
 """Read-only account snapshots. Only the fixed corporate report location is automatic."""
+from collections import Counter
+from datetime import datetime, time as clock_time
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -26,9 +28,53 @@ def reconcile(a, b, label):
         raise ValueError(f"{label}不一致")
 
 
+def execution_time(day, value):
+    """Accept only a time of day, never an order time or duration in minutes."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value) if len(value) > 15 and "-" in value else clock_time.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, datetime):
+        if value.date().isoformat() != day or value.tzinfo:
+            return None
+        value = value.time()
+    if not isinstance(value, clock_time) or value.tzinfo:
+        return None
+    if not (clock_time(9, 25) <= value <= clock_time(11, 30) or clock_time(13) <= value <= clock_time(15)):
+        return None
+    return value.isoformat()
+
+
+def execution_amounts(wb, day, book):
+    if day != book["day"] or "交易流水" not in wb.sheetnames:
+        return {}
+    rows = wb["交易流水"].iter_rows(max_row=50000, max_col=32, values_only=True)
+    positions, amounts = Counter(), Counter()
+    try:
+        next(rows)
+        header = next(rows)
+        cols = [header.index(k) for k in ("代码", "成交数量", "成交金额", "买卖", "成交时间")]
+        for row in rows:
+            code, size, value, side, stamp = (row[i] for i in cols)
+            if not code and not size and not value:
+                continue
+            when = execution_time(day, stamp)
+            if not when or side not in ("BUYER", "买入", "BUY"):
+                return {}
+            positions[workbooks.symbol(code)] += workbooks.number(size, "数量", integer=True, positive=True)
+            amounts[when] += workbooks.number(value, "金额", positive=True)
+        if positions == book["positions"] and abs(fsum(amounts.values()) - book["cost"]) < .005:
+            return dict(amounts)
+    except (ValueError, StopIteration, TypeError):
+        pass
+    return {}
+
+
 def parse(data, day, book):
     wb = load_workbook(BytesIO(data), read_only=True, data_only=True, keep_links=False)
     try:
+        executions = execution_amounts(wb, day, book)
         summary = list(wb["总表"].iter_rows(max_row=17, max_col=9, values_only=True))
         sheet = wb["盈亏统计"]
         if sheet.max_row and sheet.max_row > 50000:
@@ -85,7 +131,7 @@ def parse(data, day, book):
             raise ValueError("建仓日逐股数量与已登记流水不符")
         reconcile(totals["持仓成本"], book["cost"], "建仓成本")
         reconcile(totals["持仓市值"] - book["cost"], pnl, "建仓持仓盈亏")
-    return dict(day=day, positions=positions, prices=prices, value=totals["持仓市值"],
+    return dict(day=day, positions=positions, prices=prices, executions=executions, value=totals["持仓市值"],
                 cost=totals["持仓成本"], pnl=pnl, dividend=dividend, lending=lending,
                 funding=funding, total=total, fees=totals["当日费用"], sha256=sha256(data).hexdigest())
 
@@ -123,7 +169,7 @@ def collect(book, days, root=ROOT, cache=CACHE, *, intervals=(20, 40), settle=1)
                     snapshots[day] = old["account"]
             except (OSError, ValueError, TypeError, KeyError):
                 pass
-        if day in snapshots and day != days[-1]:
+        if day in snapshots and day != days[-1] and (day != book["day"] or "executions" in snapshots[day]):
             continue
         waits = intervals if day == days[-1] else ()
         for pause in (0, *waits):

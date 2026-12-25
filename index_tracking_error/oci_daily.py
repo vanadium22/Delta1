@@ -5,6 +5,7 @@ from datetime import date, timedelta
 import hashlib
 import html
 import json
+from math import fsum, isfinite
 from pathlib import Path
 import subprocess
 import sys
@@ -25,6 +26,7 @@ BOOK = HERE / "runtime/oci-opening.json"
 def opening(path):
     positions = Counter()
     amounts = []
+    executions = Counter()
     dates = set()
     with workbooks.workbook(path.read_bytes(), path.name) as (names, read):
         rows = iter(read(names[0]))
@@ -49,9 +51,16 @@ def opening(path):
             code = workbooks.symbol(values["证券代码"])
             positions[code] += workbooks.number(values["成交数量"], "数量", positive=True, integer=True)
             amounts.append(workbooks.number(values["成交金额"], "金额", positive=True))
+            if "成交时间" in header:
+                stamp = oci_account.execution_time(workbooks.iso_day(values["发生日期"]), row[header.index("成交时间")][0])
+                if stamp:
+                    executions[stamp] += amounts[-1]
     if len(dates) != 1:
         raise ValueError("需要单日建仓流水")
-    return dict(day=dates.pop(), positions=dict(positions), cost=round(sum(amounts), 2))
+    book = dict(day=dates.pop(), positions=dict(positions), cost=round(fsum(amounts), 2))
+    if executions and abs(fsum(executions.values()) - book["cost"]) < .005:
+        book["executions"] = dict(executions)
+    return book
 
 
 def register(path, tasks, target=BOOK):
@@ -109,6 +118,37 @@ def vpn_runner(config):
     return run
 
 
+def opening_index(config, day, amounts):
+    if not amounts:
+        return None
+    args = app.ddb_arguments(config, INDEX, [], [day], False)
+    try:
+        prices = config["MARKET_RUNNER"](config["DDB_PYTHON"], "ddb", dict(args, execution_times=sorted(amounts)))
+        if not isinstance(prices, dict) or prices.keys() != amounts.keys():
+            return None
+        if any(not isfinite(price) or price <= 0 for price in prices.values()):
+            return None
+        # Buy benchmark units with the same cash at each fill.
+        return fsum(amounts.values()) / fsum(amounts[t] / prices[t] for t in amounts)
+    except (ValueError, OSError, TypeError, ArithmeticError):
+        return None
+
+
+def actual_series(book, daily):
+    if not daily:
+        return [], ""
+    first = daily[0]
+    anchor = book.get("opening_index") or first.get("index_close")
+    if not anchor:
+        return [], "建仓时点和建仓日指数收盘均缺失，累计比较待补。"
+    source = ("按建仓各笔成交金额和同时点指数换算" if book.get("opening_index")
+              else "实际成交时点或对应行情不完整，回退至建仓日收盘")
+    note = f"沪深300 基准 {anchor:,.4f} 点（{source}）。组合从实际成交成本起算，含建仓日收益。"
+    if any(row["equity"] is None or not row["index_close"] for row in daily):
+        return [], note
+    return [[row["equity"] / book["cost"] - 1, row["index_close"] / anchor - 1] for row in daily], note
+
+
 def download(book, now, config, *, collect=None):
     config = dict(config, MARKET_RUNNER=vpn_runner(config))
     end = (now.date() - timedelta(days=1)).isoformat()
@@ -145,7 +185,13 @@ def download(book, now, config, *, collect=None):
         print(f"DDB 补数未完成：{error}", flush=True)
     quotes = store.market_quotes(config["DDB_CACHE"], INDEX, stocks, days[-1],
                                  start=days[0], ddb=True, prior=True)
-    return (book, days, quotes) if collect is not None else (days, quotes)
+    if collect is not None:
+        opening_day = book["accounts"].get(start)
+        if opening_day:
+            fills = opening_day.get("executions") or book.get("executions")
+            book["opening_index"] = opening_index(config, start, fills)
+        return book, days, quotes
+    return days, quotes
 
 
 def metric_card(label, value, context, details, *, tracking=False):
@@ -170,12 +216,11 @@ def metric_card(label, value, context, details, *, tracking=False):
 def summary_html(book, end, target, daily, replay, notes, images=""):
     last = daily[-1] if daily else None
     cumulative = last["equity"] / book["cost"] - 1 if last and last["equity"] is not None else None
-    comparison = ["建仓收盘起比较", "沪深300及超额待更新"]
-    if len(daily) >= 2:
-        stats = analytics.window_statistics(daily[1:])
-        if stats["excess"] is not None:
-            comparison = [f"建仓收盘起组合 {stats['portfolio_return']:+.3%}",
-                          f"沪深300 {stats['index_return']:+.3%}", f"超额 {stats['excess']:+.3%}"]
+    series, _ = actual_series(book, daily)
+    comparison = ["沪深300及超额待更新"]
+    if series:
+        portfolio, index = series[-1]
+        comparison = [f"沪深300 {index:+.3%}", f"累计超额 {portfolio-index:+.3%}"]
     # A stale close may value the basket but is never the previous session's return.
     previous = last if last and last["day"] == target and last.get("portfolio") is not None else None
     day_details = ([f"沪深300 {previous['benchmark']:+.3%}", f"超额 {previous['active']:+.3%}"]
@@ -231,6 +276,11 @@ def report(book, days, quotes, now, recipient, folder):
         rows = analytics.simulation(state, INDEX, actual_days, None)
     valid = [r for r in rows if r["equity"] is not None and r["index_close"]]
     if accounts:
+        if rows and rows[0]["portfolio"] is not None and rows[0]["index_close"]:
+            first = rows[0]
+            anchor = book.get("opening_index") or first["index_close"]
+            first["benchmark"] = first["index_close"] / anchor - 1
+            first["active"] = first["portfolio"] - first["benchmark"]
         end = max(accounts)
         snapshot["day"] = end
     elif valid:
@@ -260,23 +310,24 @@ def report(book, days, quotes, now, recipient, folder):
     if end != target:
         notes.append(f"{target} 缺数据，已回退至 {end}。")
     notes.extend(book.get("warnings", []))
-    complete = len(valid) == len(daily)
+    series, basis_note = actual_series(book, daily)
+    complete = bool(series)
     metrics = []
     if daily:
-        base, last = daily[0], daily[-1]
-        stats = analytics.window_statistics(daily[1:])
+        last = daily[-1]
+        notes.append(basis_note)
         if last["equity"] is None:
             metrics.append("账户日报不连续，累计投资收益待补。")
         else:
             metrics.append(f"自成交以来组合收益 {last['equity']/book['cost']-1:+.3%}（按成交金额，未计费用）")
         if not complete:
             notes.append("实盘区间缺数据，暂不展示连续收益曲线和累计超额。")
-        elif len(days) > 1:
-            notes.append(f"建仓日成交至收盘 {base['equity']/book['cost']-1:+.3%}")
-            metrics += [f"{end} 当日组合 {last['portfolio']:+.3%} ｜ 沪深300 {last['benchmark']:+.3%} ｜ 超额 {last['active']:+.3%}",
-                        f"建仓收盘以来组合 {stats['portfolio_return']:+.3%} ｜ 沪深300 {stats['index_return']:+.3%} ｜ 超额 {stats['excess']:+.3%}"]
         else:
-            notes.append("建仓收盘为共同基准，下一交易日开始比较超额收益。")
+            portfolio, index = series[-1]
+            metrics.append(f"建仓以来组合 {portfolio:+.3%} ｜ 沪深300 {index:+.3%} ｜ 累计超额 {portfolio-index:+.3%}")
+            if len(days) > 1:
+                notes.append(f"建仓日成交至收盘 {series[0][0]:+.3%}")
+                metrics.append(f"{end} 当日组合 {last['portfolio']:+.3%} ｜ 沪深300 {last['benchmark']:+.3%} ｜ 超额 {last['active']:+.3%}")
         if accounts:
             prior = accounts.get(days[-2]) if len(days) > 1 else {"positions": {}}
             account = accounts[end]
@@ -292,6 +343,7 @@ def report(book, days, quotes, now, recipient, folder):
             if not last["index_close"]:
                 notes.append("指数收盘待补，暂不展示对应超额收益。")
         else:
+            stats = analytics.window_statistics(daily[1:])
             notes.append(f"实盘按建仓股数续持，估算 {stats['estimated_days']} 日，其中沿用前收 {stats['carry_days']} 日。")
         if last["issues"]:
             notes.append("；".join(last["issues"]))
@@ -316,7 +368,6 @@ def report(book, days, quotes, now, recipient, folder):
                                 content_id=name+"@oci", content_type="image/png", also_attach=True))
 
     if complete and len(daily) >= 2:
-        series = [[r["equity"]/base["equity"]-1, r["index_close"]/base["index_close"]-1] for r in daily]
         chart("returns", days, series)
     if replay["te"] is not None and not replay["fund_gaps"]:
         values = [[0, 0]]
